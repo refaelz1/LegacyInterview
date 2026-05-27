@@ -38,14 +38,10 @@ from student_interface import demo
 logger.info("✅ Demo imported successfully!")
 
 if __name__ == "__main__":
-    port = int(os.getenv("PORT", "7860"))
-    logger.info(f"📍 Launching on 0.0.0.0:{port}...")
+    logger.info("📍 Launching application...")
     
+    # On HuggingFace Spaces, Gradio handles server config automatically
     demo.launch(
-        server_name="0.0.0.0",
-        server_port=port,
-        share=False,
-        inbrowser=False,
         show_error=True,
     )
 
