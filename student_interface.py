@@ -1278,34 +1278,6 @@ def create_full_interface() -> gr.Blocks:
                                 refresh_btn = gr.Button("🔄 Refresh", variant="secondary")
                                 revert_btn  = gr.Button("↩️ Revert to Original", variant="secondary")
                             changes_diff_html = gr.HTML("")
-                        
-                        # ── Results Tab (shown after Submit) ──────────────────
-                        with gr.Tab("📊 Results", id=4):
-                            score_summary_html = gr.HTML("")
-
-                            # Use Accordions instead of Tabs (more stable for dynamic updates)
-                            with gr.Accordion("🧪 Test Results", open=True):
-                                results_test_html = gr.HTML("")
-
-                            with gr.Accordion("🔍 Changes & Expected", open=False):
-                                results_changes_html = gr.HTML("")
-
-                            with gr.Accordion("💡 Hints Used", open=False):
-                                results_hints_html = gr.HTML("")
-                            
-                            # Debug console (collapsible)
-                            with gr.Accordion("🐛 Debug Console", open=False):
-                                debug_console = gr.Textbox(
-                                    label="Execution Logs",
-                                    lines=15,
-                                    max_lines=30,
-                                    interactive=False,
-                                    placeholder="Debug logs will appear here...",
-                                )
-                        
-                        # ── Simple Test Tab (for debugging navigation) ────────
-                        with gr.Tab("🧪 Test Page", id=5):
-                            gr.Markdown("# 🧪 Test Page\n\nThis tab was used for debugging. Results now use Accordions instead of nested Tabs!")
 
                 # ── Right column: AI assistant + submit ───────────────────
                 with gr.Column(scale=2, elem_classes=["right-col"]):
@@ -1323,9 +1295,7 @@ def create_full_interface() -> gr.Blocks:
                         send_btn = gr.Button("Send", variant="secondary", scale=1)
 
                     gr.Markdown("---")
-                    with gr.Row():
-                        submit_btn = gr.Button("🚀 Submit Fix", variant="primary", scale=3)
-                        test_results_btn = gr.Button("🧪 Test Page", variant="secondary", scale=2)
+                    submit_btn = gr.Button("🚀 Submit Fix", variant="primary")
             
             # Live Debug Console (always visible at bottom)
             gr.Markdown("---")
@@ -1341,6 +1311,34 @@ def create_full_interface() -> gr.Blocks:
             
             # Hidden trigger for submit (ensures at least 1 UI input)
             submit_trigger = gr.Number(value=0, visible=False)
+
+        # ════════════════════════════════════════════════════════════════════
+        # PAGE 3 — Results (hidden until Submit clicked)
+        # ════════════════════════════════════════════════════════════════════
+        with gr.Column(visible=False) as results_page:
+            gr.Markdown("## 📊 Submission Results")
+
+            score_summary_html = gr.HTML("")
+
+            # Use Accordions instead of nested Tabs (more stable for dynamic updates)
+            with gr.Accordion("🧪 Test Results", open=True):
+                results_test_html = gr.HTML("")
+
+            with gr.Accordion("🔍 Changes & Expected", open=False):
+                results_changes_html = gr.HTML("")
+
+            with gr.Accordion("� Hints Used", open=False):
+                results_hints_html = gr.HTML("")
+            
+            # Debug console (collapsible)
+            with gr.Accordion("🐛 Debug Console", open=False):
+                debug_console = gr.Textbox(
+                    label="Execution Logs",
+                    lines=15,
+                    max_lines=30,
+                    interactive=False,
+                    placeholder="Debug logs will appear here...",
+                )
 
         # ── Login callback ────────────────────────────────────────────────
         
@@ -1383,15 +1381,11 @@ def create_full_interface() -> gr.Blocks:
                 gr.update(visible=True),   # show login
                 gr.update(visible=False),  # hide setup
                 gr.update(visible=False),  # hide challenge
+                gr.update(visible=False),  # hide results
                 gr.update(visible=False),  # hide logout
                 "", "", "", "",  # clear textboxes
                 "", ""  # clear states
             )
-        
-        def test_results_navigation():
-            """Test function - no longer needed but keeping for debugging."""
-            logger.info("🧪 Test button clicked")
-            return gr.update(selected=5)  # Switch to Test Page tab
 
         # ── Setup callback ─────────────────────────────────────────────────
 
@@ -1493,7 +1487,7 @@ def create_full_interface() -> gr.Blocks:
         logout_btn.click(
             on_logout,
             outputs=[
-                login_page, setup_page, challenge_page, logout_btn,
+                login_page, setup_page, challenge_page, results_page, logout_btn,
                 login_name, login_api_key, name_box, url_box,
                 user_api_key_state, user_name_state
             ]
@@ -1573,10 +1567,11 @@ def create_full_interface() -> gr.Blocks:
             logger.info(f"Trigger: {trigger}, User: {user_name}, Hints: {hints_used}, Submit#: {submit_count}")
             logger.info(f"Workspace: {workspace_path}")
             
-            # First yield IMMEDIATELY: Show loading in Results tab
+            # First yield IMMEDIATELY: Hide challenge, show results with loading
             _loading = '<p style="text-align:center;padding:40px;color:#888;font-size:1.2em;">⏳ Running tests…</p>'
             yield (
-                gr.update(selected=4),  # Switch to Results tab
+                gr.update(visible=False),  # Hide challenge page
+                gr.update(visible=True),   # Show results page
                 _loading, "", "", "",  # Show loading message in results area
                 submit_count,
                 "",  # debug console
@@ -1592,7 +1587,7 @@ def create_full_interface() -> gr.Blocks:
                 
                 if not workspace_path:
                     sys.stdout = original_stdout
-                    yield (gr.update(selected=4), "No challenge loaded.", "", "", "", submit_count, log_capture.getvalue(), "❌ No workspace loaded")
+                    yield (gr.update(visible=False), gr.update(visible=True), "No challenge loaded.", "", "", "", submit_count, log_capture.getvalue(), "❌ No workspace loaded")
                     return
                 
                 print(f"[{datetime.now().strftime('%H:%M:%S')}] 🚀 Starting submission evaluation...")
@@ -1632,7 +1627,8 @@ def create_full_interface() -> gr.Blocks:
                 
                 # Return results to user IMMEDIATELY
                 yield (
-                    gr.update(selected=4),  # Stay on Results tab
+                    gr.update(visible=False),  # Hide challenge page
+                    gr.update(visible=True),   # Show results page
                     score_html, combined_diff, test_html, hints_html,
                     new_count,
                     debug_logs,
@@ -1695,7 +1691,7 @@ def create_full_interface() -> gr.Blocks:
                 debug_logs = log_capture.getvalue() + f"\n\n❌ ERROR:\n{error_details}"
                 sys.stdout = original_stdout  # Restore stdout
                 err = f"<p style='color:#ef4444;padding:20px;font-family:monospace;'>❌ Error during evaluation:<br>{exc}</p>"
-                yield (gr.update(selected=4), err, "", "", "", submit_count, debug_logs, debug_logs)
+                yield (gr.update(visible=False), gr.update(visible=True), err, "", "", "", submit_count, debug_logs, debug_logs)
             finally:
                 sys.stdout = original_stdout  # Always restore stdout
 
@@ -1757,7 +1753,8 @@ def create_full_interface() -> gr.Blocks:
             inputs=[submit_trigger, hints_used_state, submission_count_state,
                     workspace_state, hint_log_state, user_name_state],
             outputs=[
-                left_tabs,  # Switch to Results tab
+                challenge_page,  # Hide challenge page
+                results_page,    # Show results page
                 score_summary_html,
                 results_changes_html,
                 results_test_html,
@@ -1766,13 +1763,6 @@ def create_full_interface() -> gr.Blocks:
                 debug_console,
                 live_debug_console,
             ],
-        )
-        
-        # Test button to navigate to simple Test Page tab
-        test_results_btn.click(
-            test_results_navigation,
-            inputs=[],
-            outputs=[left_tabs],
         )
         
         send_btn.click(
