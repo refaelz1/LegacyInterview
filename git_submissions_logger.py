@@ -68,7 +68,7 @@ def push_submission_to_git(
         if not git_dir.exists():
             print("📂 Initializing Git repository...")
             subprocess.run(
-                ["git", "init"],
+                ["git", "init", "-b", "main"],
                 cwd=submissions_dir,
                 check=True,
                 capture_output=True
@@ -173,9 +173,17 @@ def push_submission_to_git(
             capture_output=True
         )
         
+        # Ensure branch is named 'main'
+        subprocess.run(
+            ["git", "branch", "-M", "main"],
+            cwd=submissions_dir,
+            check=True,
+            capture_output=True
+        )
+        
         print("🚀 Pushing to GitHub...")
         subprocess.run(
-            ["git", "push", "origin", "main"],
+            ["git", "push", "-u", "origin", "main"],
             cwd=submissions_dir,
             check=True,
             capture_output=True,
