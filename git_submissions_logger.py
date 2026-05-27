@@ -104,6 +104,20 @@ def push_submission_to_git(
                 # Repo might be empty, that's OK
                 pass
             
+            # Configure git user (required for commits)
+            subprocess.run(
+                ["git", "config", "user.email", "legacy-code-bot@example.com"],
+                cwd=submissions_dir,
+                check=True,
+                capture_output=True
+            )
+            subprocess.run(
+                ["git", "config", "user.name", "Legacy Code Bot"],
+                cwd=submissions_dir,
+                check=True,
+                capture_output=True
+            )
+            
             print("✅ Git repository initialized")
         
         # Create submission folder name
