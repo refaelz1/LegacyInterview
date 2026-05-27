@@ -51,8 +51,8 @@ def push_submission_to_git(
     """
     
     # Check if Git submissions repo is configured
-    submissions_repo = os.getenv("SUBMISSIONS_REPO_URL")
-    git_token = os.getenv("SUBMISSIONS_GIT_TOKEN")
+    submissions_repo = os.getenv("SUBMISSIONS_REPO_URL", "").strip()
+    git_token = os.getenv("SUBMISSIONS_GIT_TOKEN", "").strip()
     
     if not submissions_repo:
         print("⚠️ Git Submissions: SUBMISSIONS_REPO_URL not configured in .env")
