@@ -1636,8 +1636,6 @@ def create_full_interface() -> gr.Blocks:
                 )
                 
                 # Upload to cloud services in BACKGROUND THREAD (non-blocking)
-                # TEMPORARILY DISABLED - Testing without cloud uploads
-                """
                 def _background_upload():
                     student_name = user_name.strip() if user_name else "Anonymous"
                     
@@ -1684,7 +1682,7 @@ def create_full_interface() -> gr.Blocks:
                 # Start background upload (won't block UI)
                 upload_thread = threading.Thread(target=_background_upload, daemon=True)
                 upload_thread.start()
-                """
+                
             except Exception as exc:
                 import traceback
                 error_details = traceback.format_exc()
