@@ -370,8 +370,7 @@ footer svg { display: inline !important; }
 /* Results diff blocks */
 .diff-block { font-family: monospace; font-size: 0.85em; padding: 12px;
               border-radius: 8px; overflow-y: auto; max-height: 45vh;
-              background: #1e1e1e; color: #d4d4d4; }
-.diff-block div { margin: 0; padding: 2px 4px; white-space: pre-wrap; word-break: break-all; }
+              white-space: pre-wrap; background: #1e1e1e; color: #d4d4d4; }
 
 /* Challenge timer — pushed to the right corner of the header */
 .header-row { display: flex !important; align-items: center !important;
@@ -443,22 +442,15 @@ def _normalize(code: str) -> str:
 
 def _workspace_diff_html(cs: "ChallengeState") -> str:
     """
-    Show a unified diff for every file the student changed, compared to the
-    state they received.
-
-    For files the saboteur touched (cs.sabotaged_files): compare the locally
-    stored received-state snapshot vs the current disk content.
-    For every other modified file: compare git HEAD vs disk.
-
+    Show a unified diff for the target file the student changed.
+    Compare the locally stored received-state snapshot vs the current disk content.
     This ensures only the student's changes are shown — not the sabotage noise.
     """
-    import subprocess
-
     workspace        = cs.workspace.resolve()
     sabotaged_files  = cs.sabotaged_files   # {rel_posix: received_content}
     sections: list[str] = []
 
-    # ── 1. Files modified by the saboteur ────────────────────────────────────
+    # Show diff for files modified by the saboteur (the target file)
     for rel_posix, received_content in sabotaged_files.items():
         full_path = workspace / rel_posix
         if not full_path.exists():
@@ -471,40 +463,6 @@ def _workspace_diff_html(cs: "ChallengeState") -> str:
             f"<h4 style='color:#94a3b8;margin:10px 0 4px;font-family:monospace;'>"
             f"📄 {rel_posix}</h4>" + diff
         )
-
-    # ── 2. Other modified files via git diff ──────────────────────────────────
-    try:
-        proc = subprocess.run(
-            ["git", "diff", "HEAD", "--name-only"],
-            cwd=str(workspace), capture_output=True, text=True,
-            encoding="utf-8", timeout=10,
-        )
-        for changed_rel in proc.stdout.splitlines():
-            changed_posix = changed_rel.replace("\\", "/")
-            if changed_posix in sabotaged_files:
-                continue          # already handled above
-            if not changed_rel.endswith(".py"):
-                continue
-            orig_proc = subprocess.run(
-                ["git", "show", f"HEAD:{changed_rel}"],
-                cwd=str(workspace), capture_output=True, text=True,
-                encoding="utf-8", timeout=10,
-            )
-            if orig_proc.returncode != 0:
-                continue
-            full_path = workspace / changed_rel
-            if not full_path.exists():
-                continue
-            current = full_path.read_text(encoding="utf-8")
-            if _normalize(current) == _normalize(orig_proc.stdout):
-                continue
-            diff = _diff_html(orig_proc.stdout, current, changed_posix, changed_posix)
-            sections.append(
-                f"<h4 style='color:#94a3b8;margin:10px 0 4px;font-family:monospace;'>"
-                f"📄 {changed_posix}</h4>" + diff
-            )
-    except Exception:
-        pass
 
     if not sections:
         return "<div style='color:#22c55e;padding:12px;'>No changes detected in workspace.</div>"
@@ -558,15 +516,15 @@ def _diff_html(a: str, b: str, from_label: str, to_label: str,
     for line in diff:
         escaped = line.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
         if line.startswith("+++") or line.startswith("---"):
-            html_lines.append(f'<div style="color:#888;font-style:italic;">{escaped}</div>')
+            html_lines.append(f'<span style="color:#888;font-style:italic;">{escaped}</span><br>')
         elif line.startswith("@@"):
-            html_lines.append(f'<div style="color:#60a5fa;">{escaped}</div>')
+            html_lines.append(f'<span style="color:#60a5fa;">{escaped}</span><br>')
         elif line.startswith("+"):
-            html_lines.append(f'<div style="color:#22c55e;background:#052e16;">{escaped}</div>')
+            html_lines.append(f'<span style="color:#22c55e;background:#052e16;padding:2px 4px;">{escaped}</span><br>')
         elif line.startswith("-"):
-            html_lines.append(f'<div style="color:#ef4444;background:#2d0a0a;">{escaped}</div>')
+            html_lines.append(f'<span style="color:#ef4444;background:#2d0a0a;padding:2px 4px;">{escaped}</span><br>')
         else:
-            html_lines.append(f'<div style="color:#d4d4d4;">{escaped}</div>')
+            html_lines.append(f'<span style="color:#d4d4d4;">{escaped}</span><br>')
 
     return (
         '<div class="diff-block">'
@@ -1522,11 +1480,14 @@ def create_full_interface() -> gr.Blocks:
             if not workspace_path:
                 diff = "<p style='color:#888'>No challenge loaded.</p>"
             else:
-                # Save code from editor, then read from disk for comparison
-                # (Gradio code_editor doesn't always pass updated content reliably)
-                cs = ChallengeState(workspace_path)
-                cs.write_target(code)
-                diff = _workspace_diff_html(cs)
+                try:
+                    # Save code from editor, then read from disk for comparison
+                    # (Gradio code_editor doesn't always pass updated content reliably)
+                    cs = ChallengeState(workspace_path)
+                    cs.write_target(code)
+                    diff = _workspace_diff_html(cs)
+                except Exception as e:
+                    diff = f"<p style='color:#ef4444;'>Error generating diff: {str(e)[:200]}</p>"
             return (gr.update(selected=3), diff)
 
         def on_revert(workspace_path):
