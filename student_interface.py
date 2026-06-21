@@ -59,34 +59,7 @@ except ImportError:
 
 # ── API Key Validation ────────────────────────────────────────────────────────
 
-def validate_openai_key(api_key: str) -> tuple[bool, str]:
-    """Validate OpenAI API key by making a test call."""
-    logger.info("Validating OpenAI API key...")
-    
-    if not api_key or not api_key.startswith("sk-"):
-        logger.warning("Invalid API key format")
-        return False, "❌ Invalid API key format. Must start with 'sk-'"
-    
-    try:
-        os.environ["OPENAI_API_KEY"] = api_key
-        from langchain_openai import ChatOpenAI
-        logger.info("Making test call to OpenAI...")
-        llm = ChatOpenAI(model="gpt-4o", temperature=0, request_timeout=5, max_tokens=5)
-        llm.invoke("test")
-        logger.info("API key validated successfully")
-        return True, "✅ API key validated!"
-    except Exception as e:
-        error = str(e)
-        logger.warning(f"API key validation failed: {error}")
-        if "401" in error or "Incorrect API key" in error:
-            return False, "❌ Invalid API key"
-        elif "quota" in error.lower():
-            return False, "⚠️ API key valid but no quota remaining"
-        elif "timeout" in error.lower():
-            logger.info("Validation timed out but accepting key")
-            return True, "✅ Key accepted (validation timed out - will verify during use)"
-        logger.info("Couldn't fully verify but accepting key")
-        return True, "✅ Key accepted (couldn't fully verify)"
+from llm_config import validate_api_key as validate_openai_key
 
 
 # ── Challenge state loader ────────────────────────────────────────────────────
@@ -397,7 +370,8 @@ footer svg { display: inline !important; }
 /* Results diff blocks */
 .diff-block { font-family: monospace; font-size: 0.85em; padding: 12px;
               border-radius: 8px; overflow-y: auto; max-height: 45vh;
-              white-space: pre; background: #1e1e1e; color: #d4d4d4; }
+              background: #1e1e1e; color: #d4d4d4; }
+.diff-block div { margin: 0; padding: 2px 4px; white-space: pre-wrap; word-break: break-all; }
 
 /* Challenge timer — pushed to the right corner of the header */
 .header-row { display: flex !important; align-items: center !important;
@@ -584,19 +558,19 @@ def _diff_html(a: str, b: str, from_label: str, to_label: str,
     for line in diff:
         escaped = line.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
         if line.startswith("+++") or line.startswith("---"):
-            html_lines.append(f'<span style="color:#888;font-style:italic;">{escaped}</span>')
+            html_lines.append(f'<div style="color:#888;font-style:italic;">{escaped}</div>')
         elif line.startswith("@@"):
-            html_lines.append(f'<span style="color:#60a5fa;">{escaped}</span>')
+            html_lines.append(f'<div style="color:#60a5fa;">{escaped}</div>')
         elif line.startswith("+"):
-            html_lines.append(f'<span style="color:#22c55e;background:#052e16;">{escaped}</span>')
+            html_lines.append(f'<div style="color:#22c55e;background:#052e16;">{escaped}</div>')
         elif line.startswith("-"):
-            html_lines.append(f'<span style="color:#ef4444;background:#2d0a0a;">{escaped}</span>')
+            html_lines.append(f'<div style="color:#ef4444;background:#2d0a0a;">{escaped}</div>')
         else:
-            html_lines.append(f'<span style="color:#d4d4d4;">{escaped}</span>')
+            html_lines.append(f'<div style="color:#d4d4d4;">{escaped}</div>')
 
     return (
         '<div class="diff-block">'
-        + "\n".join(html_lines)
+        + "".join(html_lines)
         + "</div>"
     )
 
