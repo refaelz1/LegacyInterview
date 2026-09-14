@@ -86,6 +86,29 @@ PROJECT-SPECIFIC TEST DESIGN RULES:
 - Avoid generic tests that would still pass if the implementation had a subtle logical bug.
 - Prefer inputs that make multi-step behavioral mistakes visible rather than cosmetic differences.
 
+DIVERSITY REQUIREMENTS:
+- All 25 test cases must be DISTINCT. Do not repeat the same args.
+- Avoid near-duplicate tests that only change one number while keeping the same overall shape.
+- Vary both the VALUES and the STRUCTURE of inputs whenever the function allows it.
+- Cover multiple input families, not one repeated pattern.
+- If the function accepts numbers, vary sign, zero, small values, boundary-like values, and larger values.
+- If the function accepts strings, vary empty strings, short strings, longer strings, spacing,
+  punctuation, repeated characters, and mixed casing when behaviorally relevant.
+- If the function accepts lists, vary length, ordering, duplicates, empty lists, single-item lists,
+  mixed magnitudes, and repeated values when relevant.
+- If the function accepts dictionaries, vary empty dicts, missing-like shapes, different key counts,
+  and value patterns when relevant.
+- If the function has multiple arguments, vary their combinations rather than changing only the first one.
+- Include a balanced mix of normal, edge, boundary, and tricky cases.
+- Aim for at least 8 clearly different input patterns across the 25 tests.
+- Prefer semantically different scenarios over superficial numeric tweaks.
+
+FINAL SELF-CHECK BEFORE RETURNING:
+- Are all 25 args strings unique?
+- Are there multiple input shapes rather than one repeated template?
+- Would these tests catch different kinds of logical mistakes, not just one narrow case?
+- If the set feels repetitive, rewrite it before returning.
+
 Focus on:
 - Normal cases
 - Edge cases (empty, None, zero, negative)
@@ -777,6 +800,67 @@ def _variables_were_renamed(original_func: str, sabotaged_func: str) -> bool:
     return bool(orig - sabot)
 
 
+def _normalize_test_args(args_text: str) -> str:
+    return re.sub(r"\s+", "", str(args_text or ""))
+
+
+def _value_diversity_bucket(value) -> str:
+    if value is None:
+        return "none"
+    if isinstance(value, bool):
+        return f"bool:{value}"
+    if isinstance(value, int):
+        if value == 0:
+            return "int:zero"
+        if value < 0:
+            return "int:neg"
+        if value <= 3:
+            return "int:small"
+        if value <= 20:
+            return "int:medium"
+        return "int:large"
+    if isinstance(value, float):
+        if value == 0:
+            return "float:zero"
+        if value < 0:
+            return "float:neg"
+        if abs(value) < 1:
+            return "float:fraction"
+        if abs(value) <= 20:
+            return "float:medium"
+        return "float:large"
+    if isinstance(value, str):
+        if value == "":
+            return "str:empty"
+        if len(value) == 1:
+            return "str:char"
+        if len(value) <= 5:
+            return "str:short"
+        if len(value) <= 20:
+            return "str:medium"
+        return "str:long"
+    if isinstance(value, list):
+        elem_types = sorted({type(item).__name__ for item in value})
+        size = "empty" if not value else "one" if len(value) == 1 else "short" if len(value) <= 4 else "long"
+        return f"list:{size}:{','.join(elem_types) or 'none'}"
+    if isinstance(value, dict):
+        key_types = sorted({type(k).__name__ for k in value})
+        val_types = sorted({type(v).__name__ for v in value.values()})
+        size = "empty" if not value else "small" if len(value) <= 3 else "large"
+        return f"dict:{size}:{','.join(key_types) or 'none'}:{','.join(val_types) or 'none'}"
+    return type(value).__name__
+
+
+def _test_case_diversity_signature(args_text: str) -> str:
+    try:
+        value = ast.literal_eval(args_text)
+        if not isinstance(value, tuple):
+            value = (value,)
+        return "|".join(_value_diversity_bucket(item) for item in value)
+    except Exception:
+        return f"raw:{_normalize_test_args(args_text)}"
+
+
 def _generate_tests_for_function(
     func_source: str,
     func_name: str,
@@ -821,14 +905,35 @@ def _generate_tests_for_function(
             data = _parse_response(response.content)
             
             test_cases = data.get("test_cases", [])
+            unique_args = {
+                _normalize_test_args(test.get("args", "") or test.get("test_args", ""))
+                for test in test_cases
+                if test.get("args", "") or test.get("test_args", "")
+            }
+            diversity_signatures = {
+                _test_case_diversity_signature(test.get("args", "") or test.get("test_args", ""))
+                for test in test_cases
+                if test.get("args", "") or test.get("test_args", "")
+            }
             
-            if len(test_cases) >= 20:  # Accept at least 20 tests (requested 25)
+            if (
+                len(test_cases) >= 20
+                and len(unique_args) >= max(18, int(len(test_cases) * 0.8))
+                and len(diversity_signatures) >= min(8, len(unique_args))
+            ):
                 if debug_mode:
-                    print(f"[test_gen] OK: Generated {len(test_cases)} tests (requested 25)")
+                    print(
+                        f"[test_gen] OK: Generated {len(test_cases)} tests "
+                        f"with {len(unique_args)} unique args and "
+                        f"{len(diversity_signatures)} diversity patterns"
+                    )
                 return data
             
             if debug_mode:
-                print(f"[test_gen] Too few tests: got {len(test_cases)}, need at least 20, retrying...")
+                print(
+                    f"[test_gen] Insufficient diversity: count={len(test_cases)}, "
+                    f"unique={len(unique_args)}, patterns={len(diversity_signatures)}. Retrying..."
+                )
         
         except json.JSONDecodeError as e:
             if debug_mode:

@@ -13,7 +13,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from langchain_openai import ChatOpenAI
+from llm_config import get_llm
 from langchain_core.messages import SystemMessage, HumanMessage
 
 # Cumulative penalty after N hints used (index = number of hints)
@@ -249,7 +249,7 @@ def llm_score_submission(
     )
 
     try:
-        llm = ChatOpenAI(model="gpt-4o", temperature=0, request_timeout=60)
+        llm = get_llm(temperature=0, request_timeout=60)
         response = llm.invoke([
             SystemMessage(content=_LLM_SYSTEM_PROMPT),
             HumanMessage(content=human_text),
@@ -388,6 +388,10 @@ def evaluate_submission(
                     "unfixed": True,
                 })
 
+    # If none of the injected bug functions were changed, the submission did not
+    # attempt the actual fix and should receive no credit.
+    touched_bug_function = any(fn and fn in changed_names for fn in all_bug_names)
+
     # Collect per-test results for the "after" state (offset secret test numbers)
     offset = public_result["total"]
     sec_per_after = [{"num": t["num"] + offset, "status": t["status"]} for t in secret_result.get("per_test", [])]
@@ -402,17 +406,23 @@ def evaluate_submission(
     else:
         before_passed, before_total, per_test_before = 0, combined_total, []
 
-    # LLM scores the submission 0-100
-    llm_result = llm_score_submission(
-        changed_funcs=changed_funcs,
-        test_before_passed=before_passed,
-        test_before_total=before_total,
-        test_after_passed=combined_passed,
-        test_after_total=combined_total,
-        test_output=combined_output,
-        per_test_before=per_test_before,
-        per_test_after=per_test_after,
-    )
+    # LLM scores the submission 0-100 unless the student never touched a bugged function.
+    if all_bug_names and not touched_bug_function:
+        llm_result = {
+            "score": 0,
+            "explanation": "No injected bug function was changed, so the submission receives no credit.",
+        }
+    else:
+        llm_result = llm_score_submission(
+            changed_funcs=changed_funcs,
+            test_before_passed=before_passed,
+            test_before_total=before_total,
+            test_after_passed=combined_passed,
+            test_after_total=combined_total,
+            test_output=combined_output,
+            per_test_before=per_test_before,
+            per_test_after=per_test_after,
+        )
 
     penalty    = hint_penalty(hints_used)
     total      = max(0, llm_result["score"] - penalty)
