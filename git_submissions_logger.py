@@ -20,6 +20,24 @@ from pathlib import Path
 from typing import Optional
 
 
+def _git_env() -> dict:
+    env = os.environ.copy()
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GCM_INTERACTIVE"] = "Never"
+    env["GIT_ASKPASS"] = ""
+    return env
+
+
+def _repo_url_with_token(repo_url: str, git_token: str) -> str:
+    repo_url = (repo_url or "").strip()
+    git_token = (git_token or "").strip()
+    if not repo_url or not git_token:
+        return repo_url
+    if "@" in repo_url.split("//", 1)[-1]:
+        return repo_url
+    return repo_url.replace("https://", f"https://{git_token}@", 1)
+
+
 def push_submission_to_git(
     student_name: str,
     repo_url: str,
@@ -53,6 +71,8 @@ def push_submission_to_git(
     # Check if Git submissions repo is configured
     submissions_repo = os.getenv("SUBMISSIONS_REPO_URL", "").strip()
     git_token = os.getenv("SUBMISSIONS_GIT_TOKEN", "").strip()
+    repo_push_url = _repo_url_with_token(submissions_repo, git_token)
+    git_env = _git_env()
     
     if not submissions_repo:
         print("⚠️ Git Submissions: SUBMISSIONS_REPO_URL not configured in .env")
@@ -71,26 +91,18 @@ def push_submission_to_git(
                 ["git", "init", "-b", "main"],
                 cwd=submissions_dir,
                 check=True,
-                capture_output=True
+                capture_output=True,
+                env=git_env,
             )
             
             # Configure remote with token if available
-            if git_token:
-                # Format: https://TOKEN@github.com/user/repo.git
-                repo_with_token = submissions_repo.replace("https://", f"https://{git_token}@")
-                subprocess.run(
-                    ["git", "remote", "add", "origin", repo_with_token],
-                    cwd=submissions_dir,
-                    check=True,
-                    capture_output=True
-                )
-            else:
-                subprocess.run(
-                    ["git", "remote", "add", "origin", submissions_repo],
-                    cwd=submissions_dir,
-                    check=True,
-                    capture_output=True
-                )
+            subprocess.run(
+                ["git", "remote", "add", "origin", repo_push_url or submissions_repo],
+                cwd=submissions_dir,
+                check=True,
+                capture_output=True,
+                env=git_env,
+            )
             
             # Pull existing commits if repo exists
             try:
@@ -98,7 +110,8 @@ def push_submission_to_git(
                     ["git", "pull", "origin", "main"],
                     cwd=submissions_dir,
                     check=True,
-                    capture_output=True
+                    capture_output=True,
+                    env=git_env,
                 )
             except subprocess.CalledProcessError:
                 # Repo might be empty, that's OK
@@ -109,16 +122,43 @@ def push_submission_to_git(
                 ["git", "config", "user.email", "legacy-code-bot@example.com"],
                 cwd=submissions_dir,
                 check=True,
-                capture_output=True
+                capture_output=True,
+                env=git_env,
             )
             subprocess.run(
                 ["git", "config", "user.name", "Legacy Code Bot"],
                 cwd=submissions_dir,
                 check=True,
-                capture_output=True
+                capture_output=True,
+                env=git_env,
             )
             
             print("✅ Git repository initialized")
+
+        # Always refresh the remote URL so changed tokens/config are picked up.
+        remote_url = repo_push_url or submissions_repo
+        subprocess.run(
+            ["git", "remote", "set-url", "origin", remote_url],
+            cwd=submissions_dir,
+            check=True,
+            capture_output=True,
+            env=git_env,
+        )
+
+        # Sync the local backup repo with the remote on every run so later pushes
+        # do not fail when the remote has advanced.
+        try:
+            subprocess.run(
+                ["git", "pull", "--rebase", "origin", "main"],
+                cwd=submissions_dir,
+                check=True,
+                capture_output=True,
+                env=git_env,
+                timeout=30,
+            )
+        except subprocess.CalledProcessError:
+            # The remote may be empty or the branch may not exist yet.
+            pass
         
         # Create submission folder name
         timestamp = datetime.now().strftime("%Y-%m-%d_%H%M")
@@ -162,7 +202,8 @@ def push_submission_to_git(
             ["git", "add", "."],
             cwd=submissions_dir,
             check=True,
-            capture_output=True
+            capture_output=True,
+            env=git_env,
         )
         
         commit_message = f"Add submission: {student_name} - {repo_name} ({score}/{total_tests*10} pts)"
@@ -170,7 +211,8 @@ def push_submission_to_git(
             ["git", "commit", "-m", commit_message],
             cwd=submissions_dir,
             check=True,
-            capture_output=True
+            capture_output=True,
+            env=git_env,
         )
         
         # Ensure branch is named 'main'
@@ -178,7 +220,8 @@ def push_submission_to_git(
             ["git", "branch", "-M", "main"],
             cwd=submissions_dir,
             check=True,
-            capture_output=True
+            capture_output=True,
+            env=git_env,
         )
         
         print("🚀 Pushing to GitHub...")
@@ -187,14 +230,18 @@ def push_submission_to_git(
             cwd=submissions_dir,
             check=True,
             capture_output=True,
-            timeout=30
+            timeout=30,
+            env=git_env,
         )
         
         print(f"✅ Pushed to Git: {folder_name}")
         return True
         
     except subprocess.CalledProcessError as e:
-        print(f"⚠️ Git command failed: {e.stderr.decode() if e.stderr else str(e)}")
+        stderr = e.stderr.decode(errors="replace") if isinstance(e.stderr, bytes) else (e.stderr or "")
+        stdout = e.stdout.decode(errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
+        detail = stderr.strip() or stdout.strip() or str(e)
+        print(f"⚠️ Git command failed: {detail}")
         return False
     except Exception as e:
         print(f"⚠️ Git submission failed: {type(e).__name__}: {e}")
