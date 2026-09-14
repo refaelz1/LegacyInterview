@@ -6,7 +6,7 @@ import random
 import re
 import textwrap
 
-from langchain_openai import ChatOpenAI
+from llm_config import get_llm
 from langchain_core.messages import SystemMessage, HumanMessage
 
 from architect.state import ArchitectState
@@ -73,6 +73,19 @@ Return ONLY valid JSON (no markdown) with EXACTLY 25 test cases:
 CRITICAL: The "args" value must be a STRING, not actual Python syntax!
 Use double quotes around the tuple literal string.
 
+PROJECT-SPECIFIC TEST DESIGN RULES:
+- Do NOT create tests that only check formatting, capitalization, lowercase/uppercase differences,
+    whitespace edits, comment changes, or naming-only behavior.
+- Prefer tests that validate real behavior and final outputs.
+- Prefer tests that exercise logic, control flow, data transformation, scoring, filtering,
+    aggregation, fallback selection, state propagation, or helper interaction when relevant.
+- Include cases that would distinguish a correct implementation from a subtly wrong but still
+    executable implementation.
+- Include at least a few cases that stress edge conditions, stale state, boundary values,
+    ordering, partial success, or fallback precedence when the function shape suggests them.
+- Avoid generic tests that would still pass if the implementation had a subtle logical bug.
+- Prefer inputs that make multi-step behavioral mistakes visible rather than cosmetic differences.
+
 Focus on:
 - Normal cases
 - Edge cases (empty, None, zero, negative)
@@ -91,7 +104,14 @@ You will receive:
 1. A Python function (ORIGINAL, working correctly)
 2. Test cases with their CURRENT outputs on the original function
 
-Your task: Inject ONE simple, logical bug so that AT LEAST HALF of the tests will produce DIFFERENT outputs.
+Your task: Inject EXACTLY ONE meaningful, logical bug so that AT LEAST HALF of the tests will produce DIFFERENT outputs.
+
+PRIMARY GOAL:
+- Create a realistic bug that produces behaviorally incorrect results while keeping the code
+    executable, deterministic, and stable.
+- Prefer a subtle logical defect over an obvious breakage.
+- Prefer a bug that looks like a plausible implementation mistake or reasonable but incorrect
+    design choice.
 
 🚨 ABSOLUTELY CRITICAL - NO EXCEPTIONS ALLOWED:
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -108,7 +128,9 @@ The buggy function MUST run without throwing ANY exceptions!
 3. Ask: "Could this bug cause an IndexError?" → If yes, choose different bug
 4. Ask: "Could this bug cause RecursionError?" → If yes, choose different bug  
 5. Ask: "Will this bug change the output for at least 50% of tests?" → If no, make bug stronger
-6. ONLY after passing ALL checks above → write the code
+6. Ask: "Is this bug only a typo, capitalization change, or cosmetic edit?" → If yes, reject it
+7. Ask: "Does this bug still look like realistic production code?" → If no, rewrite it
+8. ONLY after passing ALL checks above → write the code
 
 REAL-WORLD EXAMPLES OF BUGS THAT WERE REJECTED:
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -146,6 +168,15 @@ EXAMPLES OF SAFE BUGS (ALWAYS DO THESE):
 ✅ string[:1].upper() → string[:1].lower()  (wrong case, works even on empty string)
 ✅ return lst[-1:] → return lst[-2:]  (safe slicing, returns empty list if too short)
 
+FORBIDDEN TRIVIAL BUG STYLES (NEVER DO THESE):
+❌ Capitalization-only or lowercase/uppercase-only edits
+❌ Whitespace-only or formatting-only edits
+❌ Typo-only edits that are obvious to spot
+❌ Renaming-only changes
+❌ Comment-only or docstring-only changes
+❌ Bugs that are visible from a syntax error or import error
+❌ Bugs that simply stop the application from starting
+
 CRITICAL REQUIREMENT:
 - You MUST mentally trace through EACH test case on both the original and buggy versions
 - If a test shows the SAME output on both versions, the bug is TOO SUBTLE or in the WRONG place
@@ -162,12 +193,32 @@ BEST BUG TYPES - Choose SIMPLE logical errors (choose ONE that WILL affect the t
 6. Wrong variable name: use wrong variable in expression
 7. Wrong return statement: return final list with last/first element modified (if list is never empty)
 
+PREFERRED NON-TRIVIAL BUG FAMILIES:
+8. Incorrect fallback precedence between a computed value, a default, and a user-provided value
+9. Stale state reuse: use a value before it is updated or reuse an earlier derived value
+10. Mutation vs copy confusion: update the wrong container or return a reused mutable result
+11. Incorrect filtering, deduplication, or aggregation that preserves plausibility but changes meaning
+12. Ordering mistakes: sort, merge, or apply steps in the wrong order while keeping valid output
+13. Partial-success misclassification: treat incomplete success as full success
+14. Normalization mismatch across steps: normalize one side but not the corresponding comparison input
+15. Helper propagation bug: return a structurally valid but semantically wrong intermediate value
+
+PROJECT-SPECIFIC PREFERENCES:
+- Prefer bugs in scoring, challenge evaluation, state updates, hint accounting, submission
+    verification, diff interpretation, logging metadata, or orchestration.
+- Prefer bugs that can be hidden across 2-3 related functions when a helper is available.
+- It is acceptable to add a small amount of realistic-looking but harmless logic if it helps
+    camouflage the defect, but avoid excessive dead code or absurd branches.
+- The bug should ideally survive basic smoke behavior and only fail meaningful behavioral checks.
+
 AVOID THESE (too complex or obscure):
 - Bitwise operations (unless the function already uses them)
 - Complex string manipulations that look intentional
 - Type conversions that seem unnatural
 - Lambda expressions or comprehensions changes (unless simple)
 - ANY changes that could cause exceptions!
+- Random, time-dependent, race-condition, or network-dependent behavior
+- Large deletions or drastic rewrites that make the bug obvious
 
 EXAMPLE - GOOD BUG SELECTION:
 Test 1: input [1,2,3,4], output [2,3,4,5]  
@@ -178,13 +229,15 @@ Test 2: input [10,20,30], output [20,30,40]
 
 CRITICAL RULES:
 - Choose a SIMPLE, LOGICAL error that a human might make
-- Change EXACTLY ONE thing (one operator, one number, one variable name)
+- Change the SMALLEST number of logically related things needed to create ONE coherent bug
 - Bug must cause WRONG OUTPUT (not crashes!)
 - Do NOT add comments
 - Do NOT rename function or parameters
 - Function must still RUN without exceptions on all test inputs
 - At least HALF of the provided tests must produce DIFFERENT outputs
 - Bug should be the kind that could happen during normal coding
+- The bug should not be solvable by only changing capitalization, whitespace, or one obvious typo
+- The bug should require reasoning about logic, state, control flow, or data transformation
 - VERIFY: No IndexError, KeyError, TypeError, or any other exception possible!
 
 Return ONLY valid JSON (no markdown):
@@ -229,6 +282,13 @@ CRITICAL TEST CASE REQUIREMENTS:
 You must create EXACTLY 3 PUBLIC tests and EXACTLY 3 SECRET tests.
 Each test must be specifically designed to expose YOUR specific bug!
 
+PROJECT-SPECIFIC QUALITY BAR:
+- The injected bug must be logical, subtle, deterministic, and behaviorally meaningful.
+- Do NOT rely on capitalization-only, lowercase/uppercase-only, typo-only, whitespace-only,
+  formatting-only, comment-only, or import-related defects.
+- Prefer tests that exercise logic across multiple steps or helper interactions when applicable.
+- The best bug returns plausible but incorrect outputs without crashing the application.
+
 PUBLIC TESTS (test_cases_public) - EXACTLY 3 TESTS:
 - Test #1: Normal case that should FAIL because of your bug
 - Test #2: Edge case that exposes your bug clearly
@@ -249,6 +309,8 @@ MANDATORY REQUIREMENT:
 - If you injected "range(n-1)" bug → test with lists of different lengths
 - If you injected "<=" bug → test with values exactly at the boundary
 - If you injected wrong variable → test where that variable matters
+- If you injected a fallback/state/aggregation bug → include tests that make the incorrect choice visible
+- If the bug spans helper behavior → test the surface behavior, not just an isolated trivial case
 - Your tests MUST actually catch YOUR SPECIFIC bug!
 - DO NOT create generic tests that pass despite the bug!
 
@@ -257,6 +319,7 @@ TEST VALIDATION:
 - If bug is in loop condition → tests must trigger loop edge cases
 - If bug is in comparison → tests must hit the comparison boundary
 - NO TEST should crash with exceptions - only wrong output values
+- Tests must fail because of behavioral logic mistakes, not because of cosmetic differences
 
 Critical rules:
 - sabotaged_function_code must be ONLY the function definition (def ...: ...) — nothing before or after.
@@ -1960,7 +2023,7 @@ def saboteur_init(state: ArchitectState) -> ArchitectState:
         print(f"[saboteur_init] Trying {len(candidate_files)} candidate files in random order")
     
     # Initialize data structures for collecting bugs across all files
-    llm = ChatOpenAI(model="gpt-4o", temperature=0.3, request_timeout=60)
+    llm = get_llm(temperature=0.3, request_timeout=60)
     all_bugs_data = []
     bug_specific_tests = {}  # {func_name: [test cases that detect this bug]}
     successful_funcs = []  # Track which functions actually got bugs
@@ -2706,7 +2769,7 @@ def inflate_hierarchy(state: ArchitectState) -> ArchitectState:
         f"FUNCTIONS TO INFLATE:\n{chain_source}"
     )
 
-    llm = ChatOpenAI(model="gpt-4o", temperature=0.3, request_timeout=60)
+    llm = get_llm(temperature=0.3, request_timeout=60)
     try:
         response = llm.invoke([HumanMessage(content=prompt)])
         snippet = _strip_markdown_code(response.content)
