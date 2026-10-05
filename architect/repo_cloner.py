@@ -29,7 +29,7 @@ def _rmtree_with_retry(path: str, retries: int = 3, delay: float = 1.5) -> None:
     """Remove a directory tree, retrying on Windows file-lock errors."""
     for attempt in range(retries):
         try:
-            shutil.rmtree(path, onexc=_force_remove)
+            shutil.rmtree(path, onerror=_force_remove)
             return
         except PermissionError as exc:
             if attempt == retries - 1:
