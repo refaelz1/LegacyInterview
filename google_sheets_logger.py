@@ -44,6 +44,15 @@ def _ensure_sheet_headers(sheet) -> None:
     })
 
 
+def _write_next_row(sheet, row: list) -> None:
+    next_row = len(sheet.col_values(1)) + 1
+    end_column = chr(ord("A") + len(row) - 1)
+    sheet.update(
+        range_name=f"A{next_row}:{end_column}{next_row}",
+        values=[row],
+    )
+
+
 def log_to_google_sheets(
     student_name: str,
     repo_url: str,
@@ -139,8 +148,8 @@ def log_to_google_sheets(
             chat_text,
         ]
         
-        # Append row
-        sheet.append_row(row)
+        # Write deterministically to the next free row.
+        _write_next_row(sheet, row)
         
         print(f"✅ Logged to Google Sheets: {student_name} - Score: {score}")
         return True
