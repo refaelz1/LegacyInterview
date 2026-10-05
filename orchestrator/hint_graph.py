@@ -14,8 +14,8 @@ The graph:
 from typing import TypedDict
 
 from langgraph.graph import StateGraph, END
-from langchain_openai import ChatOpenAI
 from langchain_core.messages import HumanMessage, SystemMessage, AIMessage
+from llm_config import get_llm
 
 # Cumulative penalty table — index = number of hints used (mirrors scoring.py)
 _HINT_PENALTY = [0, 2, 6, 12, 20, 30]
@@ -314,7 +314,7 @@ At the very end of your response, write the following lines (each on its own lin
      HINT_SUMMARY: <one short sentence (max 120 chars) summarising what aspect of the bug you hinted at>
    Do NOT write HINT_SUMMARY if GAVE_HINT:NO.{_confirmed_hint_instruction}"""
 
-    llm = ChatOpenAI(model="gpt-4o", temperature=0.7, request_timeout=60)
+    llm = get_llm(temperature=0.7, request_timeout=60)
 
     # Reconstruct the conversation for the LLM
     lc_messages: list = [SystemMessage(content=system_prompt)]

@@ -201,6 +201,8 @@ def _score_file(path: str, target_nesting: int) -> Tuple[int, int]:
 def map_files(state: ArchitectState) -> ArchitectState:
     clone_path = state["clone_path"]
     target_nesting = state["nesting_level"]
+    requested_bugs = max(1, state.get("num_bugs") or 1)
+    min_functions = max(2, min(5, requested_bugs + 1))
     suitable_files: list[tuple[int, int, str]] = []  # (func_count, line_count, path)
 
     for root, dirs, files in os.walk(clone_path):
@@ -221,8 +223,8 @@ def map_files(state: ArchitectState) -> ArchitectState:
                                  and not n.name.startswith("_") and not n.name.startswith("test"))
                 line_count = len(content.splitlines())
                 
-                # Only keep files with enough functions (at least 5 for multi-bug support)
-                if func_count >= 5:
+                # Keep smaller files in the fallback pool as long as they can plausibly host bug targets.
+                if func_count >= min_functions:
                     suitable_files.append((func_count, line_count, full))
             except:
                 continue  # Skip files that can't be parsed
@@ -246,7 +248,7 @@ def map_files(state: ArchitectState) -> ArchitectState:
 
     debug_mode = state.get("debug_mode", False)
     if debug_mode:
-        print(f"[mapper] Found {len(suitable_files)} suitable files (5+ functions each)")
+        print(f"[mapper] Found {len(suitable_files)} suitable files ({min_functions}+ functions each)")
         print(f"[mapper] WEIGHTED selection (longer files preferred): {chosen_path}")
         print(f"[mapper] Selected file: {chosen_func_count} functions, {chosen_line_count} lines")
         print(f"[mapper] {len(candidate_files)} total candidates available as fallback")

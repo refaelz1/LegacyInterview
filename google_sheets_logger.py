@@ -9,6 +9,40 @@ import os
 from datetime import datetime
 from typing import Optional
 
+from dotenv import load_dotenv
+
+
+load_dotenv()
+
+
+SUMMARY_HEADERS = [
+    "תאריך ושעה",
+    "שם סטודנט",
+    "אתגר",
+    "GitHub Repository",
+    "קובץ יעד",
+    "ציון",
+    "הינטים",
+    "טסטים שעברו",
+    "הצליח?",
+    "סוג תוצאה",
+    "נגעה בפונקציית באג?",
+    "תיאור הבאג",
+    "התכתבות עם הצ'אט",
+]
+
+
+def _ensure_sheet_headers(sheet) -> None:
+    current_headers = sheet.row_values(1)
+    if current_headers[:len(SUMMARY_HEADERS)] == SUMMARY_HEADERS:
+        return
+
+    sheet.update(range_name="A1:M1", values=[SUMMARY_HEADERS])
+    sheet.format("A1:M1", {
+        "textFormat": {"bold": True},
+        "backgroundColor": {"red": 0.9, "green": 0.9, "blue": 0.9},
+    })
+
 
 def log_to_google_sheets(
     student_name: str,
@@ -19,6 +53,7 @@ def log_to_google_sheets(
     passed_tests: int,
     all_passed: bool,
     chat_history: list,
+    submission_record: Optional[dict] = None,
 ) -> bool:
     """
     Log submission to Google Sheets.
@@ -34,41 +69,41 @@ def log_to_google_sheets(
     
     try:
         import gspread
+        import json
         from google.oauth2.service_account import Credentials
         
-        # Check if service account file exists
-        service_account_file = "google-service-account.json"
-        if not os.path.exists(service_account_file):
-            print("⚠️ Google Sheets: service account file not found")
-            return False
+        # Try to get service account from environment variable first (for cloud deployment)
+        service_account_json = os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON")
         
-        # Authenticate
-        scopes = [
-            'https://www.googleapis.com/auth/spreadsheets',
-            'https://www.googleapis.com/auth/drive'
-        ]
-        creds = Credentials.from_service_account_file(service_account_file, scopes=scopes)
+        if service_account_json:
+            # Parse JSON from environment variable
+            service_account_info = json.loads(service_account_json)
+            scopes = [
+                'https://www.googleapis.com/auth/spreadsheets',
+                'https://www.googleapis.com/auth/drive'
+            ]
+            creds = Credentials.from_service_account_info(service_account_info, scopes=scopes)
+        else:
+            # Fall back to file (for local development)
+            service_account_file = "google-service-account.json"
+            if not os.path.exists(service_account_file):
+                print("⚠️ Google Sheets: service account not configured (neither env var nor file)")
+                return False
+            
+            scopes = [
+                'https://www.googleapis.com/auth/spreadsheets',
+                'https://www.googleapis.com/auth/drive'
+            ]
+            creds = Credentials.from_service_account_file(service_account_file, scopes=scopes)
+        
         client = gspread.authorize(creds)
         
         # Open the sheet
         sheet = client.open_by_key(sheet_id).sheet1
         
-        # Initialize headers if this is the first time
+        # Initialize or migrate headers to the current schema.
         try:
-            if not sheet.row_values(1):  # Empty sheet
-                headers = [
-                    "תאריך ושעה",
-                    "שם סטודנט",
-                    "GitHub Repository",
-                    "ציון",
-                    "הינטים",
-                    "טסטים שעברו",
-                    "הצליח?",
-                    "התכתבות עם הצ'אט",
-                ]
-                sheet.append_row(headers)
-                # Make headers bold
-                sheet.format('A1:H1', {'textFormat': {'bold': True}})
+            _ensure_sheet_headers(sheet)
         except Exception as e:
             print(f"⚠️ Could not set headers: {e}")
         
@@ -83,15 +118,24 @@ def log_to_google_sheets(
             ])
         else:
             chat_text = "לא השתמש בהינטים"
+
+        challenge = submission_record.get("challenge", {}) if submission_record else {}
+        scoring = submission_record.get("scoring", {}) if submission_record else {}
+        submission = submission_record.get("submission", {}) if submission_record else {}
         
         row = [
             timestamp,
             student_name or "Anonymous",
+            challenge.get("challenge_id", ""),
             repo_url,
+            challenge.get("target_file", ""),
             score,
             hints_used,
             f"{passed_tests}/{total_tests}",
             "✅ הצליח" if all_passed else "❌ לא הצליח",
+            scoring.get("submission_outcome", ""),
+            "כן" if submission.get("touched_bug_function") else "לא",
+            challenge.get("bug_description", ""),
             chat_text,
         ]
         
@@ -138,32 +182,7 @@ def initialize_sheet_headers(sheet_id: Optional[str] = None) -> bool:
         
         sheet = client.open_by_key(sheet_id).sheet1
         
-        # Check if already has headers
-        if sheet.row_count > 0 and sheet.row_values(1):
-            print("✅ Sheet already has headers")
-            return True
-        
-        # Add headers
-        headers = [
-            "Timestamp",
-            "Student Name",
-            "Repository",
-            "Score",
-            "Hints Used",
-            "Tests Passed",
-            "All Passed?",
-            "Code Preview",
-            "Chat Summary"
-        ]
-        
-        sheet.append_row(headers)
-        
-        # Format headers (bold)
-        sheet.format("A1:I1", {
-            "textFormat": {"bold": True},
-            "backgroundColor": {"red": 0.9, "green": 0.9, "blue": 0.9}
-        })
-        
+        _ensure_sheet_headers(sheet)
         print("✅ Headers initialized!")
         return True
         

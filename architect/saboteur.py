@@ -833,12 +833,42 @@ def _value_diversity_bucket(value) -> str:
         if value == "":
             return "str:empty"
         if len(value) == 1:
-            return "str:char"
-        if len(value) <= 5:
-            return "str:short"
-        if len(value) <= 20:
-            return "str:medium"
-        return "str:long"
+            length_bucket = "char"
+        elif len(value) <= 5:
+            length_bucket = "short"
+        elif len(value) <= 20:
+            length_bucket = "medium"
+        else:
+            length_bucket = "long"
+
+        if value.islower():
+            case_bucket = "lower"
+        elif value.isupper():
+            case_bucket = "upper"
+        elif value[:1].isupper() and any(ch.islower() for ch in value[1:]):
+            case_bucket = "title"
+        elif any(ch.isupper() for ch in value) and any(ch.islower() for ch in value):
+            case_bucket = "mixed"
+        else:
+            case_bucket = "other"
+
+        separator_flags = []
+        if "_" in value:
+            separator_flags.append("underscore")
+        if "-" in value:
+            separator_flags.append("hyphen")
+        if " " in value:
+            separator_flags.append("space")
+        if any(ch.isdigit() for ch in value):
+            separator_flags.append("digit")
+        if value[:1] == "_":
+            separator_flags.append("leading_us")
+        if value[-1:] == "_":
+            separator_flags.append("trailing_us")
+        if not separator_flags:
+            separator_flags.append("plain")
+
+        return f"str:{length_bucket}:{case_bucket}:{','.join(separator_flags)}"
     if isinstance(value, list):
         elem_types = sorted({type(item).__name__ for item in value})
         size = "empty" if not value else "one" if len(value) == 1 else "short" if len(value) <= 4 else "long"
@@ -859,6 +889,26 @@ def _test_case_diversity_signature(args_text: str) -> str:
         return "|".join(_value_diversity_bucket(item) for item in value)
     except Exception:
         return f"raw:{_normalize_test_args(args_text)}"
+
+
+def _single_string_argument_cases(test_cases: list[dict]) -> bool:
+    parsed_cases = 0
+    for test in test_cases:
+        args_text = test.get("args", "") or test.get("test_args", "")
+        if not args_text:
+            continue
+        try:
+            value = ast.literal_eval(args_text)
+            if not isinstance(value, tuple):
+                value = (value,)
+        except Exception:
+            return False
+
+        parsed_cases += 1
+        if len(value) != 1 or not isinstance(value[0], str):
+            return False
+
+    return parsed_cases > 0
 
 
 def _generate_tests_for_function(
@@ -915,11 +965,14 @@ def _generate_tests_for_function(
                 for test in test_cases
                 if test.get("args", "") or test.get("test_args", "")
             }
+            required_patterns = min(8, len(unique_args))
+            if _single_string_argument_cases(test_cases):
+                required_patterns = min(4, len(unique_args))
             
             if (
                 len(test_cases) >= 20
                 and len(unique_args) >= max(18, int(len(test_cases) * 0.8))
-                and len(diversity_signatures) >= min(8, len(unique_args))
+                and len(diversity_signatures) >= required_patterns
             ):
                 if debug_mode:
                     print(
@@ -2005,11 +2058,13 @@ def _pick_simple_functions(source: str, n_funcs: int, llm, exclude: set[str] | N
         func_code = "\n".join(source_lines[node.lineno-1:node.end_lineno])
         candidates.append((node.name, func_code))
     
-    if len(candidates) < n_funcs:
-        return []  # Not enough functions
+    if not candidates:
+        return []
+
+    requested_funcs = min(n_funcs, len(candidates))
     
     # Step 2: Use GPT to select best functions for bug injection
-    print(f"[picker] Found {len(candidates)} candidate functions, asking GPT to select best {n_funcs}...")
+    print(f"[picker] Found {len(candidates)} candidate functions, asking GPT to select best {requested_funcs}...")
     
     try:
         # Build prompt with function previews
@@ -2020,7 +2075,7 @@ def _pick_simple_functions(source: str, n_funcs: int, llm, exclude: set[str] | N
         
         prompt = f"""You are an expert code analyst selecting functions for bug injection in a coding challenge.
 
-TASK: Select the {n_funcs} BEST functions from the candidates below for injecting subtle logical bugs.
+TASK: Select the {requested_funcs} BEST functions from the candidates below for injecting subtle logical bugs.
 
 SELECTION CRITERIA (in priority order):
 1. TESTABILITY: Functions with clear inputs/outputs and deterministic behavior
@@ -2037,7 +2092,7 @@ OUTPUT FORMAT (JSON only, no explanation):
     "selected_functions": ["function_name_1", "function_name_2", ...]
 }}
 
-Return EXACTLY {n_funcs} function names. Choose functions that would make good challenge candidates."""
+Return EXACTLY {requested_funcs} function names if possible. If fewer candidates are truly suitable, return as many suitable names as you can. Choose functions that would make good challenge candidates."""
 
         response = llm.invoke([HumanMessage(content=prompt)])
         response_text = response.content
@@ -2052,9 +2107,9 @@ Return EXACTLY {n_funcs} function names. Choose functions that would make good c
             valid_names = {name for name, _ in candidates}
             selected = [name for name in selected if name in valid_names]
             
-            if len(selected) >= n_funcs:
-                print(f"[picker] GPT selected: {selected[:n_funcs]}")
-                return selected[:n_funcs]
+            if selected:
+                print(f"[picker] GPT selected: {selected[:requested_funcs]}")
+                return selected[:requested_funcs]
             else:
                 print(f"[picker] GPT returned only {len(selected)} valid functions, falling back to AST scoring...")
     
@@ -2095,9 +2150,9 @@ Return EXACTLY {n_funcs} function names. Choose functions that would make good c
     
     # Sort by score and take top candidates
     scored.sort(key=lambda x: x[0], reverse=True)
-    top_candidates = scored[:min(n_funcs * 3, len(scored))]
+    top_candidates = scored[:min(max(requested_funcs * 3, 8), len(scored))]
     random.shuffle(top_candidates)
-    return [name for _, name in top_candidates[:n_funcs]]
+    return [name for _, name in top_candidates[:requested_funcs]]
 
 
 def saboteur_init(state: ArchitectState) -> ArchitectState:
@@ -2150,7 +2205,8 @@ def saboteur_init(state: ArchitectState) -> ArchitectState:
         remaining_bugs = n_bugs - len(all_bugs_data)
         
         # Pick candidate functions (we may not succeed with all)
-        candidate_funcs = _pick_simple_functions(source, remaining_bugs * 3, llm)
+        target_candidates = max(remaining_bugs * 6, 8)
+        candidate_funcs = _pick_simple_functions(source, target_candidates, llm)
         
         if not candidate_funcs:
             if debug_mode:
