@@ -194,7 +194,11 @@ def log_to_google_sheets(
         # Format chat history nicely
         if chat_history:
             chat_text = "\n\n".join([
-                f"הינט #{i+1}:\nשאלה: {msg.get('summary', 'N/A')}\nתשובה: {msg.get('response', 'N/A')}"
+                (
+                    f"הינט #{i+1}:\n"
+                    f"שאלה: {msg.get('question') or msg.get('summary', 'N/A')}\n"
+                    f"תשובה: {msg.get('response', 'N/A')}"
+                )
                 for i, msg in enumerate(chat_history)
             ])
         else:

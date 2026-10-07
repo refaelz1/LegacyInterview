@@ -991,7 +991,7 @@ def _combined_changes_html(cs: "ChallengeState", submitted_code: str = "") -> st
 
 
 def _hints_html(hint_log: list) -> str:
-    """Render hint log: list of {"summary": str, "response": str}."""
+    """Render hint log with the student's actual question and the assistant response."""
 
     def _esc(s: str) -> str:
         return (s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;"))
@@ -1003,19 +1003,20 @@ def _hints_html(hint_log: list) -> str:
 
     parts: list[str] = []
     for n, entry in enumerate(entries, 1):
-        summary = entry.get("summary", "").strip()
-        if not summary:
-            # Fallback: first sentence of the response
-            first_line = entry.get("response", "").split("\n")[0].strip()
+        question = entry.get("question", "").strip() or entry.get("summary", "").strip()
+        response = entry.get("response", "").strip()
+        hint_summary = entry.get("hint_summary", "").strip()
+        if not question:
+            first_line = response.split("\n")[0].strip()
             dot = first_line.find(". ")
-            summary = first_line[: dot + 1] if dot != -1 else first_line
-        if len(summary) > 160:
-            summary = summary[:157] + "…"
+            question = first_line[: dot + 1] if dot != -1 else first_line
         parts.append(
             f'<div style="margin:6px 0;padding:8px 14px;border:1px solid #374151;'
             f'border-radius:8px;background:#1a2e1a;">'
             f'<span style="color:#93c5fd;font-weight:bold;margin-right:10px;">Hint #{n}</span>'
-            f'<span style="color:#86efac;">{_esc(summary)}</span>'
+            f'<div style="color:#86efac;margin-top:6px;"><strong>Question:</strong> {_esc(question)}</div>'
+            f'<div style="color:#d1d5db;margin-top:6px;white-space:pre-wrap;"><strong>Answer:</strong> {_esc(response)}</div>'
+            + (f'<div style="color:#94a3b8;margin-top:6px;font-size:0.9em;"><strong>Internal hint summary:</strong> {_esc(hint_summary)}</div>' if hint_summary else '') +
             f'</div>'
         )
 
@@ -1894,7 +1895,12 @@ def create_full_interface() -> gr.Blocks:
             penalty   = PENALTY_TABLE[min(new_hints, len(PENALTY_TABLE) - 1)]
             new_log   = list(hint_log or [])
             if gave_hint:
-                new_log.append({"summary": result.get("hint_summary", ""), "response": result["response"]})
+                new_log.append({
+                    "question": message,
+                    "response": result["response"],
+                    "hint_summary": result.get("hint_summary", ""),
+                    "summary": result.get("hint_summary", ""),
+                })
             return history, "", new_hints, _hint_md(new_hints, penalty), new_log, new_confirmation_pending
 
         # ── Wiring ────────────────────────────────────────────────────────
@@ -2265,7 +2271,12 @@ def create_interface(workspace_path: str, student_name: str = "", timer_minutes:
             penalty   = PENALTY_TABLE[min(new_hints, len(PENALTY_TABLE) - 1)]
             new_log   = list(hint_log or [])
             if gave_hint:
-                new_log.append({"summary": result.get("hint_summary", ""), "response": result["response"]})
+                new_log.append({
+                    "question": message,
+                    "response": result["response"],
+                    "hint_summary": result.get("hint_summary", ""),
+                    "summary": result.get("hint_summary", ""),
+                })
             return history, "", new_hints, _hint_md(new_hints, penalty), new_log, new_confirmation_pending
 
         # ── Wiring ────────────────────────────────────────────────────────

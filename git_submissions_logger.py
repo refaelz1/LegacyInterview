@@ -321,10 +321,14 @@ def _format_chat_history(chat_history: list) -> str:
     lines.append("=" * 60 + "\n\n")
     
     for i, msg in enumerate(chat_history, 1):
+        question = msg.get('question') or msg.get('summary', 'N/A')
+        hint_summary = msg.get('hint_summary') or msg.get('summary', '')
         lines.append(f"הינט #{i}\n")
         lines.append("-" * 40 + "\n")
-        lines.append(f"שאלה: {msg.get('summary', 'N/A')}\n\n")
+        lines.append(f"שאלה: {question}\n\n")
         lines.append(f"תשובה:\n{msg.get('response', 'N/A')}\n\n")
+        if hint_summary:
+            lines.append(f"תקציר פנימי: {hint_summary}\n\n")
         lines.append("=" * 60 + "\n\n")
     
     return "".join(lines)
