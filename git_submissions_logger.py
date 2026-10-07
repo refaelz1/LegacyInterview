@@ -15,6 +15,7 @@ Each submission is automatically committed and pushed to a dedicated Git reposit
 import os
 import json
 import subprocess
+import re
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
@@ -36,6 +37,16 @@ def _repo_url_with_token(repo_url: str, git_token: str) -> str:
     if "@" in repo_url.split("//", 1)[-1]:
         return repo_url
     return repo_url.replace("https://", f"https://{git_token}@", 1)
+
+
+def _safe_path_component(value: str, fallback: str) -> str:
+    value = (value or "").strip()
+    if not value:
+        return fallback
+    value = value.replace("\\", "_").replace("/", "_")
+    value = re.sub(r'[<>:"|?*\x00-\x1f]', "_", value)
+    value = re.sub(r'\s+', " ", value).strip(" .")
+    return value or fallback
 
 
 def diagnose_git_submissions() -> dict:
@@ -196,11 +207,12 @@ def push_submission_to_git(
         
         # Create submission folder name
         timestamp = datetime.now().strftime("%Y-%m-%d_%H%M")
-        repo_name = repo_url.split('/')[-1].replace('.git', '')
-        folder_name = f"{timestamp}_{student_name}_{repo_name}"
+        repo_name = _safe_path_component(repo_url.split('/')[-1].replace('.git', ''), "repo")
+        safe_student_name = _safe_path_component(student_name, "anonymous")
+        folder_name = f"{timestamp}_{safe_student_name}_{repo_name}"
         
         submission_folder = submissions_dir / folder_name
-        submission_folder.mkdir(exist_ok=True)
+        submission_folder.mkdir(parents=True, exist_ok=True)
         print(f"📁 Creating submission: {folder_name}")
         
         # Prepare files to write

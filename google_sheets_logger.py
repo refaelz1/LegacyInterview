@@ -6,6 +6,7 @@ If not configured (no GOOGLE_SHEET_ID), it silently fails and the system continu
 """
 
 import os
+import json
 from datetime import datetime
 from typing import Optional
 
@@ -32,6 +33,47 @@ SUMMARY_HEADERS = [
 ]
 
 
+def _service_account_identity(service_account_json: str) -> str:
+    if not service_account_json:
+        return ""
+    try:
+        info = json.loads(service_account_json)
+    except Exception:
+        return ""
+    return info.get("client_email", "")
+
+
+def _format_google_sheets_error(exc: Exception, sheet_id: str, service_account_json: str) -> str:
+    service_account_email = _service_account_identity(service_account_json)
+    spreadsheet_hint = (
+        f"Spreadsheet {sheet_id} was not found or is not shared with {service_account_email}."
+        if service_account_email
+        else f"Spreadsheet {sheet_id} was not found."
+    )
+
+    try:
+        import gspread
+
+        if isinstance(exc, gspread.exceptions.SpreadsheetNotFound):
+            return spreadsheet_hint
+        if isinstance(exc, gspread.exceptions.APIError):
+            response = exc.response
+            status_code = getattr(response, "status_code", "unknown")
+            detail = ""
+            try:
+                payload = response.json()
+                detail = payload.get("error", {}).get("message", "")
+            except Exception:
+                detail = getattr(response, "text", "") or str(exc)
+            if status_code == 404:
+                return f"HTTP 404 from Google Sheets API. {spreadsheet_hint} Details: {detail}".strip()
+            return f"Google Sheets API error {status_code}: {detail or exc}"
+    except Exception:
+        pass
+
+    return f"{type(exc).__name__}: {exc}"
+
+
 def diagnose_google_sheets() -> dict:
     sheet_id = os.getenv("GOOGLE_SHEET_ID", "").strip()
     service_account_json = os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON", "").strip()
@@ -44,7 +86,6 @@ def diagnose_google_sheets() -> dict:
 
     try:
         import gspread
-        import json
         from google.oauth2.service_account import Credentials
 
         scopes = [
@@ -61,7 +102,7 @@ def diagnose_google_sheets() -> dict:
         client.open_by_key(sheet_id).sheet1
         return {"ok": True, "reason": ""}
     except Exception as exc:
-        return {"ok": False, "reason": f"{type(exc).__name__}: {exc}"}
+        return {"ok": False, "reason": _format_google_sheets_error(exc, sheet_id, service_account_json)}
 
 
 def _ensure_sheet_headers(sheet) -> None:
@@ -110,7 +151,6 @@ def log_to_google_sheets(
     
     try:
         import gspread
-        import json
         from google.oauth2.service_account import Credentials
         
         # Try to get service account from environment variable first (for cloud deployment)
@@ -190,7 +230,7 @@ def log_to_google_sheets(
         print("⚠️ Google Sheets: gspread not installed (pip install gspread google-auth)")
         return False
     except Exception as e:
-        print(f"⚠️ Google Sheets logging failed: {e}")
+        print(f"⚠️ Google Sheets logging failed: {_format_google_sheets_error(e, sheet_id, service_account_json or '')}")
         return False
 
 
