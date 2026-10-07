@@ -1095,6 +1095,7 @@ def _build_submission_record(
     submitted_code: str,
     result: dict,
     hints_used: int,
+    chat_log: list,
     hint_log: list,
     attempt_number: int,
     debug_logs: str,
@@ -1145,7 +1146,8 @@ def _build_submission_record(
         "submission": {
             "attempt_number": attempt_number,
             "hints_used": hints_used,
-            "chat_history": hint_log or [],
+            "chat_history": chat_log or [],
+            "hint_history": hint_log or [],
             "student_code": submitted_code,
             "student_diff": _plain_diff_text(
                 cs.sabotaged_code,
@@ -1249,6 +1251,7 @@ def create_full_interface() -> gr.Blocks:
         workspace_state           = gr.State("")
         hints_used_state          = gr.State(0)
         submission_count_state    = gr.State(0)
+        chat_log_state            = gr.State([])
         hint_log_state            = gr.State([])
         confirmation_pending_state = gr.State(False)
         timer_trigger             = gr.Number(value=0, visible=False)
@@ -1682,7 +1685,7 @@ def create_full_interface() -> gr.Blocks:
             cs.reset_target()
             return cs.sabotaged_code, gr.update(selected=1)
 
-        def on_submit(trigger, hints_used, submit_count, workspace_path, hint_log, user_name, code, rel_path):
+        def on_submit(trigger, hints_used, submit_count, workspace_path, chat_log, hint_log, user_name, code, rel_path):
             logger.info(f"=== SUBMIT CHALLENGE ===")
             logger.info(f"Trigger: {trigger}, User: {user_name}, Hints: {hints_used}, Submit#: {submit_count}")
             logger.info(f"Workspace: {workspace_path}")
@@ -1750,6 +1753,7 @@ def create_full_interface() -> gr.Blocks:
                     submitted_code=submitted_code,
                     result=result,
                     hints_used=hints_used,
+                    chat_log=chat_log or [],
                     hint_log=hint_log or [],
                     attempt_number=new_count,
                     debug_logs=debug_logs,
@@ -1793,7 +1797,7 @@ def create_full_interface() -> gr.Blocks:
                                 total_tests=result["total_tests"],
                                 passed_tests=result["passed"],
                                 all_passed=result["all_passed"],
-                                chat_history=hint_log or [],
+                                chat_history=chat_log or [],
                                 submission_record=submission_record,
                             )
                             if sheets_ok:
@@ -1822,7 +1826,7 @@ def create_full_interface() -> gr.Blocks:
                                 original_code=cs.original_code,
                                 buggy_code=cs.sabotaged_code,
                                 student_code=submitted_code,
-                                chat_history=hint_log or [],
+                                chat_history=chat_log or [],
                                 score=result["total_score"],
                                 total_tests=result["total_tests"],
                                 passed_tests=result["passed"],
@@ -1863,16 +1867,23 @@ def create_full_interface() -> gr.Blocks:
             finally:
                 sys.stdout = original_stdout  # Always restore stdout
 
-        def on_send(message, history, hints_used, submit_count, workspace_path, hint_log, confirmation_pending):
+        def on_send(message, history, hints_used, submit_count, workspace_path, chat_log, hint_log, confirmation_pending):
             if not message.strip():
                 penalty = PENALTY_TABLE[min(hints_used, len(PENALTY_TABLE) - 1)]
-                return history, "", hints_used, _hint_md(hints_used, penalty), hint_log, confirmation_pending
+                return history, "", hints_used, _hint_md(hints_used, penalty), chat_log, hint_log, confirmation_pending
             if not workspace_path:
                 history = list(history or []) + [
                     {"role": "user",      "content": message},
                     {"role": "assistant", "content": "No challenge loaded yet."},
                 ]
-                return history, "", hints_used, _hint_md(hints_used, 0), hint_log, False
+                new_chat_log = list(chat_log or [])
+                new_chat_log.append({
+                    "question": message,
+                    "response": "No challenge loaded yet.",
+                    "gave_hint": False,
+                    "hint_summary": "",
+                })
+                return history, "", hints_used, _hint_md(hints_used, 0), new_chat_log, hint_log, False
             cs = ChallengeState(workspace_path)
             result = get_hint(
                 user_message=message,
@@ -1891,6 +1902,13 @@ def create_full_interface() -> gr.Blocks:
                 {"role": "user",      "content": message},
                 {"role": "assistant", "content": result["response"]},
             ]
+            new_chat_log = list(chat_log or [])
+            new_chat_log.append({
+                "question": message,
+                "response": result["response"],
+                "gave_hint": gave_hint,
+                "hint_summary": result.get("hint_summary", ""),
+            })
             new_hints = hints_used + (1 if gave_hint else 0)
             penalty   = PENALTY_TABLE[min(new_hints, len(PENALTY_TABLE) - 1)]
             new_log   = list(hint_log or [])
@@ -1901,7 +1919,7 @@ def create_full_interface() -> gr.Blocks:
                     "hint_summary": result.get("hint_summary", ""),
                     "summary": result.get("hint_summary", ""),
                 })
-            return history, "", new_hints, _hint_md(new_hints, penalty), new_log, new_confirmation_pending
+            return history, "", new_hints, _hint_md(new_hints, penalty), new_chat_log, new_log, new_confirmation_pending
 
         # ── Wiring ────────────────────────────────────────────────────────
 
@@ -1924,7 +1942,7 @@ def create_full_interface() -> gr.Blocks:
         submit_btn.click(
             on_submit,
             inputs=[submit_trigger, hints_used_state, submission_count_state,
-                    workspace_state, hint_log_state, user_name_state, code_editor, file_dropdown],
+                    workspace_state, chat_log_state, hint_log_state, user_name_state, code_editor, file_dropdown],
             outputs=[
                 challenge_page,  # Hide challenge page
                 results_page,    # Show results page
@@ -1940,13 +1958,13 @@ def create_full_interface() -> gr.Blocks:
         
         send_btn.click(
             on_send,
-            inputs=[chat_input, chatbot, hints_used_state, submission_count_state, workspace_state, hint_log_state, confirmation_pending_state],
-            outputs=[chatbot, chat_input, hints_used_state, hint_counter, hint_log_state, confirmation_pending_state],
+            inputs=[chat_input, chatbot, hints_used_state, submission_count_state, workspace_state, chat_log_state, hint_log_state, confirmation_pending_state],
+            outputs=[chatbot, chat_input, hints_used_state, hint_counter, chat_log_state, hint_log_state, confirmation_pending_state],
         )
         chat_input.submit(
             on_send,
-            inputs=[chat_input, chatbot, hints_used_state, submission_count_state, workspace_state, hint_log_state, confirmation_pending_state],
-            outputs=[chatbot, chat_input, hints_used_state, hint_counter, hint_log_state, confirmation_pending_state],
+            inputs=[chat_input, chatbot, hints_used_state, submission_count_state, workspace_state, chat_log_state, hint_log_state, confirmation_pending_state],
+            outputs=[chatbot, chat_input, hints_used_state, hint_counter, chat_log_state, hint_log_state, confirmation_pending_state],
         )
 
     # CRITICAL: Enable queue for generator functions to work on production servers
@@ -1990,6 +2008,7 @@ def create_interface(workspace_path: str, student_name: str = "", timer_minutes:
 
         hints_used_state          = gr.State(0)
         submission_count_state    = gr.State(0)
+        chat_log_state            = gr.State([])
         hint_log_state            = gr.State([])
         confirmation_pending_state = gr.State(False)
 
@@ -2117,7 +2136,7 @@ def create_interface(workspace_path: str, student_name: str = "", timer_minutes:
             cs.reset_target()
             return cs.sabotaged_code, gr.update(selected=1)
 
-        def on_submit(hints_used, submit_count, hint_log, code, rel_path):
+        def on_submit(hints_used, submit_count, chat_log, hint_log, code, rel_path):
             # Capture all print statements for debug console
             log_capture = StringIO()
             original_stdout = sys.stdout
@@ -2172,6 +2191,7 @@ def create_interface(workspace_path: str, student_name: str = "", timer_minutes:
                     submitted_code=submitted_code,
                     result=result,
                     hints_used=hints_used,
+                    chat_log=chat_log or [],
                     hint_log=hint_log or [],
                     attempt_number=new_count,
                     debug_logs=debug_logs,
@@ -2206,7 +2226,7 @@ def create_interface(workspace_path: str, student_name: str = "", timer_minutes:
                                 total_tests=result["total_tests"],
                                 passed_tests=result["passed"],
                                 all_passed=result["all_passed"],
-                                chat_history=hint_log or [],
+                                chat_history=chat_log or [],
                             )
                             print(f"✅ Logged to Google Sheets: {student_name}")
                         except Exception as e:
@@ -2222,7 +2242,7 @@ def create_interface(workspace_path: str, student_name: str = "", timer_minutes:
                                 original_code=cs.original_code,
                                 buggy_code=cs.sabotaged_code,
                                 student_code=submitted_code,
-                                chat_history=hint_log or [],
+                                chat_history=chat_log or [],
                                 score=result["total_score"],
                                 total_tests=result["total_tests"],
                                 passed_tests=result["passed"],
@@ -2248,10 +2268,10 @@ def create_interface(workspace_path: str, student_name: str = "", timer_minutes:
             finally:
                 sys.stdout = original_stdout  # Always restore stdout
 
-        def on_send(message, history, hints_used, submit_count, hint_log, confirmation_pending):
+        def on_send(message, history, hints_used, submit_count, chat_log, hint_log, confirmation_pending):
             if not message.strip():
                 penalty = PENALTY_TABLE[min(hints_used, len(PENALTY_TABLE) - 1)]
-                return history, "", hints_used, _hint_md(hints_used, penalty), hint_log, confirmation_pending
+                return history, "", hints_used, _hint_md(hints_used, penalty), chat_log, hint_log, confirmation_pending
             result = get_hint(
                 user_message=message, history=history,
                 hints_used=hints_used, submission_attempts=submit_count,
@@ -2267,6 +2287,13 @@ def create_interface(workspace_path: str, student_name: str = "", timer_minutes:
                 {"role": "user",      "content": message},
                 {"role": "assistant", "content": result["response"]},
             ]
+            new_chat_log = list(chat_log or [])
+            new_chat_log.append({
+                "question": message,
+                "response": result["response"],
+                "gave_hint": gave_hint,
+                "hint_summary": result.get("hint_summary", ""),
+            })
             new_hints = hints_used + (1 if gave_hint else 0)
             penalty   = PENALTY_TABLE[min(new_hints, len(PENALTY_TABLE) - 1)]
             new_log   = list(hint_log or [])
@@ -2277,7 +2304,7 @@ def create_interface(workspace_path: str, student_name: str = "", timer_minutes:
                     "hint_summary": result.get("hint_summary", ""),
                     "summary": result.get("hint_summary", ""),
                 })
-            return history, "", new_hints, _hint_md(new_hints, penalty), new_log, new_confirmation_pending
+            return history, "", new_hints, _hint_md(new_hints, penalty), new_chat_log, new_log, new_confirmation_pending
 
         # ── Wiring ────────────────────────────────────────────────────────
 
@@ -2295,7 +2322,7 @@ def create_interface(workspace_path: str, student_name: str = "", timer_minutes:
 
         submit_btn.click(
             on_submit,
-            inputs=[hints_used_state, submission_count_state, hint_log_state, code_editor, file_dropdown],
+            inputs=[hints_used_state, submission_count_state, chat_log_state, hint_log_state, code_editor, file_dropdown],
             outputs=[
                 challenge_col, results_col,
                 score_summary_html,
@@ -2308,13 +2335,13 @@ def create_interface(workspace_path: str, student_name: str = "", timer_minutes:
         )
         send_btn.click(
             on_send,
-            inputs=[chat_input, chatbot, hints_used_state, submission_count_state, hint_log_state, confirmation_pending_state],
-            outputs=[chatbot, chat_input, hints_used_state, hint_counter, hint_log_state, confirmation_pending_state],
+            inputs=[chat_input, chatbot, hints_used_state, submission_count_state, chat_log_state, hint_log_state, confirmation_pending_state],
+            outputs=[chatbot, chat_input, hints_used_state, hint_counter, chat_log_state, hint_log_state, confirmation_pending_state],
         )
         chat_input.submit(
             on_send,
-            inputs=[chat_input, chatbot, hints_used_state, submission_count_state, hint_log_state, confirmation_pending_state],
-            outputs=[chatbot, chat_input, hints_used_state, hint_counter, hint_log_state, confirmation_pending_state],
+            inputs=[chat_input, chatbot, hints_used_state, submission_count_state, chat_log_state, hint_log_state, confirmation_pending_state],
+            outputs=[chatbot, chat_input, hints_used_state, hint_counter, chat_log_state, hint_log_state, confirmation_pending_state],
         )
 
     # CRITICAL: Enable queue for generator functions to work on production servers

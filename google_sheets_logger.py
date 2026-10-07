@@ -195,7 +195,7 @@ def log_to_google_sheets(
         if chat_history:
             chat_text = "\n\n".join([
                 (
-                    f"הינט #{i+1}:\n"
+                    f"{'הינט' if msg.get('gave_hint') is True else 'שיחה'} #{i+1}:\n"
                     f"שאלה: {msg.get('question') or msg.get('summary', 'N/A')}\n"
                     f"תשובה: {msg.get('response', 'N/A')}"
                 )

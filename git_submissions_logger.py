@@ -313,7 +313,7 @@ def push_submission_to_git(
 
 
 def _format_chat_history(chat_history: list) -> str:
-    """Format chat history for text file."""
+    """Format full chat history for text file."""
     if not chat_history:
         return "לא השתמש בהינטים\n"
     
@@ -323,7 +323,9 @@ def _format_chat_history(chat_history: list) -> str:
     for i, msg in enumerate(chat_history, 1):
         question = msg.get('question') or msg.get('summary', 'N/A')
         hint_summary = msg.get('hint_summary') or msg.get('summary', '')
-        lines.append(f"הינט #{i}\n")
+        gave_hint = msg.get('gave_hint')
+        title = f"הינט #{i}" if gave_hint is True else f"שיחה #{i}"
+        lines.append(f"{title}\n")
         lines.append("-" * 40 + "\n")
         lines.append(f"שאלה: {question}\n\n")
         lines.append(f"תשובה:\n{msg.get('response', 'N/A')}\n\n")
