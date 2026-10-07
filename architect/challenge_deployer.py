@@ -16,6 +16,21 @@ def deploy_challenge(state: ArchitectState) -> ArchitectState:
     clone_path  = state["clone_path"]
     target_file = state["target_file"]
     module_path = _module_import_path(clone_path, target_file)
+
+    sabotaged_files = state.get("sabotaged_files") or {}
+    if sabotaged_files:
+        for rel_path, content in sabotaged_files.items():
+            abs_path = os.path.join(clone_path, rel_path)
+            os.makedirs(os.path.dirname(abs_path), exist_ok=True)
+            with open(abs_path, "w", encoding="utf-8") as f:
+                f.write(content)
+            print(f"[deployer] Applied sabotaged file: {abs_path}")
+    else:
+        sabotaged_code = state.get("sabotaged_code", "")
+        if target_file and sabotaged_code:
+            with open(target_file, "w", encoding="utf-8") as f:
+                f.write(sabotaged_code)
+            print(f"[deployer] Applied sabotaged target file: {target_file}")
     
     # Get bug-specific data
     all_bug_data = state.get("all_bug_data") or []
@@ -237,13 +252,18 @@ def deploy_challenge(state: ArchitectState) -> ArchitectState:
     # 2. Snapshot of every file the saboteur touched
     target_file = state.get("target_file", "")
     sabotaged_code = state.get("sabotaged_code", "")
-    if target_file and sabotaged_code:
-        rel = os.path.relpath(target_file, clone_path)           # e.g. boltons/strutils.py
-        snap_path = os.path.join(metadata_dir, rel.replace(os.sep, "__"))
+    snapshot_sources = sabotaged_files or {}
+    if not snapshot_sources and target_file and sabotaged_code:
+        rel = os.path.relpath(target_file, clone_path)
+        snapshot_sources = {rel: sabotaged_code}
+
+    for rel_path, content in snapshot_sources.items():
+        snap_name = rel_path.replace("/", "__").replace("\\", "__")
+        snap_path = os.path.join(metadata_dir, snap_name)
         if os.path.exists(snap_path):
             os.chmod(snap_path, stat.S_IWRITE)
         with open(snap_path, "w", encoding="utf-8") as f:
-            f.write(sabotaged_code)
+            f.write(content)
         os.chmod(snap_path, stat.S_IREAD | stat.S_IRGRP | stat.S_IROTH)
         print(f"[deployer] Snapshot: {snap_path}")
 
