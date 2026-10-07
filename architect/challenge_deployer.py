@@ -76,6 +76,25 @@ def deploy_challenge(state: ArchitectState) -> ArchitectState:
             "public_tests": public,
             "secret_tests": secret
         })
+
+    state["public_tests"] = [
+        {
+            "function_name": bug["function_name"],
+            "bug_description": bug.get("bug_description", ""),
+            **test_case,
+        }
+        for bug in bugs_with_tests
+        for test_case in bug.get("public_tests", [])
+    ]
+    state["secret_tests"] = [
+        {
+            "function_name": bug["function_name"],
+            "bug_description": bug.get("bug_description", ""),
+            **test_case,
+        }
+        for bug in bugs_with_tests
+        for test_case in bug.get("secret_tests", [])
+    ]
     
     def _build_multi_bug_test_file(bugs: list, test_type: str = "public") -> str:
         """Build a test file with separate sections for each bug."""

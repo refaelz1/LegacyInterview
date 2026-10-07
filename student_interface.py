@@ -124,6 +124,7 @@ class ChallengeState:
         self.secret_tests: list = data.get("secret_tests", [])
         self.bug_description: str = data.get("bug_description", "")
         self.challenge_created_at: str = data.get("challenge_created_at", "")
+        self.challenge_summary: str = data.get("challenge_summary", "")
         self.nesting_level:    int  = data.get("nesting_level", 3)
         self.refactoring_enabled: bool = data.get("refactoring_enabled", False)
         self.debug_mode:       bool = data.get("debug_mode", False)
@@ -329,6 +330,7 @@ def _run_pipeline(github_url: str, nesting_level: int, num_bugs: int,
         "refactoring_enabled": refactoring_enabled,
         "debug_mode":          debug_mode,
         "bug_description":     result.get("bug_description",  ""),
+        "challenge_summary":   result.get("challenge_summary", ""),
     }
     state_path = Path(workspace_path) / "challenge_state.json"
     with open(state_path, "w", encoding="utf-8") as f:
@@ -1120,6 +1122,7 @@ def _build_submission_record(
         "challenge": {
             "challenge_id": challenge_id,
             "created_at": cs.challenge_created_at,
+            "challenge_summary": cs.challenge_summary,
             "workspace_name": cs.workspace.name,
             "workspace_path": str(cs.workspace),
             "repo_url": cs.github_url,
