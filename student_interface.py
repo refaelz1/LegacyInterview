@@ -92,6 +92,10 @@ class ChallengeState:
         )
         self.bug_func_sources_list: list = data.get("bug_func_sources_list", [])
         self.original_bug_func_sources_list: list = data.get("original_bug_func_sources_list", [])
+        self.public_tests: list = data.get("public_tests", [])
+        self.secret_tests: list = data.get("secret_tests", [])
+        self.bug_description: str = data.get("bug_description", "")
+        self.challenge_created_at: str = data.get("challenge_created_at", "")
         self.nesting_level:    int  = data.get("nesting_level", 3)
         self.refactoring_enabled: bool = data.get("refactoring_enabled", False)
         self.debug_mode:       bool = data.get("debug_mode", False)
@@ -151,6 +155,11 @@ class ChallengeState:
     def write_target(self, code: str) -> None:
         self.target_path.write_text(code, encoding="utf-8")
 
+    def write_py_file(self, rel_path: str, code: str) -> None:
+        file_path = self.workspace / rel_path
+        file_path.parent.mkdir(parents=True, exist_ok=True)
+        file_path.write_text(code, encoding="utf-8")
+
     def reset_target(self) -> None:
         self.write_target(self.sabotaged_code)
 
@@ -197,21 +206,19 @@ class SubmissionLog:
         self.log_dir = workspace / "submissions"
         self.log_dir.mkdir(exist_ok=True)
 
-    def save(self, student_code: str, result: dict, hints_used: int) -> None:
-        ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-        entry = {
-            "timestamp":       ts,
-            "hints_used":      hints_used,
-            "llm_score":       result.get("llm_score", result.get("total_score", 0)),
-            "llm_explanation": result.get("llm_explanation", ""),
-            "hint_penalty":    result["hint_penalty"],
-            "total_score":     result["total_score"],
-            "passed":          result["passed"],
-            "total_tests":     result["total_tests"],
-            "all_passed":      result["all_passed"],
-            "student_code":    student_code,
-        }
-        path = self.log_dir / f"{ts}.json"
+    def save(self, entry: dict) -> Path:
+        submission_id = entry.get("submission_id") or datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        path = self.log_dir / f"{submission_id}.json"
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(entry, f, indent=2, ensure_ascii=False)
+        return path
+
+    def update(self, path: Path, updates: dict) -> None:
+        if not path.exists():
+            return
+        with open(path, encoding="utf-8") as f:
+            entry = json.load(f)
+        _deep_merge_dict(entry, updates)
         with open(path, "w", encoding="utf-8") as f:
             json.dump(entry, f, indent=2, ensure_ascii=False)
 
@@ -275,6 +282,7 @@ def _run_pipeline(github_url: str, nesting_level: int, num_bugs: int,
     challenge_state = {
         "github_url":          github_url,
         "workspace_path":      workspace_path,
+        "challenge_created_at": datetime.now().isoformat(),
         "target_file":         target_file_rel,
         "original_code":       result.get("original_code",    ""),
         "sabotaged_code":      actual_sabotaged_code,
@@ -438,6 +446,20 @@ def _colorise_test_output(raw: str) -> str:
 def _normalize(code: str) -> str:
     """Strip trailing whitespace per line and normalize line endings."""
     return "\n".join(line.rstrip() for line in code.replace("\r\n", "\n").replace("\r", "\n").splitlines())
+
+
+def _plain_diff_text(a: str, b: str, from_label: str, to_label: str) -> str:
+    a_lines = _normalize(a).splitlines(keepends=True)
+    b_lines = _normalize(b).splitlines(keepends=True)
+    return "".join(difflib.unified_diff(a_lines, b_lines, fromfile=from_label, tofile=to_label, lineterm=""))
+
+
+def _deep_merge_dict(target: dict, updates: dict) -> None:
+    for key, value in updates.items():
+        if isinstance(value, dict) and isinstance(target.get(key), dict):
+            _deep_merge_dict(target[key], value)
+        else:
+            target[key] = value
 
 
 def _workspace_diff_html(cs: "ChallengeState") -> str:
@@ -1022,6 +1044,125 @@ def _score_summary_html(result: dict) -> str:
 """
 
 
+def _submission_outcome(result: dict) -> str:
+    if not result.get("touched_bug_function", True):
+        return "wrong_location" if result.get("changed_function_names") else "no_attempt"
+    if result.get("all_passed"):
+        return "full_fix"
+    before_passed = result.get("before_passed", 0)
+    after_passed = result.get("passed", 0)
+    if after_passed > before_passed:
+        return "partial_fix"
+    if after_passed < before_passed:
+        return "regression"
+    return "attempted_no_improvement"
+
+
+def _build_submission_record(
+    cs: "ChallengeState",
+    student_name: str,
+    submitted_code: str,
+    result: dict,
+    hints_used: int,
+    hint_log: list,
+    attempt_number: int,
+    debug_logs: str,
+    enable_cloud_uploads: bool,
+) -> dict:
+    timestamp = datetime.now()
+    submission_id = timestamp.strftime("%Y%m%d_%H%M%S_%f")
+    expected_fixed_code = _compute_expected_fixed_code(cs) or cs.original_code
+    challenge_id = f"{cs.workspace.name}:{cs.target_file}:{cs.function_name or 'unknown'}"
+    student_name = (student_name or "Anonymous").strip() or "Anonymous"
+    outcome = _submission_outcome(result)
+
+    google_status = "pending" if enable_cloud_uploads and GOOGLE_SHEETS_AVAILABLE else "disabled"
+    git_status = "pending" if enable_cloud_uploads and GIT_SUBMISSIONS_AVAILABLE else "disabled"
+
+    return {
+        "submission_id": submission_id,
+        "timestamp": timestamp.isoformat(),
+        "student": {
+            "name": student_name,
+            "email": "",
+        },
+        "challenge": {
+            "challenge_id": challenge_id,
+            "created_at": cs.challenge_created_at,
+            "workspace_name": cs.workspace.name,
+            "workspace_path": str(cs.workspace),
+            "repo_url": cs.github_url,
+            "target_file": cs.target_file,
+            "function_name": cs.function_name,
+            "bug_func_name": cs.bug_func_name,
+            "bug_func_names": cs.bug_func_names,
+            "bug_description": cs.bug_description,
+            "difficulty_level": cs.nesting_level,
+            "refactoring_enabled": cs.refactoring_enabled,
+            "debug_mode": cs.debug_mode,
+            "challenge_prompt": cs.readme(),
+            "original_code": cs.original_code,
+            "buggy_code": cs.sabotaged_code,
+            "expected_fixed_code": expected_fixed_code,
+            "public_tests": cs.public_tests,
+            "secret_tests": cs.secret_tests,
+        },
+        "submission": {
+            "attempt_number": attempt_number,
+            "hints_used": hints_used,
+            "chat_history": hint_log or [],
+            "student_code": submitted_code,
+            "student_diff": _plain_diff_text(
+                cs.sabotaged_code,
+                submitted_code,
+                f"received/{cs.target_file}",
+                f"student/{cs.target_file}",
+            ),
+            "changed_function_names": result.get("changed_function_names", []),
+            "changed_functions": result.get("changed_functions", []),
+            "bug_function_names": result.get("bug_function_names", []),
+            "touched_bug_function": result.get("touched_bug_function", False),
+        },
+        "tests": {
+            "before_passed": result.get("before_passed", 0),
+            "before_total": result.get("before_total", 0),
+            "public_passed": result.get("public_passed", 0),
+            "public_total": result.get("public_total", 0),
+            "secret_passed": result.get("secret_passed", 0),
+            "secret_total": result.get("secret_total", 0),
+            "passed_tests": result.get("passed", 0),
+            "total_tests": result.get("total_tests", 0),
+            "all_passed": result.get("all_passed", False),
+            "per_test_before": result.get("per_test_before", []),
+            "per_test_after": result.get("per_test_after", []),
+            "public_output": result.get("public_output", ""),
+            "secret_output": result.get("secret_output", ""),
+            "test_output": result.get("test_output", ""),
+        },
+        "scoring": {
+            "llm_score": result.get("llm_score", result.get("total_score", 0)),
+            "llm_explanation": result.get("llm_explanation", ""),
+            "hint_penalty": result.get("hint_penalty", 0),
+            "total_score": result.get("total_score", 0),
+            "test_score": result.get("test_score", 0),
+            "correct_location": result.get("correct_location", False),
+            "submission_outcome": outcome,
+        },
+        "system": {
+            "llm_provider": os.getenv("LLM_PROVIDER", ""),
+            "llm_model": os.getenv("LLM_MODEL", ""),
+            "agent_model": os.getenv("AGENT_MODEL", ""),
+        },
+        "cloud": {
+            "google_sheets": {"status": google_status, "error": ""},
+            "git_backup": {"status": git_status, "error": ""},
+        },
+        "debug": {
+            "captured_logs": debug_logs,
+        },
+    }
+
+
 # ── Full two-page interface ───────────────────────────────────────────────────
 
 def create_full_interface() -> gr.Blocks:
@@ -1452,14 +1593,17 @@ def create_full_interface() -> gr.Blocks:
             content = cs.read_py_file(rel_path)
             return gr.update(value=content, interactive=True, label=rel_path)
 
-        def on_save(code, workspace_path):
+        def on_save(code, rel_path, workspace_path):
             if not workspace_path:
                 return "⚠️ No challenge loaded."
             cs = ChallengeState(workspace_path)
-            cs.write_target(code)
+            if rel_path:
+                cs.write_py_file(rel_path, code)
+            else:
+                cs.write_target(code)
             return "✅ Saved"
 
-        def on_run_tests(code, workspace_path):
+        def on_run_tests(code, rel_path, workspace_path):
             loading = '<p style="text-align:center;padding:20px;color:#888;">⏳ Running tests…</p>'
             yield (gr.update(selected=2), loading)
             if not workspace_path:
@@ -1467,7 +1611,10 @@ def create_full_interface() -> gr.Blocks:
                 return
             # Auto-save before running tests
             cs_temp = ChallengeState(workspace_path)
-            cs_temp.write_target(code)
+            if rel_path:
+                cs_temp.write_py_file(rel_path, code)
+            else:
+                cs_temp.write_target(code)
             try:
                 from orchestrator.scoring import run_tests
                 r   = run_tests(workspace_path)
@@ -1476,7 +1623,7 @@ def create_full_interface() -> gr.Blocks:
             except Exception as exc:
                 yield (gr.update(selected=2), f"<p style='color:#ef4444;font-family:monospace;'>❌ Error: {exc}</p>")
 
-        def on_show_changes(code, workspace_path):
+        def on_show_changes(code, rel_path, workspace_path):
             if not workspace_path:
                 diff = "<p style='color:#888'>No challenge loaded.</p>"
             else:
@@ -1484,7 +1631,10 @@ def create_full_interface() -> gr.Blocks:
                     # Save code from editor, then read from disk for comparison
                     # (Gradio code_editor doesn't always pass updated content reliably)
                     cs = ChallengeState(workspace_path)
-                    cs.write_target(code)
+                    if rel_path:
+                        cs.write_py_file(rel_path, code)
+                    else:
+                        cs.write_target(code)
                     diff = _workspace_diff_html(cs)
                 except Exception as e:
                     diff = f"<p style='color:#ef4444;'>Error generating diff: {str(e)[:200]}</p>"
@@ -1497,7 +1647,7 @@ def create_full_interface() -> gr.Blocks:
             cs.reset_target()
             return cs.sabotaged_code, gr.update(selected=1)
 
-        def on_submit(trigger, hints_used, submit_count, workspace_path, hint_log, user_name):
+        def on_submit(trigger, hints_used, submit_count, workspace_path, hint_log, user_name, code, rel_path):
             logger.info(f"=== SUBMIT CHALLENGE ===")
             logger.info(f"Trigger: {trigger}, User: {user_name}, Hints: {hints_used}, Submit#: {submit_count}")
             logger.info(f"Workspace: {workspace_path}")
@@ -1528,6 +1678,8 @@ def create_full_interface() -> gr.Blocks:
                 print(f"[{datetime.now().strftime('%H:%M:%S')}] 🚀 Starting submission evaluation...")
                 cs  = ChallengeState(workspace_path)
                 log = SubmissionLog(cs.workspace)
+                if rel_path:
+                    cs.write_py_file(rel_path, code)
                 
                 print(f"[{datetime.now().strftime('%H:%M:%S')}] 📖 Reading submitted code...")
                 submitted_code = cs.read_target()
@@ -1544,8 +1696,6 @@ def create_full_interface() -> gr.Blocks:
                     bug_func_names=cs.bug_func_names,
                 )
                 
-                print(f"[{datetime.now().strftime('%H:%M:%S')}] 💾 Saving submission...")
-                log.save(submitted_code, result, hints_used)
                 new_count = submit_count + 1
 
                 print(f"[{datetime.now().strftime('%H:%M:%S')}] 📊 Generating results...")
@@ -1558,6 +1708,19 @@ def create_full_interface() -> gr.Blocks:
                 
                 # Get all captured logs
                 debug_logs = log_capture.getvalue()
+                print(f"[{datetime.now().strftime('%H:%M:%S')}] 💾 Saving submission...")
+                submission_record = _build_submission_record(
+                    cs=cs,
+                    student_name=user_name,
+                    submitted_code=submitted_code,
+                    result=result,
+                    hints_used=hints_used,
+                    hint_log=hint_log or [],
+                    attempt_number=new_count,
+                    debug_logs=debug_logs,
+                    enable_cloud_uploads=True,
+                )
+                log_path = log.save(submission_record)
                 sys.stdout = original_stdout  # Restore stdout
                 
                 # Return results to user IMMEDIATELY
@@ -1573,6 +1736,7 @@ def create_full_interface() -> gr.Blocks:
                 # Upload to cloud services in BACKGROUND THREAD (non-blocking)
                 def _background_upload():
                     student_name = user_name.strip() if user_name else "Anonymous"
+                    cloud_updates = {}
                     
                     # Google Sheets (fast summary)
                     if GOOGLE_SHEETS_AVAILABLE:
@@ -1587,10 +1751,15 @@ def create_full_interface() -> gr.Blocks:
                                 passed_tests=result["passed"],
                                 all_passed=result["all_passed"],
                                 chat_history=hint_log or [],
+                                submission_record=submission_record,
                             )
                             print(f"✅ Logged to Google Sheets: {student_name}")
+                            cloud_updates["google_sheets"] = {"status": "success", "error": ""}
                         except Exception as e:
                             print(f"⚠️ Google Sheets logging failed: {e}")
+                            cloud_updates["google_sheets"] = {"status": "failed", "error": str(e)}
+                    else:
+                        cloud_updates["google_sheets"] = {"status": "disabled", "error": ""}
                     
                     # Git Submissions (detailed backup with all code)
                     if GIT_SUBMISSIONS_AVAILABLE:
@@ -1609,10 +1778,17 @@ def create_full_interface() -> gr.Blocks:
                                 hints_used=hints_used,
                                 challenge_prompt=cs.readme(),
                                 target_file=cs.target_file,
+                                submission_record=submission_record,
                             )
                             print(f"✅ Pushed to Git: {student_name}")
+                            cloud_updates["git_backup"] = {"status": "success", "error": ""}
                         except Exception as e:
                             print(f"⚠️ Git submission backup failed: {e}")
+                            cloud_updates["git_backup"] = {"status": "failed", "error": str(e)}
+                    else:
+                        cloud_updates["git_backup"] = {"status": "disabled", "error": ""}
+
+                    log.update(log_path, {"cloud": cloud_updates})
                 
                 # Start background upload (won't block UI)
                 upload_thread = threading.Thread(target=_background_upload, daemon=True)
@@ -1671,20 +1847,20 @@ def create_full_interface() -> gr.Blocks:
             inputs=[file_dropdown, workspace_state],
             outputs=[code_editor],
         )
-        save_btn.click(on_save, inputs=[code_editor, workspace_state], outputs=[save_status])
+        save_btn.click(on_save, inputs=[code_editor, file_dropdown, workspace_state], outputs=[save_status])
 
-        btn_tests.click(on_run_tests, inputs=[code_editor, workspace_state], outputs=[left_tabs, test_output])
-        run_tests_tab_btn.click(on_run_tests, inputs=[code_editor, workspace_state], outputs=[left_tabs, test_output])
+        btn_tests.click(on_run_tests, inputs=[code_editor, file_dropdown, workspace_state], outputs=[left_tabs, test_output])
+        run_tests_tab_btn.click(on_run_tests, inputs=[code_editor, file_dropdown, workspace_state], outputs=[left_tabs, test_output])
 
-        btn_changes.click(on_show_changes, inputs=[code_editor, workspace_state], outputs=[left_tabs, changes_diff_html])
-        refresh_btn.click(on_show_changes, inputs=[code_editor, workspace_state], outputs=[left_tabs, changes_diff_html])
+        btn_changes.click(on_show_changes, inputs=[code_editor, file_dropdown, workspace_state], outputs=[left_tabs, changes_diff_html])
+        refresh_btn.click(on_show_changes, inputs=[code_editor, file_dropdown, workspace_state], outputs=[left_tabs, changes_diff_html])
 
         revert_btn.click(on_revert, inputs=[workspace_state], outputs=[code_editor, left_tabs])
 
         submit_btn.click(
             on_submit,
             inputs=[submit_trigger, hints_used_state, submission_count_state,
-                    workspace_state, hint_log_state, user_name_state],
+                    workspace_state, hint_log_state, user_name_state, code_editor, file_dropdown],
             outputs=[
                 challenge_page,  # Hide challenge page
                 results_page,    # Show results page
@@ -1845,15 +2021,21 @@ def create_interface(workspace_path: str, student_name: str = "", timer_minutes:
             content = cs.read_py_file(rel_path)
             return gr.update(value=content, interactive=True, label=rel_path)
 
-        def on_save(code):
-            cs.write_target(code)
+        def on_save(code, rel_path):
+            if rel_path:
+                cs.write_py_file(rel_path, code)
+            else:
+                cs.write_target(code)
             return "✅ Saved"
 
-        def on_run_tests(code):
+        def on_run_tests(code, rel_path):
             loading = '<p style="text-align:center;padding:20px;color:#888;">⏳ Running tests…</p>'
             yield (gr.update(selected=2), loading)
             # Auto-save before running tests
-            cs.write_target(code)
+            if rel_path:
+                cs.write_py_file(rel_path, code)
+            else:
+                cs.write_target(code)
             try:
                 from orchestrator.scoring import run_tests
                 r   = run_tests(workspace_path)
@@ -1871,7 +2053,7 @@ def create_interface(workspace_path: str, student_name: str = "", timer_minutes:
             cs.reset_target()
             return cs.sabotaged_code, gr.update(selected=1)
 
-        def on_submit(hints_used, submit_count, hint_log):
+        def on_submit(hints_used, submit_count, hint_log, code, rel_path):
             # Capture all print statements for debug console
             log_capture = StringIO()
             original_stdout = sys.stdout
@@ -1890,6 +2072,8 @@ def create_interface(workspace_path: str, student_name: str = "", timer_minutes:
                 sys.stdout = log_capture  # Capture again
                 
                 print(f"[{datetime.now().strftime('%H:%M:%S')}] 🚀 Starting submission evaluation (standalone mode)...")
+                if rel_path:
+                    cs.write_py_file(rel_path, code)
                 print(f"[{datetime.now().strftime('%H:%M:%S')}] 📖 Reading submitted code...")
                 submitted_code = cs.read_target()
                 
@@ -1905,8 +2089,6 @@ def create_interface(workspace_path: str, student_name: str = "", timer_minutes:
                     bug_func_names=cs.bug_func_names,
                 )
                 
-                print(f"[{datetime.now().strftime('%H:%M:%S')}] 💾 Saving submission...")
-                log.save(submitted_code, result, hints_used)
                 new_count = submit_count + 1
 
                 print(f"[{datetime.now().strftime('%H:%M:%S')}] 📊 Generating results...")
@@ -1919,6 +2101,19 @@ def create_interface(workspace_path: str, student_name: str = "", timer_minutes:
                 
                 # Get all captured logs
                 debug_logs = log_capture.getvalue()
+                print(f"[{datetime.now().strftime('%H:%M:%S')}] 💾 Saving submission...")
+                submission_record = _build_submission_record(
+                    cs=cs,
+                    student_name="Anonymous (standalone mode)",
+                    submitted_code=submitted_code,
+                    result=result,
+                    hints_used=hints_used,
+                    hint_log=hint_log or [],
+                    attempt_number=new_count,
+                    debug_logs=debug_logs,
+                    enable_cloud_uploads=False,
+                )
+                log.save(submission_record)
                 sys.stdout = original_stdout  # Restore stdout
                 
                 # Return results to user IMMEDIATELY
@@ -2019,10 +2214,10 @@ def create_interface(workspace_path: str, student_name: str = "", timer_minutes:
 
 
         file_dropdown.change(on_file_select, inputs=[file_dropdown], outputs=[code_editor])
-        save_btn.click(on_save, inputs=[code_editor], outputs=[save_status])
+        save_btn.click(on_save, inputs=[code_editor, file_dropdown], outputs=[save_status])
 
-        btn_tests.click(on_run_tests, inputs=[code_editor], outputs=[left_tabs, test_output])
-        run_tests_tab_btn.click(on_run_tests, inputs=[code_editor], outputs=[left_tabs, test_output])
+        btn_tests.click(on_run_tests, inputs=[code_editor, file_dropdown], outputs=[left_tabs, test_output])
+        run_tests_tab_btn.click(on_run_tests, inputs=[code_editor, file_dropdown], outputs=[left_tabs, test_output])
 
         btn_changes.click(on_show_changes, outputs=[left_tabs, changes_diff_html])
         refresh_btn.click(on_show_changes, outputs=[left_tabs, changes_diff_html])
@@ -2031,7 +2226,7 @@ def create_interface(workspace_path: str, student_name: str = "", timer_minutes:
 
         submit_btn.click(
             on_submit,
-            inputs=[hints_used_state, submission_count_state, hint_log_state],
+            inputs=[hints_used_state, submission_count_state, hint_log_state, code_editor, file_dropdown],
             outputs=[
                 challenge_col, results_col,
                 score_summary_html,
