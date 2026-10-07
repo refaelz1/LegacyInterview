@@ -38,6 +38,39 @@ def _repo_url_with_token(repo_url: str, git_token: str) -> str:
     return repo_url.replace("https://", f"https://{git_token}@", 1)
 
 
+def diagnose_git_submissions() -> dict:
+    submissions_repo = os.getenv("SUBMISSIONS_REPO_URL", "").strip()
+    git_token = os.getenv("SUBMISSIONS_GIT_TOKEN", "").strip()
+
+    if not submissions_repo:
+        return {"ok": False, "reason": "Missing SUBMISSIONS_REPO_URL"}
+
+    repo_push_url = _repo_url_with_token(submissions_repo, git_token)
+    git_env = _git_env()
+    submissions_dir = Path("submissions_backup")
+    submissions_dir.mkdir(exist_ok=True)
+
+    try:
+        probe = subprocess.run(
+            ["git", "ls-remote", repo_push_url or submissions_repo, "HEAD"],
+            cwd=submissions_dir,
+            check=True,
+            capture_output=True,
+            env=git_env,
+            timeout=30,
+        )
+        if not probe.stdout:
+            return {"ok": False, "reason": "Remote reachable but returned no refs"}
+        return {"ok": True, "reason": ""}
+    except subprocess.CalledProcessError as exc:
+        stderr = exc.stderr.decode(errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+        stdout = exc.stdout.decode(errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+        detail = stderr.strip() or stdout.strip() or str(exc)
+        return {"ok": False, "reason": detail}
+    except Exception as exc:
+        return {"ok": False, "reason": f"{type(exc).__name__}: {exc}"}
+
+
 def push_submission_to_git(
     student_name: str,
     repo_url: str,
@@ -51,6 +84,7 @@ def push_submission_to_git(
     hints_used: int,
     challenge_prompt: str,
     target_file: str,
+    submission_record: Optional[dict] = None,
 ) -> bool:
     """
     Create submission folder and push to Git repository.
@@ -188,6 +222,22 @@ def push_submission_to_git(
                 'target_file': target_file,
             }, ensure_ascii=False, indent=2)),
         ]
+
+        if submission_record:
+            files_to_write.append(
+                ("7_submission_record.json", json.dumps(submission_record, ensure_ascii=False, indent=2))
+            )
+            test_output = submission_record.get("tests", {}).get("test_output", "")
+            if test_output:
+                files_to_write.append(("8_test_output.txt", test_output))
+            student_diff = submission_record.get("submission", {}).get("student_diff", "")
+            if student_diff:
+                files_to_write.append(("9_student_diff.patch", student_diff))
+            expected_fixed_code = submission_record.get("challenge", {}).get("expected_fixed_code", "")
+            if expected_fixed_code:
+                files_to_write.append(
+                    ("10_expected_fix.py", f"# Expected correct solution\n# Target file: {target_file}\n\n{expected_fixed_code}")
+                )
         
         # Write all files
         print(f"📝 Writing {len(files_to_write)} files...")

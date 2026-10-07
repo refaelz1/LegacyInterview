@@ -37,21 +37,21 @@ from orchestrator.hint_graph import get_hint
 
 # Optional Google Sheets logging
 try:
-    from google_sheets_logger import log_to_google_sheets
+    from google_sheets_logger import diagnose_google_sheets, log_to_google_sheets
     GOOGLE_SHEETS_AVAILABLE = True
 except ImportError:
     GOOGLE_SHEETS_AVAILABLE = False
 
 # Optional Git submissions backup
 try:
-    from git_submissions_logger import push_submission_to_git
+    from git_submissions_logger import diagnose_git_submissions, push_submission_to_git
     GIT_SUBMISSIONS_AVAILABLE = True
 except ImportError:
     GIT_SUBMISSIONS_AVAILABLE = False
 
 # Optional Git submissions backup
 try:
-    from git_submissions_logger import push_submission_to_git
+    from git_submissions_logger import diagnose_git_submissions, push_submission_to_git
     GIT_SUBMISSIONS_AVAILABLE = True
 except ImportError:
     GIT_SUBMISSIONS_AVAILABLE = False
@@ -60,6 +60,34 @@ except ImportError:
 # ── API Key Validation ────────────────────────────────────────────────────────
 
 from llm_config import validate_api_key as validate_openai_key
+
+
+def _google_sheets_configured() -> bool:
+    return bool(os.getenv("GOOGLE_SHEET_ID")) and (
+        bool(os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON"))
+        or Path("google-service-account.json").exists()
+    )
+
+
+def _git_submissions_configured() -> bool:
+    return bool(os.getenv("SUBMISSIONS_REPO_URL"))
+
+
+def _cloud_upload_capabilities() -> dict[str, dict[str, str | bool]]:
+    google_configured = _google_sheets_configured()
+    git_configured = _git_submissions_configured()
+    return {
+        "google_sheets": {
+            "available": GOOGLE_SHEETS_AVAILABLE,
+            "configured": google_configured,
+            "reason": "" if google_configured else "Missing GOOGLE_SHEET_ID or service account credentials",
+        },
+        "git_backup": {
+            "available": GIT_SUBMISSIONS_AVAILABLE,
+            "configured": git_configured,
+            "reason": "" if git_configured else "Missing SUBMISSIONS_REPO_URL",
+        },
+    }
 
 
 # ── Challenge state loader ────────────────────────────────────────────────────
@@ -1076,8 +1104,11 @@ def _build_submission_record(
     student_name = (student_name or "Anonymous").strip() or "Anonymous"
     outcome = _submission_outcome(result)
 
-    google_status = "pending" if enable_cloud_uploads and GOOGLE_SHEETS_AVAILABLE else "disabled"
-    git_status = "pending" if enable_cloud_uploads and GIT_SUBMISSIONS_AVAILABLE else "disabled"
+    cloud_caps = _cloud_upload_capabilities()
+    google_status = "pending" if enable_cloud_uploads and cloud_caps["google_sheets"]["available"] and cloud_caps["google_sheets"]["configured"] else "disabled"
+    git_status = "pending" if enable_cloud_uploads and cloud_caps["git_backup"]["available"] and cloud_caps["git_backup"]["configured"] else "disabled"
+    google_error = "" if google_status == "pending" else str(cloud_caps["google_sheets"]["reason"])
+    git_error = "" if git_status == "pending" else str(cloud_caps["git_backup"]["reason"])
 
     return {
         "submission_id": submission_id,
@@ -1154,8 +1185,8 @@ def _build_submission_record(
             "agent_model": os.getenv("AGENT_MODEL", ""),
         },
         "cloud": {
-            "google_sheets": {"status": google_status, "error": ""},
-            "git_backup": {"status": git_status, "error": ""},
+            "google_sheets": {"status": google_status, "error": google_error},
+            "git_backup": {"status": git_status, "error": git_error},
         },
         "debug": {
             "captured_logs": debug_logs,
@@ -1737,12 +1768,20 @@ def create_full_interface() -> gr.Blocks:
                 def _background_upload():
                     student_name = user_name.strip() if user_name else "Anonymous"
                     cloud_updates = {}
+                    cloud_caps = _cloud_upload_capabilities()
+                    logger.info(
+                        "Cloud upload capabilities: google available=%s configured=%s, git available=%s configured=%s",
+                        cloud_caps["google_sheets"]["available"],
+                        cloud_caps["google_sheets"]["configured"],
+                        cloud_caps["git_backup"]["available"],
+                        cloud_caps["git_backup"]["configured"],
+                    )
                     
                     # Google Sheets (fast summary)
-                    if GOOGLE_SHEETS_AVAILABLE:
+                    if cloud_caps["google_sheets"]["available"] and cloud_caps["google_sheets"]["configured"]:
                         try:
                             print("📊 Uploading to Google Sheets...")
-                            log_to_google_sheets(
+                            sheets_ok = log_to_google_sheets(
                                 student_name=student_name,
                                 repo_url=cs.github_url,
                                 hints_used=hints_used,
@@ -1753,19 +1792,27 @@ def create_full_interface() -> gr.Blocks:
                                 chat_history=hint_log or [],
                                 submission_record=submission_record,
                             )
-                            print(f"✅ Logged to Google Sheets: {student_name}")
-                            cloud_updates["google_sheets"] = {"status": "success", "error": ""}
+                            if sheets_ok:
+                                print(f"✅ Logged to Google Sheets: {student_name}")
+                                cloud_updates["google_sheets"] = {"status": "success", "error": ""}
+                            else:
+                                diag = diagnose_google_sheets()
+                                reason = diag.get("reason", "Logger returned False")
+                                print(f"⚠️ Google Sheets logging returned False: {reason}")
+                                cloud_updates["google_sheets"] = {"status": "failed", "error": reason}
                         except Exception as e:
                             print(f"⚠️ Google Sheets logging failed: {e}")
                             cloud_updates["google_sheets"] = {"status": "failed", "error": str(e)}
                     else:
-                        cloud_updates["google_sheets"] = {"status": "disabled", "error": ""}
+                        reason = str(cloud_caps["google_sheets"]["reason"])
+                        logger.warning("Google Sheets upload disabled: %s", reason)
+                        cloud_updates["google_sheets"] = {"status": "disabled", "error": reason}
                     
                     # Git Submissions (detailed backup with all code)
-                    if GIT_SUBMISSIONS_AVAILABLE:
+                    if cloud_caps["git_backup"]["available"] and cloud_caps["git_backup"]["configured"]:
                         try:
                             print("🔄 Pushing to Git repository...")
-                            push_submission_to_git(
+                            git_ok = push_submission_to_git(
                                 student_name=student_name,
                                 repo_url=cs.github_url,
                                 original_code=cs.original_code,
@@ -1780,13 +1827,21 @@ def create_full_interface() -> gr.Blocks:
                                 target_file=cs.target_file,
                                 submission_record=submission_record,
                             )
-                            print(f"✅ Pushed to Git: {student_name}")
-                            cloud_updates["git_backup"] = {"status": "success", "error": ""}
+                            if git_ok:
+                                print(f"✅ Pushed to Git: {student_name}")
+                                cloud_updates["git_backup"] = {"status": "success", "error": ""}
+                            else:
+                                diag = diagnose_git_submissions()
+                                reason = diag.get("reason", "Logger returned False")
+                                print(f"⚠️ Git submission backup returned False: {reason}")
+                                cloud_updates["git_backup"] = {"status": "failed", "error": reason}
                         except Exception as e:
                             print(f"⚠️ Git submission backup failed: {e}")
                             cloud_updates["git_backup"] = {"status": "failed", "error": str(e)}
                     else:
-                        cloud_updates["git_backup"] = {"status": "disabled", "error": ""}
+                        reason = str(cloud_caps["git_backup"]["reason"])
+                        logger.warning("Git backup upload disabled: %s", reason)
+                        cloud_updates["git_backup"] = {"status": "disabled", "error": reason}
 
                     log.update(log_path, {"cloud": cloud_updates})
                 

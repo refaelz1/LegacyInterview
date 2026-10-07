@@ -32,6 +32,38 @@ SUMMARY_HEADERS = [
 ]
 
 
+def diagnose_google_sheets() -> dict:
+    sheet_id = os.getenv("GOOGLE_SHEET_ID", "").strip()
+    service_account_json = os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON", "").strip()
+    service_account_file = "google-service-account.json"
+
+    if not sheet_id:
+        return {"ok": False, "reason": "Missing GOOGLE_SHEET_ID"}
+    if not service_account_json and not os.path.exists(service_account_file):
+        return {"ok": False, "reason": "Missing GOOGLE_SERVICE_ACCOUNT_JSON and google-service-account.json"}
+
+    try:
+        import gspread
+        import json
+        from google.oauth2.service_account import Credentials
+
+        scopes = [
+            'https://www.googleapis.com/auth/spreadsheets',
+            'https://www.googleapis.com/auth/drive'
+        ]
+        if service_account_json:
+            service_account_info = json.loads(service_account_json)
+            creds = Credentials.from_service_account_info(service_account_info, scopes=scopes)
+        else:
+            creds = Credentials.from_service_account_file(service_account_file, scopes=scopes)
+
+        client = gspread.authorize(creds)
+        client.open_by_key(sheet_id).sheet1
+        return {"ok": True, "reason": ""}
+    except Exception as exc:
+        return {"ok": False, "reason": f"{type(exc).__name__}: {exc}"}
+
+
 def _ensure_sheet_headers(sheet) -> None:
     current_headers = sheet.row_values(1)
     if current_headers[:len(SUMMARY_HEADERS)] == SUMMARY_HEADERS:
