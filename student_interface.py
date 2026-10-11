@@ -1271,7 +1271,7 @@ def create_full_interface() -> gr.Blocks:
     """
 
     # Note: CSS parameter moved to launch() in Gradio 6.0, removed for compatibility
-    with gr.Blocks(title="Legacy Code Challenge", theme=gr.themes.Base()) as demo:
+    with gr.Blocks(title="Legacy Code Challenge") as demo:
 
         # Shared state
         user_api_key_state        = gr.State("")
@@ -2038,7 +2038,7 @@ def create_interface(workspace_path: str, student_name: str = "", timer_minutes:
     """
 
     # Note: CSS parameter moved to launch() in Gradio 6.0, removed for compatibility
-    with gr.Blocks(title="Legacy Code Challenge", theme=gr.themes.Base(), js=_make_js(timer_minutes)) as demo:
+    with gr.Blocks(title="Legacy Code Challenge", js=_make_js(timer_minutes)) as demo:
 
         hints_used_state          = gr.State(0)
         submission_count_state    = gr.State(0)
