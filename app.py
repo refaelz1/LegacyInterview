@@ -33,7 +33,9 @@ if os.getenv("no_proxy"):
 
 logger.info("🚀 Launching Legacy Code Challenge (Original version)...")
 
-from student_interface import demo
+import student_interface
+
+demo = student_interface.demo
 
 logger.info("✅ Demo imported successfully!")
 
@@ -43,5 +45,7 @@ if __name__ == "__main__":
     # On HuggingFace Spaces, Gradio handles server config automatically
     demo.launch(
         show_error=True,
+        css=student_interface._CSS,
+        js=student_interface._JS,
     )
 
