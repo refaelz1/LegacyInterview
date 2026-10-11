@@ -106,14 +106,17 @@ def validate_api_key(api_key: str, provider: Optional[str] = None) -> tuple[bool
     if not api_key or not api_key.strip():
         return False, "❌ API key cannot be empty"
     
+    api_key = api_key.strip()
     provider = provider or os.getenv("LLM_PROVIDER", "openai").lower()
+    env_var = "GROQ_API_KEY" if provider == "groq" else "OPENAI_API_KEY"
+    previous_value = os.environ.get(env_var)
     
     try:
         if provider == "groq":
-            os.environ["GROQ_API_KEY"] = api_key
+            os.environ[env_var] = api_key
             llm = get_llm(temperature=0, request_timeout=5, max_tokens=5)
         else:
-            os.environ["OPENAI_API_KEY"] = api_key
+            os.environ[env_var] = api_key
             llm = get_llm(temperature=0, request_timeout=5, max_tokens=5)
         
         # Test call
@@ -128,3 +131,8 @@ def validate_api_key(api_key: str, provider: Optional[str] = None) -> tuple[bool
             return False, f"⚠️ API key valid but quota/rate limit exceeded"
         else:
             return False, f"❌ Error: {str(e)[:100]}"
+    finally:
+        if previous_value is None:
+            os.environ.pop(env_var, None)
+        else:
+            os.environ[env_var] = previous_value
