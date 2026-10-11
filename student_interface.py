@@ -1466,6 +1466,7 @@ def create_full_interface() -> gr.Blocks:
                     gr.update(),  # login page stays
                     gr.update(),  # setup page hidden
                     gr.update(),  # logout hidden
+                    gr.update(),  # keep setup name as-is
                     "❌ Please enter your name",
                     "", ""  # states empty
                 )
@@ -1473,6 +1474,7 @@ def create_full_interface() -> gr.Blocks:
             valid, msg = validate_openai_key(api_key)
             if not valid:
                 return (
+                    gr.update(),
                     gr.update(),
                     gr.update(),
                     gr.update(),
@@ -1486,6 +1488,7 @@ def create_full_interface() -> gr.Blocks:
                 gr.update(visible=False),  # hide login
                 gr.update(visible=True),   # show setup
                 gr.update(visible=True),   # show logout
+                gr.update(value=name.strip()),  # prefill setup page name
                 "✅ Logged in!",
                 api_key,
                 name.strip()
@@ -1597,6 +1600,7 @@ def create_full_interface() -> gr.Blocks:
             inputs=[login_name, login_api_key],
             outputs=[
                 login_page, setup_page, logout_btn,
+                name_box,
                 login_status,
                 user_api_key_state, user_name_state
             ]
