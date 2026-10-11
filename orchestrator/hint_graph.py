@@ -217,6 +217,24 @@ def node_generate_hint(state: HintState) -> HintState:
         or last_user_msg.startswith("לא ")
     )
 
+    _affirmations = {
+        "yes", "y", "yeah", "yep", "sure", "ok", "okay", "proceed", "go ahead", "do it",
+        "please do", "continue", "hint", "give me a hint",
+        "כן", "כן בבקשה", "תמשיך", "תן רמז", "תן לי רמז", "יאללה", "סבבה",
+    }
+    _is_affirmation = (
+        last_user_msg in _affirmations
+        or last_user_msg.startswith("yes ")
+        or last_user_msg.startswith("sure ")
+        or last_user_msg.startswith("ok ")
+        or last_user_msg.startswith("okay ")
+        or last_user_msg.startswith("go ahead")
+        or last_user_msg.startswith("continue")
+        or last_user_msg.startswith("כן")
+        or last_user_msg.startswith("תן")
+        or last_user_msg.startswith("תמשיך")
+    )
+
     _prev_was_confirmation = False
     for _m in reversed(state["messages"][:-1]):
         if isinstance(_m, dict) and _m.get("role") == "assistant":
@@ -230,7 +248,7 @@ def node_generate_hint(state: HintState) -> HintState:
 
     # When the previous AI message was a confirmation question, the student's current
     # response IS their answer to it. Give the hint unless they explicitly declined.
-    _student_accepted_hint = _prev_was_confirmation and not _is_decline
+    _student_accepted_hint = _prev_was_confirmation and _is_affirmation
 
     _confirmed_hint_instruction = (
         "\n\n⚠️ CONFIRMED HINT: The student has just responded to your confirmation request "

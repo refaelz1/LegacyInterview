@@ -476,10 +476,12 @@ body:not(.dark) .challenge-doc .prose blockquote {
 
 
 def _hint_md(hints_used: int, penalty: int) -> str:
+    next_penalty = PENALTY_TABLE[min(hints_used + 1, len(PENALTY_TABLE) - 1)]
     return (
         f"🤖 **AI Assistant** &nbsp;|&nbsp; "
-        f"Hints used: **{hints_used}** &nbsp;|&nbsp; Penalty: **{penalty} pts** &nbsp; "
-        f"_(−2 / −6 / −12 / −20 / −30)_"
+        f"Hints used: **{hints_used}** &nbsp;|&nbsp; Current cumulative penalty: **−{penalty} pts** &nbsp;|&nbsp; "
+        f"Next hint: **−{next_penalty} pts** &nbsp; "
+        f"_(schedule: −2 / −6 / −12 / −20 / −30)_"
     )
 
 
@@ -487,6 +489,11 @@ _HINT_DECLINES = {
     "no", "nope", "nah", "not now", "nevermind", "never mind",
     "no thanks", "no thank you", "skip", "cancel", "forget it",
     "don't", "dont", "no hint", "stop",
+}
+_HINT_AFFIRMATIONS = {
+    "yes", "y", "yeah", "yep", "sure", "ok", "okay", "proceed", "go ahead", "do it",
+    "please do", "continue", "hint", "give me a hint",
+    "כן", "כן בבקשה", "תמשיך", "תן רמז", "תן לי רמז", "יאללה", "סבבה",
 }
 _CONFIRMATION_KWS = ["would you like", "shall i", "want me to", "proceed", "penalty to your score"]
 
@@ -506,6 +513,22 @@ def _is_decline(msg: str) -> bool:
 def _is_confirmation_question(text: str) -> bool:
     t = text.lower()
     return any(kw in t for kw in _CONFIRMATION_KWS)
+
+
+def _is_affirmation(msg: str) -> bool:
+    m = msg.strip().lower()
+    return (
+        m in _HINT_AFFIRMATIONS
+        or m.startswith("yes ")
+        or m.startswith("sure ")
+        or m.startswith("ok ")
+        or m.startswith("okay ")
+        or m.startswith("go ahead")
+        or m.startswith("continue")
+        or m.startswith("כן")
+        or m.startswith("תן")
+        or m.startswith("תמשיך")
+    )
 
 
 def _colorise_test_output(raw: str) -> str:
@@ -1954,7 +1977,7 @@ def create_full_interface() -> gr.Blocks:
             )
             # Python-level guarantee: if a confirmation was pending and the student
             # didn't explicitly decline, the hint counts — regardless of LLM marker.
-            accepted_pending = confirmation_pending and not _is_decline(message)
+            accepted_pending = confirmation_pending and _is_affirmation(message)
             gave_hint = result["gave_hint"] or accepted_pending
             new_confirmation_pending = not gave_hint and _is_confirmation_question(result["response"])
 
@@ -2339,7 +2362,7 @@ def create_interface(workspace_path: str, student_name: str = "", timer_minutes:
             )
             # Python-level guarantee: if a confirmation was pending and the student
             # didn't explicitly decline, the hint counts — regardless of LLM marker.
-            accepted_pending = confirmation_pending and not _is_decline(message)
+            accepted_pending = confirmation_pending and _is_affirmation(message)
             gave_hint = result["gave_hint"] or accepted_pending
             new_confirmation_pending = not gave_hint and _is_confirmation_question(result["response"])
 
