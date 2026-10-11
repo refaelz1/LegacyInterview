@@ -1273,6 +1273,7 @@ def create_full_interface() -> gr.Blocks:
             login_name = gr.Textbox(
                 label="Your Name",
                 placeholder="e.g. Alice Smith",
+                elem_id="login-name",
             )
             
             login_api_key = gr.Textbox(
@@ -1280,6 +1281,32 @@ def create_full_interface() -> gr.Blocks:
                 placeholder="sk-proj-...",
                 type="password",
                 info="Get one at platform.openai.com/api-keys",
+                elem_id="login-api-key",
+            )
+
+            gr.HTML(
+                """
+                <script>
+                (() => {
+                    const applyLoginAutocomplete = () => {
+                        const usernameInput = document.querySelector('#login-name input');
+                        const passwordInput = document.querySelector('#login-api-key input');
+                        if (usernameInput) {
+                            usernameInput.setAttribute('autocomplete', 'username');
+                            usernameInput.setAttribute('name', 'username');
+                        }
+                        if (passwordInput) {
+                            passwordInput.setAttribute('autocomplete', 'current-password');
+                            passwordInput.setAttribute('name', 'password');
+                        }
+                    };
+
+                    applyLoginAutocomplete();
+                    const observer = new MutationObserver(applyLoginAutocomplete);
+                    observer.observe(document.body, { childList: true, subtree: true });
+                })();
+                </script>
+                """
             )
             
             gr.Markdown(
