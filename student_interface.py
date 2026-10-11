@@ -420,34 +420,43 @@ body:not(.dark) .challenge-doc {
     border-radius: 12px;
     padding: 20px 24px;
 }
-body:not(.dark) .challenge-doc,
-body:not(.dark) .challenge-doc p,
-body:not(.dark) .challenge-doc li,
-body:not(.dark) .challenge-doc strong,
-body:not(.dark) .challenge-doc em,
-body:not(.dark) .challenge-doc blockquote {
+body:not(.dark) .challenge-doc .prose,
+body:not(.dark) .challenge-doc .prose p,
+body:not(.dark) .challenge-doc .prose li,
+body:not(.dark) .challenge-doc .prose strong,
+body:not(.dark) .challenge-doc .prose em,
+body:not(.dark) .challenge-doc .prose blockquote,
+body:not(.dark) .challenge-doc .prose ul,
+body:not(.dark) .challenge-doc .prose ol {
     color: #0f172a !important;
 }
-body:not(.dark) .challenge-doc h1,
-body:not(.dark) .challenge-doc h2,
-body:not(.dark) .challenge-doc h3,
-body:not(.dark) .challenge-doc h4 {
+body:not(.dark) .challenge-doc .prose h1,
+body:not(.dark) .challenge-doc .prose h2,
+body:not(.dark) .challenge-doc .prose h3,
+body:not(.dark) .challenge-doc .prose h4 {
     color: #020617 !important;
 }
-body:not(.dark) .challenge-doc code {
+body:not(.dark) .challenge-doc .prose a {
+    color: #1d4ed8 !important;
+}
+body:not(.dark) .challenge-doc .prose code {
     background: #e2e8f0;
     color: #111827 !important;
     padding: 0.15em 0.35em;
     border-radius: 4px;
 }
-body:not(.dark) .challenge-doc pre {
+body:not(.dark) .challenge-doc .prose pre {
     background: #e2e8f0 !important;
     color: #111827 !important;
     border: 1px solid #cbd5e1;
 }
-body:not(.dark) .challenge-doc pre code {
+body:not(.dark) .challenge-doc .prose pre code {
     background: transparent;
     padding: 0;
+}
+body:not(.dark) .challenge-doc .prose blockquote {
+    border-left: 4px solid #64748b;
+    padding-left: 12px;
 }
 
 /* Results diff blocks */
@@ -1401,7 +1410,7 @@ def create_full_interface() -> gr.Blocks:
                     with gr.Tabs(selected=0, elem_classes=["left-tabs"]) as left_tabs:
 
                         with gr.Tab("📋 Challenge", id=0):
-                            challenge_readme = gr.Markdown("", elem_classes=["challenge-doc"])
+                            challenge_readme = gr.Markdown("", elem_id="challenge-readme", elem_classes=["challenge-doc"])
 
                         with gr.Tab("💻 Code Editor", id=1):
                             file_dropdown = gr.Dropdown(
@@ -2077,7 +2086,7 @@ def create_interface(workspace_path: str, student_name: str = "", timer_minutes:
                     with gr.Tabs(selected=0, elem_classes=["left-tabs"]) as left_tabs:
 
                         with gr.Tab("📋 Challenge", id=0):
-                            gr.Markdown(cs.readme(), elem_classes=["challenge-doc"])
+                            gr.Markdown(cs.readme(), elem_id="standalone-challenge-readme", elem_classes=["challenge-doc"])
 
                         with gr.Tab("💻 Code Editor", id=1):
                             file_dropdown = gr.Dropdown(
