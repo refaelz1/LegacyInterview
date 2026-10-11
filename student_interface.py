@@ -95,6 +95,8 @@ def _cloud_upload_capabilities() -> dict[str, dict[str, str | bool]]:
 class ChallengeState:
     """Loads and exposes data from challenge_state.json."""
 
+    _HIDDEN_WORKSPACE_FILES = {"challenge_run_secret.py"}
+
     def __init__(self, workspace_path: str) -> None:
         self.workspace = Path(workspace_path)
         state_file = self.workspace / "challenge_state.json"
@@ -197,9 +199,12 @@ class ChallengeState:
         return [
             f.relative_to(self.workspace).as_posix() for f in files
             if ".metadata" not in f.parts
+            and f.relative_to(self.workspace).as_posix() not in self._HIDDEN_WORKSPACE_FILES
         ]
 
     def read_py_file(self, rel_path: str) -> str:
+        if Path(rel_path).as_posix() in self._HIDDEN_WORKSPACE_FILES:
+            return "# File not available in challenge UI."
         full = self.workspace / rel_path
         if full.exists():
             return full.read_text(encoding="utf-8")
