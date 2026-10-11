@@ -362,9 +362,26 @@ def _make_js(timer_minutes: int = 0) -> str:
         if timer_minutes > 0 else ""
     )
     return """() => {
+    const refreshThemeToggleLabel = () => {
+        const isDark = (localStorage.getItem('gradio-theme') || 'dark') === 'dark';
+        document.querySelectorAll('[data-theme-toggle-label]').forEach((el) => {
+            el.textContent = isDark ? '☀️ Light mode' : '🌙 Dark mode';
+        });
+    };
+
+    window.toggleTheme = function() {
+        const current = localStorage.getItem('gradio-theme') || 'dark';
+        localStorage.setItem('gradio-theme', current === 'dark' ? 'light' : 'dark');
+        window.location.reload();
+    };
+
     if (!localStorage.getItem('gradio-theme')) {
         localStorage.setItem('gradio-theme', 'dark');
+        window.location.reload();
+        return;
     }
+
+    refreshThemeToggleLabel();
     window.startTimer = function(minutes) {
         if (!minutes || minutes <= 0) return;
         if (window._timerInterval) clearInterval(window._timerInterval);
@@ -396,6 +413,27 @@ _CSS = """
 /* Keep footer visible */
 footer svg { display: inline !important; }
 .gradio-container { max-width: 100% !important; }
+
+/* Theme toggle */
+.theme-toggle-shell {
+    display: flex;
+    justify-content: flex-end;
+    margin-bottom: 12px;
+}
+.theme-toggle-btn {
+    border: 1px solid #94a3b8;
+    border-radius: 999px;
+    padding: 8px 14px;
+    background: #ffffff;
+    color: #0f172a;
+    cursor: pointer;
+    font-weight: 600;
+}
+body.dark .theme-toggle-btn {
+    background: #0f172a;
+    color: #e2e8f0;
+    border-color: #334155;
+}
 
 /* Setup page — centred card */
 .setup-card { max-width: 700px; margin: 40px auto !important; }
@@ -1288,6 +1326,10 @@ def create_full_interface() -> gr.Blocks:
         with gr.Row():
             gr.HTML("")  # spacer
             logout_btn = gr.Button("🔓 Logout", visible=False, elem_id="logout-btn", size="sm")
+
+        gr.HTML(
+            "<div class='theme-toggle-shell'><button class='theme-toggle-btn' onclick='window.toggleTheme()' type='button' data-theme-toggle-label>🌙 Dark mode</button></div>"
+        )
         
         # ════════════════════════════════════════════════════════════════════
         # PAGE 0 — Login (visible only if no .env key)
@@ -2045,6 +2087,10 @@ def create_interface(workspace_path: str, student_name: str = "", timer_minutes:
         chat_log_state            = gr.State([])
         hint_log_state            = gr.State([])
         confirmation_pending_state = gr.State(False)
+
+        gr.HTML(
+            "<div class='theme-toggle-shell'><button class='theme-toggle-btn' onclick='window.toggleTheme()' type='button' data-theme-toggle-label>🌙 Dark mode</button></div>"
+        )
 
         with gr.Row(elem_classes=["header-row"]):
             gr.Markdown(
