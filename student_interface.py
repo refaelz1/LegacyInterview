@@ -1288,31 +1288,6 @@ def create_full_interface() -> gr.Blocks:
                 info="Get one at platform.openai.com/api-keys",
                 elem_id="login-api-key",
             )
-
-            gr.HTML(
-                """
-                <script>
-                (() => {
-                    const applyLoginAutocomplete = () => {
-                        const usernameInput = document.querySelector('#login-name input');
-                        const passwordInput = document.querySelector('#login-api-key input');
-                        if (usernameInput) {
-                            usernameInput.setAttribute('autocomplete', 'username');
-                            usernameInput.setAttribute('name', 'username');
-                        }
-                        if (passwordInput) {
-                            passwordInput.setAttribute('autocomplete', 'current-password');
-                            passwordInput.setAttribute('name', 'password');
-                        }
-                    };
-
-                    applyLoginAutocomplete();
-                    const observer = new MutationObserver(applyLoginAutocomplete);
-                    observer.observe(document.body, { childList: true, subtree: true });
-                })();
-                </script>
-                """
-            )
             
             gr.Markdown(
                 "⚠️ **Note:** Your API key is only used for this session and consumes credits from your OpenAI account."
