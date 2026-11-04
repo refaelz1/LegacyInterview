@@ -14,9 +14,33 @@ create table if not exists public.submissions (
     passed_tests integer,
     total_tests integer,
     submission_outcome text,
+    review_report text,
     payload jsonb not null,
     created_at timestamptz not null default now()
 );
+
+alter table public.submissions
+    add column if not exists review_report text;
+
+update public.submissions
+set review_report = concat_ws(
+        E'\n\n',
+        'SUBMISSION REVIEW: ' || submission_id,
+        'Student: ' || coalesce(payload #>> '{student,name}', student_name),
+        'Hugging Face: ' || coalesce(payload #>> '{student,provider_user_id}', '(not provided)'),
+        'Challenge: ' || coalesce(payload #>> '{challenge,challenge_id}', challenge_id, '(not provided)'),
+        'Repository: ' || coalesce(payload #>> '{challenge,repo_url}', repo_url, '(not provided)'),
+        'What was the bug:' || E'\n' || coalesce(payload #>> '{challenge,bug_description}', '(not provided)'),
+        'Challenge summary:' || E'\n' || coalesce(payload #>> '{challenge,challenge_summary}', '(not provided)'),
+        'Buggy code given to the student:' || E'\n' || coalesce(payload #>> '{challenge,buggy_code}', '(not provided)'),
+        'Student changes (diff):' || E'\n' || coalesce(payload #>> '{submission,student_diff}', '(not provided)'),
+        'Expected fix:' || E'\n' || coalesce(payload #>> '{challenge,expected_fixed_code}', '(not provided)'),
+        'Test results:' || E'\n' || coalesce(jsonb_pretty(payload -> 'tests'), '(not provided)'),
+        'Scoring:' || E'\n' || coalesce(jsonb_pretty(payload -> 'scoring'), '(not provided)'),
+        'Chat history:' || E'\n' || coalesce(jsonb_pretty(payload #> '{submission,chat_history}'), '(not provided)')
+)
+where review_report is null
+    and payload is not null;
 
 create index if not exists submissions_provider_user_id_idx
     on public.submissions (provider_user_id);

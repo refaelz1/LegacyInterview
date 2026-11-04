@@ -15,7 +15,7 @@ The current Free plan includes 500 MB of database space and may pause a project 
 
 1. Open the project dashboard and select **SQL Editor**.
 2. Open `supabase_schema.sql` from this repository and copy its contents into a new SQL query.
-3. Run the query. It creates the `public.submissions` table, indexes the fields used for search, enables RLS, and removes direct access for `anon` and `authenticated` roles.
+3. Run the query. It creates the `public.submissions` table, adds the `review_report` column, backfills readable reports for existing rows, indexes fields used for search, enables RLS, and removes direct access for `anon` and `authenticated` roles. It is safe to run again; existing reports are not overwritten.
 4. The app uses a server-only Supabase secret key. Never put that key in source code, Google Sheets, or browser code.
 
 ## 3. Add the project secrets to the Space
@@ -38,9 +38,9 @@ Do not send either value in chat. For local testing, add the same variable names
 ## 4. Verify
 
 1. In the Supabase dashboard, open **Table Editor → submissions**.
-2. Submit one challenge in the app.
-3. Confirm that a row appears with the student, challenge, score, and a complete `payload` JSON record.
-4. Submit again and confirm that each run appears as its own row.
+4. Submit one new challenge in the app.
+5. Confirm a row appears with the student, challenge, score, readable `review_report`, and complete `payload` JSON record.
+6. Submit again and confirm each run appears as its own row.
 
 Supabase failures leave the local JSON record intact and are reported in its `cloud.supabase` status. Git backup uploads are disabled; existing Git history is not deleted by this change. Google Sheets remains an optional summary destination.
 

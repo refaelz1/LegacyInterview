@@ -21,16 +21,36 @@ class SupabaseSubmissionLoggerTests(unittest.TestCase):
                 "challenge_id": "boltons:utils",
                 "repo_url": "https://github.com/mahmoud/boltons",
                 "target_file": "utils.py",
+                "bug_description": "The function drops the final item.",
+                "challenge_summary": "Repair the iteration behavior.",
+                "buggy_code": "def items(): return [1]",
+                "expected_fixed_code": "def items(): return [1, 2]",
             },
             "submission": {
                 "attempt_number": 1,
                 "hints_used": 2,
                 "student_code": "print(1)",
+                "student_diff": "- return [1]\n+ return [1, 2]",
+                "chat_history": [{
+                    "question": "Why is the last value missing?",
+                    "response": "Check the loop boundary.",
+                    "gave_hint": True,
+                }],
             },
-            "tests": {"passed_tests": 4, "total_tests": 5},
+            "tests": {
+                "before_passed": 1,
+                "before_total": 5,
+                "passed_tests": 4,
+                "total_tests": 5,
+                "test_output": "Test 1: PASS",
+                "per_test_before": [{"num": 1, "status": "FAIL"}],
+                "per_test_after": [{"num": 1, "status": "PASS"}],
+            },
             "scoring": {
                 "llm_score": 80,
                 "total_score": 76,
+                "hint_penalty": 4,
+                "llm_explanation": "The fix restores the final value.",
                 "submission_outcome": "partial_fix",
             },
         }
@@ -63,6 +83,13 @@ class SupabaseSubmissionLoggerTests(unittest.TestCase):
         self.assertEqual(headers["apikey"], "sb_secret_test")
         self.assertNotIn("authorization", headers)
         self.assertEqual(payload["provider_user_id"], "alice")
+        report = payload["review_report"]
+        self.assertIn("WHAT WAS THE BUG?", report)
+        self.assertIn("The function drops the final item.", report)
+        self.assertIn("STUDENT'S CHANGES (DIFF)", report)
+        self.assertIn("Test 1: FAIL -> PASS", report)
+        self.assertIn("Final score: 76", report)
+        self.assertIn("Check the loop boundary.", report)
         stored_record = payload["payload"]
         self.assertEqual(stored_record.pop("cloud")["supabase"]["status"], "success")
         self.assertEqual(stored_record, self.record)
