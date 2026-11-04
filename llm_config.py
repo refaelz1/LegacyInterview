@@ -5,6 +5,7 @@ Supports both OpenAI and Groq with easy switching via environment variables
 
 import os
 from contextlib import contextmanager
+from contextvars import ContextVar
 from threading import RLock
 from typing import Optional
 from dotenv import load_dotenv
@@ -13,25 +14,45 @@ from dotenv import load_dotenv
 load_dotenv()
 
 _API_KEY_LOCK = RLock()
+_LLM_CREDENTIALS: ContextVar[tuple[str, Optional[str]] | None] = ContextVar(
+    "llm_credentials", default=None
+)
 
 
 @contextmanager
 def llm_api_key_context(api_key: Optional[str] = None, provider: Optional[str] = None):
-    """Temporarily select an API key while preventing cross-session key swaps."""
+    """Make an API key available to LLM construction without exposing it in env."""
     provider = (provider or os.getenv("LLM_PROVIDER", "openai")).lower()
-    env_var = "GROQ_API_KEY" if provider == "groq" else "OPENAI_API_KEY"
+    env_vars = ("OPENAI_API_KEY", "GROQ_API_KEY")
 
     with _API_KEY_LOCK:
-        previous_value = os.environ.get(env_var)
-        if api_key:
-            os.environ[env_var] = api_key.strip()
+        previous_values = {name: os.environ.pop(name, None) for name in env_vars}
+        env_var = "GROQ_API_KEY" if provider == "groq" else "OPENAI_API_KEY"
+        selected_key = (api_key or previous_values[env_var] or "").strip() or None
+        context_token = _LLM_CREDENTIALS.set((provider, selected_key))
         try:
             yield
         finally:
-            if previous_value is None:
-                os.environ.pop(env_var, None)
-            else:
-                os.environ[env_var] = previous_value
+            _LLM_CREDENTIALS.reset(context_token)
+            for name, value in previous_values.items():
+                if value is not None:
+                    os.environ[name] = value
+
+
+@contextmanager
+def without_llm_credentials():
+    """Hide provider credentials while running untrusted challenge code."""
+    env_vars = ("OPENAI_API_KEY", "GROQ_API_KEY")
+    with _API_KEY_LOCK:
+        previous_values = {name: os.environ.pop(name, None) for name in env_vars}
+        context_token = _LLM_CREDENTIALS.set(None)
+        try:
+            yield
+        finally:
+            _LLM_CREDENTIALS.reset(context_token)
+            for name, value in previous_values.items():
+                if value is not None:
+                    os.environ[name] = value
 
 
 def get_llm(
@@ -58,15 +79,17 @@ def get_llm(
     Returns:
         Configured LLM instance (ChatOpenAI or ChatGroq)
     """
-    provider = os.getenv("LLM_PROVIDER", "openai").lower()
+    credentials = _LLM_CREDENTIALS.get()
+    provider = credentials[0] if credentials else os.getenv("LLM_PROVIDER", "openai").lower()
+    api_key = credentials[1] if credentials else None
     
     if provider == "groq":
-        return _get_groq_llm(temperature, request_timeout, max_tokens, model)
+        return _get_groq_llm(temperature, request_timeout, max_tokens, model, api_key)
     else:  # Default to OpenAI
-        return _get_openai_llm(temperature, request_timeout, max_tokens, model)
+        return _get_openai_llm(temperature, request_timeout, max_tokens, model, api_key)
 
 
-def _get_openai_llm(temperature, request_timeout, max_tokens, model):
+def _get_openai_llm(temperature, request_timeout, max_tokens, model, api_key=None):
     """Configure OpenAI LLM"""
     from langchain_openai import ChatOpenAI
     
@@ -78,7 +101,7 @@ def _get_openai_llm(temperature, request_timeout, max_tokens, model):
         "model": selected_model,
         "temperature": temperature,
         "request_timeout": request_timeout,
-        "api_key": os.getenv("OPENAI_API_KEY"),  # Read from environment (set by user login)
+        "api_key": api_key or os.getenv("OPENAI_API_KEY"),
     }
     
     if max_tokens is not None:
@@ -87,7 +110,7 @@ def _get_openai_llm(temperature, request_timeout, max_tokens, model):
     return ChatOpenAI(**kwargs)
 
 
-def _get_groq_llm(temperature, request_timeout, max_tokens, model):
+def _get_groq_llm(temperature, request_timeout, max_tokens, model, api_key=None):
     """Configure Groq LLM (free!)"""
     from langchain_groq import ChatGroq
     
@@ -100,7 +123,7 @@ def _get_groq_llm(temperature, request_timeout, max_tokens, model):
         "model": selected_model,
         "temperature": temperature,
         "timeout": request_timeout,
-        "groq_api_key": os.getenv("GROQ_API_KEY"),
+        "groq_api_key": api_key or os.getenv("GROQ_API_KEY"),
     }
     
     if max_tokens is not None:

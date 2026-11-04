@@ -6,7 +6,7 @@ import random
 import re
 import textwrap
 
-from llm_config import get_llm
+from llm_config import get_llm, without_llm_credentials
 from langchain_core.messages import SystemMessage, HumanMessage
 
 from architect.state import ArchitectState
@@ -735,14 +735,15 @@ def _try_exec(full_source: str, func_name: str, test_args_str: str,
             added_path = dir_to_add
     namespace: dict = {"__name__": "__main__", "__file__": file_path or "<exec>"}
     try:
-        exec(compile(full_source, file_path or "<exec>", "exec"), namespace)  # runs all imports + defs
-        func = namespace.get(func_name)
-        if func is None:
-            return False, ""
-        args = eval(test_args_str, {"__builtins__": __builtins__})
-        if not isinstance(args, tuple):
-            args = (args,)
-        result = func(*args)
+        with without_llm_credentials():
+            exec(compile(full_source, file_path or "<exec>", "exec"), namespace)  # runs all imports + defs
+            func = namespace.get(func_name)
+            if func is None:
+                return False, ""
+            args = eval(test_args_str, {"__builtins__": __builtins__})
+            if not isinstance(args, tuple):
+                args = (args,)
+            result = func(*args)
         return True, repr(result)
     except Exception as e:
         return False, f"ERROR:{type(e).__name__}: {e}"

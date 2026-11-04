@@ -9,6 +9,7 @@ Score breakdown:
 
 import ast
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -44,9 +45,13 @@ def _run_test_file(workspace_path: str, filename: str) -> dict:
         }
 
     try:
+        child_env = os.environ.copy()
+        child_env.pop("OPENAI_API_KEY", None)
+        child_env.pop("GROQ_API_KEY", None)
         result = subprocess.run(
             [sys.executable, str(test_file)],
             cwd=str(workspace),
+            env=child_env,
             capture_output=True,
             text=True,
             encoding="utf-8",
