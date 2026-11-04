@@ -30,6 +30,7 @@ SUMMARY_HEADERS = [
     "נגעה בפונקציית באג?",
     "תיאור הבאג",
     "התכתבות עם הצ'אט",
+    "Hugging Face username",
 ]
 
 
@@ -110,8 +111,8 @@ def _ensure_sheet_headers(sheet) -> None:
     if current_headers[:len(SUMMARY_HEADERS)] == SUMMARY_HEADERS:
         return
 
-    sheet.update(range_name="A1:M1", values=[SUMMARY_HEADERS])
-    sheet.format("A1:M1", {
+    sheet.update(range_name="A1:N1", values=[SUMMARY_HEADERS])
+    sheet.format("A1:N1", {
         "textFormat": {"bold": True},
         "backgroundColor": {"red": 0.9, "green": 0.9, "blue": 0.9},
     })
@@ -207,6 +208,7 @@ def log_to_google_sheets(
         challenge = submission_record.get("challenge", {}) if submission_record else {}
         scoring = submission_record.get("scoring", {}) if submission_record else {}
         submission = submission_record.get("submission", {}) if submission_record else {}
+        student = submission_record.get("student", {}) if submission_record else {}
         
         row = [
             timestamp,
@@ -222,6 +224,7 @@ def log_to_google_sheets(
             "כן" if submission.get("touched_bug_function") else "לא",
             challenge.get("bug_description", ""),
             chat_text,
+            student.get("provider_user_id", ""),
         ]
         
         # Write deterministically to the next free row.

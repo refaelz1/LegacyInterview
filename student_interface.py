@@ -59,7 +59,33 @@ except ImportError:
 
 # ── API Key Validation ────────────────────────────────────────────────────────
 
-from llm_config import validate_api_key as validate_openai_key
+from llm_config import llm_api_key_context, validate_api_key as validate_openai_key
+
+HF_OAUTH_REQUIRED = bool(os.getenv("SPACE_ID"))
+
+
+def _configured_llm_api_key() -> str:
+    provider = os.getenv("LLM_PROVIDER", "openai").lower()
+    env_var = "GROQ_API_KEY" if provider == "groq" else "OPENAI_API_KEY"
+    return os.getenv(env_var, "")
+
+
+def _hf_oauth_identity(profile: gr.OAuthProfile | None) -> dict | None:
+    if profile is None:
+        return None
+    username = str(profile.username or "").strip()
+    if not username:
+        return None
+    return {
+        "provider": "huggingface",
+        "provider_user_id": username,
+        "profile_url": str(profile.profile or ""),
+        "display_name": str(profile.name or username).strip(),
+    }
+
+
+def _hf_auth_required(profile: gr.OAuthProfile | None) -> bool:
+    return HF_OAUTH_REQUIRED and _hf_oauth_identity(profile) is None
 
 
 def _google_sheets_configured() -> bool:
@@ -1128,6 +1154,7 @@ def _build_submission_record(
     attempt_number: int,
     debug_logs: str,
     enable_cloud_uploads: bool,
+    identity: dict | None = None,
 ) -> dict:
     timestamp = datetime.now()
     submission_id = timestamp.strftime("%Y%m%d_%H%M%S_%f")
@@ -1148,6 +1175,9 @@ def _build_submission_record(
         "student": {
             "name": student_name,
             "email": "",
+            "auth_provider": (identity or {}).get("provider", ""),
+            "provider_user_id": (identity or {}).get("provider_user_id", ""),
+            "profile_url": (identity or {}).get("profile_url", ""),
         },
         "challenge": {
             "challenge_id": challenge_id,
@@ -1239,8 +1269,8 @@ def create_full_interface() -> gr.Blocks:
       Page 3: Results (shown after Submit)
     """
     
-    # Auto-detect: is there an API key in .env?
-    has_env_key = bool(os.getenv("OPENAI_API_KEY"))
+    # Spaces require an identity even when a server-side model key is configured.
+    has_env_key = bool(_configured_llm_api_key())
 
     css = """
     #code-editor {
@@ -1292,16 +1322,20 @@ def create_full_interface() -> gr.Blocks:
         # ════════════════════════════════════════════════════════════════════
         # PAGE 0 — Login (visible only if no .env key)
         # ════════════════════════════════════════════════════════════════════
-        with gr.Column(visible=not has_env_key, elem_classes=["setup-card"]) as login_page:
+        with gr.Column(visible=not has_env_key or HF_OAUTH_REQUIRED, elem_classes=["setup-card"]) as login_page:
             gr.Markdown(
                 "# 🔐 Welcome to Legacy Code Challenge\n"
                 "### Please enter your details to continue"
             )
+
+            if HF_OAUTH_REQUIRED:
+                gr.LoginButton(elem_id="huggingface-login")
             
             login_name = gr.Textbox(
                 label="Your Name",
                 placeholder="e.g. Alice Smith",
                 elem_id="login-name",
+                interactive=not HF_OAUTH_REQUIRED,
             )
             
             login_api_key = gr.Textbox(
@@ -1310,7 +1344,11 @@ def create_full_interface() -> gr.Blocks:
                 type="password",
                 info="Get one at platform.openai.com/api-keys",
                 elem_id="login-api-key",
+                visible=not has_env_key,
             )
+
+            if has_env_key:
+                gr.Markdown("The app's configured model key will be used.")
             
             gr.Markdown(
                 "⚠️ **Note:** Your API key is only used for this session and consumes credits from your OpenAI account."
@@ -1322,7 +1360,7 @@ def create_full_interface() -> gr.Blocks:
         # ════════════════════════════════════════════════════════════════════
         # PAGE 1 — Setup (visible if .env exists, else hidden)
         # ════════════════════════════════════════════════════════════════════
-        with gr.Column(visible=has_env_key, elem_classes=["setup-card"]) as setup_page:
+        with gr.Column(visible=has_env_key and not HF_OAUTH_REQUIRED, elem_classes=["setup-card"]) as setup_page:
             gr.Markdown(
                 "# 🐛 Legacy Code Challenge\n"
                 "Fill in the details below, then click **Start Challenge**."
@@ -1483,8 +1521,25 @@ def create_full_interface() -> gr.Blocks:
 
         # ── Login callback ────────────────────────────────────────────────
         
-        def on_login(name, api_key):
-            if not name.strip():
+        def on_oauth_profile(profile: gr.OAuthProfile | None):
+            identity = _hf_oauth_identity(profile)
+            if identity is None:
+                return gr.update(), gr.update()
+            return (
+                gr.update(value=identity["display_name"]),
+                f"Signed in to Hugging Face as **@{identity['provider_user_id']}**.",
+            )
+
+        def on_login(name, api_key, profile: gr.OAuthProfile | None = None):
+            identity = _hf_oauth_identity(profile)
+            if _hf_auth_required(profile):
+                return (
+                    gr.update(), gr.update(), gr.update(), gr.update(),
+                    "❌ Sign in with Hugging Face before continuing.", "", "",
+                )
+
+            name = identity["display_name"] if identity else (name or "").strip()
+            if not name:
                 return (
                     gr.update(),  # login page stays
                     gr.update(),  # setup page hidden
@@ -1494,7 +1549,15 @@ def create_full_interface() -> gr.Blocks:
                     "", ""  # states empty
                 )
             
-            valid, msg = validate_openai_key(api_key)
+            submitted_api_key = (api_key or "").strip()
+            api_key_for_validation = submitted_api_key or _configured_llm_api_key()
+            if not api_key_for_validation:
+                return (
+                    gr.update(), gr.update(), gr.update(), gr.update(),
+                    "❌ Enter an API key to continue.", "", "",
+                )
+
+            valid, msg = validate_openai_key(api_key_for_validation)
             if not valid:
                 return (
                     gr.update(),
@@ -1506,24 +1569,21 @@ def create_full_interface() -> gr.Blocks:
                 )
             
             # Success!
-            os.environ["OPENAI_API_KEY"] = api_key
             return (
                 gr.update(visible=False),  # hide login
                 gr.update(visible=True),   # show setup
                 gr.update(visible=True),   # show logout
-                gr.update(value=name.strip()),  # prefill setup page name
+                gr.update(value=name),  # prefill setup page name
                 "✅ Logged in!",
-                api_key,
-                name.strip()
+                submitted_api_key,
+                name,
             )
         
         def on_logout():
-            """Clear API key and return to login page."""
-            if "OPENAI_API_KEY" in os.environ:
-                del os.environ["OPENAI_API_KEY"]
+            """Clear session values and return to the login page."""
             return (
-                gr.update(visible=True),   # show login
-                gr.update(visible=False),  # hide setup
+                gr.update(visible=not has_env_key or HF_OAUTH_REQUIRED),  # show login
+                gr.update(visible=has_env_key and not HF_OAUTH_REQUIRED),  # hide setup
                 gr.update(visible=False),  # hide challenge
                 gr.update(visible=False),  # hide results
                 gr.update(visible=False),  # hide logout
@@ -1533,7 +1593,15 @@ def create_full_interface() -> gr.Blocks:
 
         # ── Setup callback ─────────────────────────────────────────────────
 
-        def on_start(name, url, nesting_lvl, num_bugs, refactoring, debug, timer_mins, user_name_from_login, user_api_key):
+        def on_start(name, url, nesting_lvl, num_bugs, refactoring, debug, timer_mins, user_name_from_login, user_api_key, profile: gr.OAuthProfile | None = None):
+            if _hf_auth_required(profile):
+                yield (
+                    gr.update(visible=True, value="❌ Sign in with Hugging Face before starting a challenge."),
+                    gr.update(interactive=True),
+                    gr.update(), gr.update(), gr.update(), gr.update(), gr.update(), gr.update(), gr.update(), gr.update(),
+                )
+                return
+
             logger.info(f"=== START CHALLENGE ===")
             logger.info(f"User: {user_name_from_login or name}")
             logger.info(f"URL: {url}")
@@ -1544,11 +1612,7 @@ def create_full_interface() -> gr.Blocks:
             # Use login name if available, otherwise name from setup form
             name_str = user_name_from_login.strip() if user_name_from_login else name.strip()
             
-            # Ensure API key is set in environment (critical for pipeline)
-            if user_api_key:
-                logger.info("Setting OPENAI_API_KEY from user login")
-                os.environ["OPENAI_API_KEY"] = user_api_key
-            else:
+            if not user_api_key and not _configured_llm_api_key():
                 logger.warning("No user_api_key provided!")
 
             logger.info("Yielding loading message...")
@@ -1562,7 +1626,8 @@ def create_full_interface() -> gr.Blocks:
 
             try:
                 logger.info(f"Starting pipeline for {url.strip()}")
-                workspace_path = _run_pipeline(url.strip(), nesting, int(num_bugs), refactoring, debug)
+                with llm_api_key_context(user_api_key or None):
+                    workspace_path = _run_pipeline(url.strip(), nesting, int(num_bugs), refactoring, debug)
                 logger.info(f"Pipeline completed. Workspace: {workspace_path}")
                 
                 cs       = ChallengeState(workspace_path)
@@ -1617,6 +1682,12 @@ def create_full_interface() -> gr.Blocks:
                 )
 
         # ── Wiring for login ──────────────────────────────────────────────
+
+        demo.load(
+            on_oauth_profile,
+            inputs=None,
+            outputs=[login_name, login_status],
+        )
         
         login_btn.click(
             on_login,
@@ -1719,7 +1790,15 @@ def create_full_interface() -> gr.Blocks:
             cs.reset_target()
             return cs.sabotaged_code, gr.update(selected=1)
 
-        def on_submit(trigger, hints_used, submit_count, workspace_path, chat_log, hint_log, user_name, code, rel_path):
+        def on_submit(trigger, hints_used, submit_count, workspace_path, chat_log, hint_log, user_name, code, rel_path, user_api_key, profile: gr.OAuthProfile | None = None):
+            if _hf_auth_required(profile):
+                message = "❌ Sign in with Hugging Face before submitting."
+                yield (
+                    gr.update(visible=True), gr.update(visible=False), message,
+                    "", "", "", submit_count, "", message,
+                )
+                return
+
             logger.info(f"=== SUBMIT CHALLENGE ===")
             logger.info(f"Trigger: {trigger}, User: {user_name}, Hints: {hints_used}, Submit#: {submit_count}")
             logger.info(f"Workspace: {workspace_path}")
@@ -1757,16 +1836,17 @@ def create_full_interface() -> gr.Blocks:
                 submitted_code = cs.read_target()
                 
                 print(f"[{datetime.now().strftime('%H:%M:%S')}] 🧪 Running tests...")
-                result = evaluate_submission(
-                    workspace_path=workspace_path,
-                    student_code=submitted_code,
-                    original_code=cs.original_code,
-                    bug_func_name=cs.bug_func_name,
-                    hints_used=hints_used,
-                    sabotaged_code=cs.sabotaged_code,
-                    target_file=str(cs.target_path),
-                    bug_func_names=cs.bug_func_names,
-                )
+                with llm_api_key_context(user_api_key or None):
+                    result = evaluate_submission(
+                        workspace_path=workspace_path,
+                        student_code=submitted_code,
+                        original_code=cs.original_code,
+                        bug_func_name=cs.bug_func_name,
+                        hints_used=hints_used,
+                        sabotaged_code=cs.sabotaged_code,
+                        target_file=str(cs.target_path),
+                        bug_func_names=cs.bug_func_names,
+                    )
                 
                 new_count = submit_count + 1
 
@@ -1792,6 +1872,7 @@ def create_full_interface() -> gr.Blocks:
                     attempt_number=new_count,
                     debug_logs=debug_logs,
                     enable_cloud_uploads=True,
+                    identity=_hf_oauth_identity(profile),
                 )
                 log_path = log.save(submission_record)
                 sys.stdout = original_stdout  # Restore stdout
@@ -1901,7 +1982,15 @@ def create_full_interface() -> gr.Blocks:
             finally:
                 sys.stdout = original_stdout  # Always restore stdout
 
-        def on_send(message, history, hints_used, submit_count, workspace_path, chat_log, hint_log, confirmation_pending):
+        def on_send(message, history, hints_used, submit_count, workspace_path, chat_log, hint_log, confirmation_pending, user_api_key, profile: gr.OAuthProfile | None = None):
+            if _hf_auth_required(profile):
+                response = "Please sign in with Hugging Face before using the assistant."
+                history = list(history or []) + [
+                    {"role": "user", "content": message},
+                    {"role": "assistant", "content": response},
+                ]
+                return history, "", hints_used, _hint_md(hints_used, 0), chat_log, hint_log, confirmation_pending
+
             if not message.strip():
                 penalty = PENALTY_TABLE[min(hints_used, len(PENALTY_TABLE) - 1)]
                 return history, "", hints_used, _hint_md(hints_used, penalty), chat_log, hint_log, confirmation_pending
@@ -1919,13 +2008,14 @@ def create_full_interface() -> gr.Blocks:
                 })
                 return history, "", hints_used, _hint_md(hints_used, 0), new_chat_log, hint_log, False
             cs = ChallengeState(workspace_path)
-            result = get_hint(
-                user_message=message,
-                history=history,
-                hints_used=hints_used,
-                submission_attempts=submit_count,
-                challenge_info=cs.challenge_info(),
-            )
+            with llm_api_key_context(user_api_key or None):
+                result = get_hint(
+                    user_message=message,
+                    history=history,
+                    hints_used=hints_used,
+                    submission_attempts=submit_count,
+                    challenge_info=cs.challenge_info(),
+                )
             # Python-level guarantee: if a confirmation was pending and the student
             # didn't explicitly decline, the hint counts — regardless of LLM marker.
             accepted_pending = confirmation_pending and _is_affirmation(message)
@@ -1976,7 +2066,8 @@ def create_full_interface() -> gr.Blocks:
         submit_btn.click(
             on_submit,
             inputs=[submit_trigger, hints_used_state, submission_count_state,
-                    workspace_state, chat_log_state, hint_log_state, user_name_state, code_editor, file_dropdown],
+                    workspace_state, chat_log_state, hint_log_state, user_name_state, code_editor, file_dropdown,
+                    user_api_key_state],
             outputs=[
                 challenge_page,  # Hide challenge page
                 results_page,    # Show results page
@@ -1992,12 +2083,14 @@ def create_full_interface() -> gr.Blocks:
         
         send_btn.click(
             on_send,
-            inputs=[chat_input, chatbot, hints_used_state, submission_count_state, workspace_state, chat_log_state, hint_log_state, confirmation_pending_state],
+            inputs=[chat_input, chatbot, hints_used_state, submission_count_state, workspace_state, chat_log_state,
+                    hint_log_state, confirmation_pending_state, user_api_key_state],
             outputs=[chatbot, chat_input, hints_used_state, hint_counter, chat_log_state, hint_log_state, confirmation_pending_state],
         )
         chat_input.submit(
             on_send,
-            inputs=[chat_input, chatbot, hints_used_state, submission_count_state, workspace_state, chat_log_state, hint_log_state, confirmation_pending_state],
+            inputs=[chat_input, chatbot, hints_used_state, submission_count_state, workspace_state, chat_log_state,
+                    hint_log_state, confirmation_pending_state, user_api_key_state],
             outputs=[chatbot, chat_input, hints_used_state, hint_counter, chat_log_state, hint_log_state, confirmation_pending_state],
         )
 

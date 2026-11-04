@@ -4,11 +4,34 @@ Supports both OpenAI and Groq with easy switching via environment variables
 """
 
 import os
+from contextlib import contextmanager
+from threading import RLock
 from typing import Optional
 from dotenv import load_dotenv
 
 # Load environment variables from .env file
 load_dotenv()
+
+_API_KEY_LOCK = RLock()
+
+
+@contextmanager
+def llm_api_key_context(api_key: Optional[str] = None, provider: Optional[str] = None):
+    """Temporarily select an API key while preventing cross-session key swaps."""
+    provider = (provider or os.getenv("LLM_PROVIDER", "openai")).lower()
+    env_var = "GROQ_API_KEY" if provider == "groq" else "OPENAI_API_KEY"
+
+    with _API_KEY_LOCK:
+        previous_value = os.environ.get(env_var)
+        if api_key:
+            os.environ[env_var] = api_key.strip()
+        try:
+            yield
+        finally:
+            if previous_value is None:
+                os.environ.pop(env_var, None)
+            else:
+                os.environ[env_var] = previous_value
 
 
 def get_llm(
@@ -108,19 +131,10 @@ def validate_api_key(api_key: str, provider: Optional[str] = None) -> tuple[bool
     
     api_key = api_key.strip()
     provider = provider or os.getenv("LLM_PROVIDER", "openai").lower()
-    env_var = "GROQ_API_KEY" if provider == "groq" else "OPENAI_API_KEY"
-    previous_value = os.environ.get(env_var)
-    
     try:
-        if provider == "groq":
-            os.environ[env_var] = api_key
+        with llm_api_key_context(api_key, provider):
             llm = get_llm(temperature=0, request_timeout=5, max_tokens=5)
-        else:
-            os.environ[env_var] = api_key
-            llm = get_llm(temperature=0, request_timeout=5, max_tokens=5)
-        
-        # Test call
-        llm.invoke("Hi")
+            llm.invoke("Hi")
         return True, f"✅ {get_provider_name()} API key is valid!"
         
     except Exception as e:
@@ -131,8 +145,3 @@ def validate_api_key(api_key: str, provider: Optional[str] = None) -> tuple[bool
             return False, f"⚠️ API key valid but quota/rate limit exceeded"
         else:
             return False, f"❌ Error: {str(e)[:100]}"
-    finally:
-        if previous_value is None:
-            os.environ.pop(env_var, None)
-        else:
-            os.environ[env_var] = previous_value
