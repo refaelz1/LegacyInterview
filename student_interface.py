@@ -42,19 +42,11 @@ try:
 except ImportError:
     GOOGLE_SHEETS_AVAILABLE = False
 
-# Optional Git submissions backup
 try:
-    from git_submissions_logger import diagnose_git_submissions, push_submission_to_git
-    GIT_SUBMISSIONS_AVAILABLE = True
+    from supabase_submissions_logger import upload_submission_to_supabase
+    SUPABASE_AVAILABLE = True
 except ImportError:
-    GIT_SUBMISSIONS_AVAILABLE = False
-
-# Optional Git submissions backup
-try:
-    from git_submissions_logger import diagnose_git_submissions, push_submission_to_git
-    GIT_SUBMISSIONS_AVAILABLE = True
-except ImportError:
-    GIT_SUBMISSIONS_AVAILABLE = False
+    SUPABASE_AVAILABLE = False
 
 
 # ── API Key Validation ────────────────────────────────────────────────────────
@@ -95,25 +87,49 @@ def _google_sheets_configured() -> bool:
     )
 
 
-def _git_submissions_configured() -> bool:
-    return bool(os.getenv("SUBMISSIONS_REPO_URL"))
+def _supabase_configured() -> bool:
+    return bool(os.getenv("SUPABASE_URL")) and bool(
+        os.getenv("SUPABASE_SECRET_KEY") or os.getenv("SUPABASE_SERVICE_ROLE_KEY")
+    )
 
 
 def _cloud_upload_capabilities() -> dict[str, dict[str, str | bool]]:
     google_configured = _google_sheets_configured()
-    git_configured = _git_submissions_configured()
+    supabase_configured = _supabase_configured()
     return {
         "google_sheets": {
             "available": GOOGLE_SHEETS_AVAILABLE,
             "configured": google_configured,
             "reason": "" if google_configured else "Missing GOOGLE_SHEET_ID or service account credentials",
         },
-        "git_backup": {
-            "available": GIT_SUBMISSIONS_AVAILABLE,
-            "configured": git_configured,
-            "reason": "" if git_configured else "Missing SUBMISSIONS_REPO_URL",
+        "supabase": {
+            "available": SUPABASE_AVAILABLE,
+            "configured": supabase_configured,
+            "reason": "" if supabase_configured else "Missing SUPABASE_URL or Supabase server secret",
         },
     }
+
+
+def _save_submission_to_supabase(log: "SubmissionLog", log_path: Path, record: dict) -> dict[str, str]:
+    capability = _cloud_upload_capabilities()["supabase"]
+    if not capability["available"] or not capability["configured"]:
+        result = {"status": "disabled", "error": str(capability["reason"])}
+    else:
+        try:
+            ok, reason = upload_submission_to_supabase(record)
+            result = {
+                "status": "success" if ok else "failed",
+                "error": "" if ok else reason,
+            }
+        except Exception as exc:
+            result = {"status": "failed", "error": type(exc).__name__}
+
+    log.update(log_path, {"cloud": {"supabase": result}})
+    if result["status"] == "success":
+        logger.info("Submission %s stored in Supabase", record.get("submission_id", ""))
+    else:
+        logger.warning("Supabase submission storage %s: %s", result["status"], result["error"])
+    return result
 
 
 # ── Challenge state loader ────────────────────────────────────────────────────
@@ -1165,9 +1181,9 @@ def _build_submission_record(
 
     cloud_caps = _cloud_upload_capabilities()
     google_status = "pending" if enable_cloud_uploads and cloud_caps["google_sheets"]["available"] and cloud_caps["google_sheets"]["configured"] else "disabled"
-    git_status = "pending" if enable_cloud_uploads and cloud_caps["git_backup"]["available"] and cloud_caps["git_backup"]["configured"] else "disabled"
+    supabase_status = "pending" if enable_cloud_uploads and cloud_caps["supabase"]["available"] and cloud_caps["supabase"]["configured"] else "disabled"
     google_error = "" if google_status == "pending" else str(cloud_caps["google_sheets"]["reason"])
-    git_error = "" if git_status == "pending" else str(cloud_caps["git_backup"]["reason"])
+    supabase_error = "" if supabase_status == "pending" else str(cloud_caps["supabase"]["reason"])
 
     return {
         "submission_id": submission_id,
@@ -1250,7 +1266,7 @@ def _build_submission_record(
         },
         "cloud": {
             "google_sheets": {"status": google_status, "error": google_error},
-            "git_backup": {"status": git_status, "error": git_error},
+            "supabase": {"status": supabase_status, "error": supabase_error},
         },
         "debug": {
             "captured_logs": debug_logs,
@@ -1875,6 +1891,10 @@ def create_full_interface() -> gr.Blocks:
                     identity=_hf_oauth_identity(profile),
                 )
                 log_path = log.save(submission_record)
+                supabase_result = _save_submission_to_supabase(log, log_path, submission_record)
+                if supabase_result["status"] != "success":
+                    debug_logs += f"\n\nSupabase storage {supabase_result['status']}: {supabase_result['error']}"
+                    log.update(log_path, {"debug": {"captured_logs": debug_logs}})
                 sys.stdout = original_stdout  # Restore stdout
                 
                 # Return results to user IMMEDIATELY
@@ -1887,17 +1907,16 @@ def create_full_interface() -> gr.Blocks:
                     debug_logs,  # live debug (same)
                 )
                 
-                # Upload to cloud services in BACKGROUND THREAD (non-blocking)
+                # Google Sheets remains an optional summary destination.
                 def _background_upload():
                     student_name = user_name.strip() if user_name else "Anonymous"
                     cloud_updates = {}
                     cloud_caps = _cloud_upload_capabilities()
                     logger.info(
-                        "Cloud upload capabilities: google available=%s configured=%s, git available=%s configured=%s",
+                        "Cloud upload capabilities: google available=%s configured=%s, Supabase status=%s",
                         cloud_caps["google_sheets"]["available"],
                         cloud_caps["google_sheets"]["configured"],
-                        cloud_caps["git_backup"]["available"],
-                        cloud_caps["git_backup"]["configured"],
+                        supabase_result["status"],
                     )
                     
                     # Google Sheets (fast summary)
@@ -1931,41 +1950,6 @@ def create_full_interface() -> gr.Blocks:
                         logger.warning("Google Sheets upload disabled: %s", reason)
                         cloud_updates["google_sheets"] = {"status": "disabled", "error": reason}
                     
-                    # Git Submissions (detailed backup with all code)
-                    if cloud_caps["git_backup"]["available"] and cloud_caps["git_backup"]["configured"]:
-                        try:
-                            print("🔄 Pushing to Git repository...")
-                            git_ok = push_submission_to_git(
-                                student_name=student_name,
-                                repo_url=cs.github_url,
-                                original_code=cs.original_code,
-                                buggy_code=cs.sabotaged_code,
-                                student_code=submitted_code,
-                                chat_history=chat_log or [],
-                                score=result["total_score"],
-                                total_tests=result["total_tests"],
-                                passed_tests=result["passed"],
-                                hints_used=hints_used,
-                                challenge_prompt=cs.readme(),
-                                target_file=cs.target_file,
-                                submission_record=submission_record,
-                            )
-                            if git_ok:
-                                print(f"✅ Pushed to Git: {student_name}")
-                                cloud_updates["git_backup"] = {"status": "success", "error": ""}
-                            else:
-                                diag = diagnose_git_submissions()
-                                reason = diag.get("reason", "Logger returned False")
-                                print(f"⚠️ Git submission backup returned False: {reason}")
-                                cloud_updates["git_backup"] = {"status": "failed", "error": reason}
-                        except Exception as e:
-                            print(f"⚠️ Git submission backup failed: {e}")
-                            cloud_updates["git_backup"] = {"status": "failed", "error": str(e)}
-                    else:
-                        reason = str(cloud_caps["git_backup"]["reason"])
-                        logger.warning("Git backup upload disabled: %s", reason)
-                        cloud_updates["git_backup"] = {"status": "disabled", "error": reason}
-
                     log.update(log_path, {"cloud": cloud_updates})
                 
                 # Start background upload (won't block UI)
@@ -2324,7 +2308,11 @@ def create_interface(workspace_path: str, student_name: str = "", timer_minutes:
                     debug_logs=debug_logs,
                     enable_cloud_uploads=False,
                 )
-                log.save(submission_record)
+                log_path = log.save(submission_record)
+                supabase_result = _save_submission_to_supabase(log, log_path, submission_record)
+                if supabase_result["status"] != "success":
+                    debug_logs += f"\n\nSupabase storage {supabase_result['status']}: {supabase_result['error']}"
+                    log.update(log_path, {"debug": {"captured_logs": debug_logs}})
                 sys.stdout = original_stdout  # Restore stdout
                 
                 # Return results to user IMMEDIATELY
@@ -2335,56 +2323,6 @@ def create_interface(workspace_path: str, student_name: str = "", timer_minutes:
                     debug_logs,
                 )
                 
-                # Upload to cloud services in BACKGROUND THREAD (non-blocking)
-                # TEMPORARILY DISABLED - Testing without cloud uploads
-                """
-                def _background_upload():
-                    student_name = "Anonymous (standalone mode)"
-                    
-                    # Google Sheets (fast summary)
-                    if GOOGLE_SHEETS_AVAILABLE:
-                        try:
-                            print("📊 Uploading to Google Sheets...")
-                            log_to_google_sheets(
-                                student_name=student_name,
-                                repo_url=cs.github_url,
-                                hints_used=hints_used,
-                                score=result["total_score"],
-                                total_tests=result["total_tests"],
-                                passed_tests=result["passed"],
-                                all_passed=result["all_passed"],
-                                chat_history=chat_log or [],
-                            )
-                            print(f"✅ Logged to Google Sheets: {student_name}")
-                        except Exception as e:
-                            print(f"⚠️ Google Sheets logging failed: {e}")
-                    
-                    # Git Submissions (detailed backup with all code)
-                    if GIT_SUBMISSIONS_AVAILABLE:
-                        try:
-                            print("🔄 Pushing to Git repository...")
-                            push_submission_to_git(
-                                student_name=student_name,
-                                repo_url=cs.github_url,
-                                original_code=cs.original_code,
-                                buggy_code=cs.sabotaged_code,
-                                student_code=submitted_code,
-                                chat_history=chat_log or [],
-                                score=result["total_score"],
-                                total_tests=result["total_tests"],
-                                passed_tests=result["passed"],
-                                hints_used=hints_used,
-                                challenge_prompt=cs.readme(),
-                                target_file=cs.target_file,
-                            )
-                            print(f"✅ Pushed to Git: {student_name}")
-                        except Exception as e:
-                            print(f"⚠️ Git submission backup failed: {e}")
-                
-                # Start background upload (won't block UI)
-                upload_thread = threading.Thread(target=_background_upload, daemon=True)
-                upload_thread.start()
-                """
             except Exception as exc:
                 import traceback
                 error_details = traceback.format_exc()
