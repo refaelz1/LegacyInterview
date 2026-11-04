@@ -45,6 +45,7 @@ if __name__ == "__main__":
     # On HuggingFace Spaces, Gradio handles server config automatically
     demo.launch(
         show_error=True,
+        ssr_mode=False,
         css=student_interface._CSS,
         js=student_interface._JS,
     )
