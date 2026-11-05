@@ -442,6 +442,25 @@ footer svg { display: inline !important; }
 /* Setup page — centred card */
 .setup-card { max-width: 700px; margin: 40px auto !important; }
 
+/* Account action */
+#logout-row {
+    display: flex !important;
+    justify-content: flex-end !important;
+    width: min(100%, 1200px) !important;
+    margin: 0 auto 8px !important;
+}
+#logout-btn {
+    flex: 0 0 auto !important;
+    width: auto !important;
+    min-width: 96px !important;
+}
+#logout-btn button {
+    min-height: 36px !important;
+    padding: 0 12px !important;
+    border-radius: 6px !important;
+    font-weight: 500 !important;
+}
+
 /* Code editor — scrollable */
 #code-editor .cm-scroller { overflow-y: auto !important; max-height: 60vh !important; }
 #code-editor .cm-editor   { max-height: 60vh !important; }
@@ -1302,13 +1321,6 @@ def create_full_interface() -> gr.Blocks:
         background-color: #1e1e1e !important;
     }
     
-    /* Logout button styling */
-    #logout-btn {
-        position: absolute;
-        top: 20px;
-        right: 20px;
-        z-index: 1000;
-    }
     .setup-card {
         max-width: 800px;
         margin: 40px auto;
@@ -1330,10 +1342,9 @@ def create_full_interface() -> gr.Blocks:
         confirmation_pending_state = gr.State(False)
         timer_trigger             = gr.Number(value=0, visible=False)
         
-        # Logout button (hidden until logged in)
-        with gr.Row():
-            gr.HTML("")  # spacer
-            logout_btn = gr.Button("🔓 Logout", visible=False, elem_id="logout-btn", size="sm")
+        # Account action, shown only after login.
+        with gr.Row(visible=False, elem_id="logout-row") as logout_row:
+            logout_btn = gr.Button("Log out", variant="secondary", elem_id="logout-btn", size="sm")
 
         # ════════════════════════════════════════════════════════════════════
         # PAGE 0 — Login (visible only if no .env key)
@@ -1559,7 +1570,7 @@ def create_full_interface() -> gr.Blocks:
                 return (
                     gr.update(),  # login page stays
                     gr.update(),  # setup page hidden
-                    gr.update(),  # logout hidden
+                    gr.update(),  # logout row remains hidden
                     gr.update(),  # keep setup name as-is
                     "❌ Please enter your name",
                     "", ""  # states empty
@@ -1588,7 +1599,7 @@ def create_full_interface() -> gr.Blocks:
             return (
                 gr.update(visible=False),  # hide login
                 gr.update(visible=True),   # show setup
-                gr.update(visible=True),   # show logout
+                gr.update(visible=True),   # show logout row
                 gr.update(value=name),  # prefill setup page name
                 "✅ Logged in!",
                 submitted_api_key,
@@ -1602,7 +1613,7 @@ def create_full_interface() -> gr.Blocks:
                 gr.update(visible=has_env_key and not HF_OAUTH_REQUIRED),  # hide setup
                 gr.update(visible=False),  # hide challenge
                 gr.update(visible=False),  # hide results
-                gr.update(visible=False),  # hide logout
+                gr.update(visible=False),  # hide logout row
                 "", "", "", "",  # clear textboxes
                 "", ""  # clear states
             )
@@ -1709,7 +1720,7 @@ def create_full_interface() -> gr.Blocks:
             on_login,
             inputs=[login_name, login_api_key],
             outputs=[
-                login_page, setup_page, logout_btn,
+                login_page, setup_page, logout_row,
                 name_box,
                 login_status,
                 user_api_key_state, user_name_state
@@ -1719,7 +1730,7 @@ def create_full_interface() -> gr.Blocks:
         logout_btn.click(
             on_logout,
             outputs=[
-                login_page, setup_page, challenge_page, results_page, logout_btn,
+                login_page, setup_page, challenge_page, results_page, logout_row,
                 login_name, login_api_key, name_box, url_box,
                 user_api_key_state, user_name_state
             ]
