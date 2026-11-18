@@ -10,6 +10,7 @@ export type Identity = {
 export type SessionInfo = {
   authenticated: boolean;
   role?: "student" | "instructor";
+  is_course_admin?: boolean;
   identity?: Identity;
   has_model_key?: boolean;
   workspace_id?: string | null;
@@ -187,6 +188,27 @@ export type InstructorRound = {
 
 export type InstructorDashboard = { rounds: InstructorRound[] };
 
+export type CourseAccessRequest = {
+  request_id: string;
+  auth_provider: string;
+  provider_user_id: string;
+  display_name: string;
+  reason: string;
+  requested_at: string;
+};
+
+export type CourseAccessStatus = {
+  role: "student" | "instructor";
+  is_course_admin: boolean;
+  request: {
+    request_id: string;
+    status: "pending" | "approved" | "rejected";
+    reason: string;
+    requested_at: string;
+    reviewed_at: string | null;
+  } | null;
+};
+
 export type ScoreReviewRequest = {
   job_id?: string;
   kind?: string;
@@ -245,6 +267,18 @@ export const api = {
   history: (limit = 50) => request<StudentHistory>(`/api/me/history?limit=${limit}`),
   resume: (workspaceId: string) => request<ChallengeData>(`/api/challenges/${encodeURIComponent(workspaceId)}/resume`, { method: "POST" }),
   instructorDashboard: () => request<InstructorDashboard>("/api/instructor/dashboard"),
+  courseAccess: () => request<CourseAccessStatus>("/api/course/access"),
+  requestInstructorAccess: (reason: string) =>
+    request<{ request_id: string; status: string }>("/api/course/access-requests", {
+      method: "POST",
+      body: JSON.stringify({ reason }),
+    }),
+  courseAccessRequests: () => request<{ requests: CourseAccessRequest[] }>("/api/admin/course-access-requests"),
+  reviewCourseAccessRequest: (requestId: string, decision: "approved" | "rejected") =>
+    request<{ reviewed: boolean; status: string }>(`/api/admin/course-access-requests/${encodeURIComponent(requestId)}/review`, {
+      method: "POST",
+      body: JSON.stringify({ decision }),
+    }),
   openRound: (roundId: string) => request<{ round_id: string; status: string }>(`/api/challenge-rounds/${encodeURIComponent(roundId)}/open`, { method: "POST" }),
   closeRound: (roundId: string) => request<{ round_id: string; status: string }>(`/api/challenge-rounds/${encodeURIComponent(roundId)}/close`, { method: "POST" }),
   publicTests: () => request<PublicTestsView>("/api/challenge/public-tests"),

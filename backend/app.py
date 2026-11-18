@@ -52,6 +52,15 @@ from supabase_quota import (
     reserve_round_llm_quota,
 )
 from supabase_history import HistoryStoreError, get_instructor_dashboard, get_student_history
+from supabase_course_access import (
+    CourseAccessStoreError,
+    get_access_request,
+    get_course_role,
+    list_pending_course_access_requests,
+    request_course_instructor_access,
+    reserve_personal_challenge_generation,
+    review_course_access_request,
+)
 from backend.event_log import append_workspace_event
 from backend.submission_records import build_submission_record, expected_fixed_code
 from supabase_challenge_rounds import (
@@ -68,6 +77,7 @@ GOOGLE_OAUTH_STATE_COOKIE = "legacy_google_oauth_state"
 SESSION_TTL_SECONDS = 8 * 60 * 60
 OAUTH_STATE_TTL_SECONDS = 10 * 60
 JOB_RETENTION_SECONDS = 24 * 60 * 60
+PERSONAL_CHALLENGE_DAILY_LIMIT = 3
 STATE_CLEANUP_INTERVAL_SECONDS = 5 * 60
 PENALTY_TABLE = [0, 2, 6, 12, 20, 30]
 _HINT_AFFIRMATIONS = {
@@ -304,7 +314,7 @@ def require_session(request: Request) -> UserSession:
         return session
 
 
-def _is_course_instructor(identity: dict[str, str]) -> bool:
+def _legacy_course_admin(identity: dict[str, str]) -> bool:
     provider = str(identity.get("provider") or "").strip().casefold()
     user_id = str(identity.get("user_id") or "").strip()
     if not provider or not user_id:
@@ -317,6 +327,28 @@ def _is_course_instructor(identity: dict[str, str]) -> bool:
     return False
 
 
+def _course_role(identity: dict[str, str]) -> str | None:
+    if _legacy_course_admin(identity):
+        return "admin"
+    if not (os.getenv("SPACE_ID") or os.getenv("COURSE_ID")):
+        return None
+    if not (os.getenv("SUPABASE_URL") and (os.getenv("SUPABASE_SECRET_KEY") or os.getenv("SUPABASE_SERVICE_ROLE_KEY"))):
+        return None
+    try:
+        return get_course_role(identity, _course_id())
+    except CourseAccessStoreError as exc:
+        logger.warning("Course role lookup failed: %s", type(exc).__name__)
+        return None
+
+
+def _is_course_instructor(identity: dict[str, str]) -> bool:
+    return _course_role(identity) in {"admin", "instructor"}
+
+
+def _is_course_admin(identity: dict[str, str]) -> bool:
+    return _course_role(identity) == "admin"
+
+
 def _course_id() -> str:
     return str(os.getenv("COURSE_ID") or os.getenv("SPACE_ID") or "local").strip()
 
@@ -324,6 +356,12 @@ def _course_id() -> str:
 def require_instructor(session: UserSession = Depends(require_session)) -> UserSession:
     if not _is_course_instructor(session.identity):
         raise HTTPException(status_code=403, detail="Instructor access is required")
+    return session
+
+
+def require_course_admin(session: UserSession = Depends(require_session)) -> UserSession:
+    if not _is_course_admin(session.identity):
+        raise HTTPException(status_code=403, detail="Course administrator access is required")
     return session
 
 
@@ -638,10 +676,12 @@ def session_info(request: Request) -> dict[str, Any]:
         session = require_session(request)
     except HTTPException:
         return {"authenticated": False}
+    course_role = _course_role(session.identity)
     return {
         "authenticated": True,
         "identity": session.identity,
-        "role": "instructor" if _is_course_instructor(session.identity) else "student",
+        "role": "instructor" if course_role in {"admin", "instructor"} else "student",
+        "is_course_admin": course_role == "admin",
         "has_model_key": bool(session.api_key or _configured_llm_key()),
         "workspace_id": session.workspace_id,
         "hints_used": session.hints_used,
@@ -651,6 +691,78 @@ def session_info(request: Request) -> dict[str, Any]:
         "last_submission_result": session.last_submission_result,
         "reflection_saved": session.reflection_saved,
     }
+
+
+@app.get("/api/course/access")
+def get_course_access(session: UserSession = Depends(require_session)) -> dict[str, Any]:
+    role = _course_role(session.identity)
+    try:
+        request = get_access_request(session.identity, _course_id())
+    except CourseAccessStoreError as exc:
+        logger.warning("Course access request lookup failed: %s", type(exc).__name__)
+        raise HTTPException(status_code=503, detail="Course access status is temporarily unavailable") from exc
+    return {
+        "role": "instructor" if role in {"admin", "instructor"} else "student",
+        "is_course_admin": role == "admin",
+        "request": request,
+    }
+
+
+@app.post("/api/course/access-requests")
+def create_course_access_request(
+    request: Request,
+    payload: dict[str, Any] = Body(default={}),
+    session: UserSession = Depends(require_session),
+) -> dict[str, Any]:
+    _verify_origin(request)
+    if _is_course_instructor(session.identity):
+        raise HTTPException(status_code=409, detail="You already have instructor access")
+    reason = payload.get("reason", "") if isinstance(payload, dict) else ""
+    if not isinstance(reason, str) or len(reason) > 1000:
+        raise HTTPException(status_code=422, detail="Request reason must be 1000 characters or fewer")
+    try:
+        return request_course_instructor_access(session.identity, _course_id(), reason)
+    except CourseAccessStoreError as exc:
+        logger.warning("Course access request failed: %s", type(exc).__name__)
+        raise HTTPException(status_code=503, detail="Course access request could not be saved") from exc
+
+
+@app.get("/api/admin/course-access-requests")
+def get_course_access_requests(
+    session: UserSession = Depends(require_course_admin),
+) -> dict[str, Any]:
+    try:
+        requests = list_pending_course_access_requests(_course_id())
+    except CourseAccessStoreError as exc:
+        logger.warning("Course access queue lookup failed: %s", type(exc).__name__)
+        raise HTTPException(status_code=503, detail="Course access requests are temporarily unavailable") from exc
+    return {"requests": requests}
+
+
+@app.post("/api/admin/course-access-requests/{request_id}/review")
+def review_course_access_request_endpoint(
+    request_id: str,
+    payload: dict[str, Any] = Body(default={}),
+    session: UserSession = Depends(require_course_admin),
+) -> dict[str, Any]:
+    decision = payload.get("decision") if isinstance(payload, dict) else None
+    if decision not in {"approved", "rejected"}:
+        raise HTTPException(status_code=422, detail="Decision must be approved or rejected")
+    try:
+        request_id = str(UUID(request_id))
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail="Course access request not found") from exc
+    try:
+        result = review_course_access_request(
+            request_id, _course_id(), session.identity, decision
+        )
+    except CourseAccessStoreError as exc:
+        logger.warning("Course access review failed: %s", type(exc).__name__)
+        raise HTTPException(status_code=503, detail="Course access request could not be reviewed") from exc
+    if not result.get("reviewed"):
+        status_code = 404 if result.get("reason") == "request_not_found" else 409
+        raise HTTPException(status_code=status_code, detail="Course access request is no longer pending")
+    return result
 
 
 def _oauth_redirect_uri(request: Request, provider: str) -> str:
@@ -875,6 +987,7 @@ def start_challenge(
     session: UserSession = Depends(require_session),
 ) -> dict[str, str]:
     _verify_origin(request)
+    personal_generation = False
     if payload.round_id:
         try:
             round_id = str(UUID(payload.round_id))
@@ -891,11 +1004,9 @@ def start_challenge(
                 raise HTTPException(status_code=404, detail="Challenge round not found")
             raise HTTPException(status_code=410, detail="This challenge round is not open for new participants")
     else:
-        if os.getenv("SPACE_ID") and not _is_course_instructor(session.identity):
-            raise HTTPException(status_code=403, detail="Students must join an instructor-prepared challenge round")
         github_url = _check_github_url(payload.github_url)
-        if os.getenv("SPACE_ID") and github_url not in _approved_course_repositories():
-            raise HTTPException(status_code=403, detail="Choose a repository approved for this course")
+        if os.getenv("SPACE_ID"):
+            personal_generation = True
         _require_model_key(session)
         normalized = payload.model_copy(update={"github_url": github_url})
     job_id = str(uuid4())
@@ -904,6 +1015,21 @@ def start_challenge(
             raise HTTPException(status_code=409, detail="A challenge operation is already running")
         session.active_job_id = job_id
         captured_api_key = session.api_key or _configured_llm_key() or None
+    if personal_generation:
+        try:
+            reservation = reserve_personal_challenge_generation(
+                job_id, session.identity, _course_id(), PERSONAL_CHALLENGE_DAILY_LIMIT
+            )
+        except CourseAccessStoreError as exc:
+            _release_session_operation(session, job_id)
+            logger.warning("Personal challenge quota reservation failed: %s", type(exc).__name__)
+            raise HTTPException(status_code=503, detail="Personal challenge usage is temporarily unavailable") from exc
+        if not reservation.get("reserved"):
+            _release_session_operation(session, job_id)
+            raise HTTPException(
+                status_code=429,
+                detail=f"Daily personal challenge limit reached ({PERSONAL_CHALLENGE_DAILY_LIMIT} per day)",
+            )
     job = ChallengeJob(job_id=job_id, owner_session_id=session.session_id)
     request.app.state.jobs[job_id] = job
     try:
@@ -926,6 +1052,8 @@ def publish_challenge_round(
     _verify_origin(request)
     if not session.workspace_path:
         raise HTTPException(status_code=409, detail="Start a challenge before publishing a round")
+    if os.getenv("SPACE_ID") and _workspace(session).github_url not in _approved_course_repositories():
+        raise HTTPException(status_code=403, detail="Only course-approved repositories can be published as shared rounds")
     operation_id = str(uuid4())
     _reserve_session_operation(session, operation_id)
     try:

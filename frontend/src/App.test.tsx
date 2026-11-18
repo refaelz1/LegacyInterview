@@ -17,6 +17,10 @@ const mocks = vi.hoisted(() => ({
   history: vi.fn(),
   resume: vi.fn(),
   instructorDashboard: vi.fn(),
+  courseAccess: vi.fn(),
+  requestInstructorAccess: vi.fn(),
+  courseAccessRequests: vi.fn(),
+  reviewCourseAccessRequest: vi.fn(),
   openRound: vi.fn(),
   closeRound: vi.fn(),
   publicTests: vi.fn(),
@@ -80,6 +84,10 @@ beforeEach(() => {
   mocks.history.mockResolvedValue({ attempts: [{ workspace_id: "attempt-1", started_at: "2026-01-01T10:00:00Z", updated_at: "2026-01-01T11:00:00Z", status: "submitted", hints_used: 1, repo_url: "https://github.com/acme/demo", target_file: "src/demo.py", round_id: "round-1", submission_count: 1, reflection_saved: true, submissions: [{ submission_id: "submission-1", submitted_at: "2026-01-01T11:00:00Z", attempt_number: 1, total_score: 90, passed_tests: 3, total_tests: 3, submission_outcome: "full_fix" }] }], limit: 50 });
   mocks.resume.mockResolvedValue(challenge);
   mocks.instructorDashboard.mockResolvedValue({ rounds: [] });
+  mocks.courseAccess.mockResolvedValue({ role: "student", is_course_admin: false, request: null });
+  mocks.requestInstructorAccess.mockResolvedValue({ request_id: "access-request-1", status: "pending" });
+  mocks.courseAccessRequests.mockResolvedValue({ requests: [] });
+  mocks.reviewCourseAccessRequest.mockResolvedValue({ reviewed: true, status: "approved" });
   mocks.openRound.mockResolvedValue({ round_id: "round-prepared", status: "open" });
   mocks.closeRound.mockResolvedValue({ round_id: "round-open", status: "closed" });
   mocks.publicTests.mockResolvedValue({ file_path: "src/demo.py", functions: ["normalize"], total: 1, source: "# Test 1: normalize(*('value',))\n# Expected: 'value'" });
@@ -128,30 +136,50 @@ describe("React challenge experience", () => {
     expect(mocks.diagnosis).toHaveBeenCalledOnce();
   });
 
-  it("limits course students to joining instructor-prepared rounds", async () => {
+  it("lets course students create a private challenge and request instructor access", async () => {
+    const user = userEvent.setup();
     mocks.config.mockResolvedValue({ hf_oauth: false, google_oauth: true, dev_login: false, dev_diagnostics: false, model_key_configured: true, course_mode: true, approved_repositories: [] });
     mocks.session.mockResolvedValue({ authenticated: true, identity, role: "student", has_model_key: true, workspace_id: null });
+    mocks.courseAccess.mockResolvedValueOnce({ role: "student", is_course_admin: false, request: null }).mockResolvedValue({
+      role: "student", is_course_admin: false,
+      request: { request_id: "access-request-1", status: "pending", reason: "", requested_at: "2026-01-01T10:00:00Z", reviewed_at: null },
+    });
     render(<App />);
 
     expect(await screen.findByRole("button", { name: /join round/i })).toBeTruthy();
-    expect(screen.queryByLabelText("Public GitHub repository")).toBeNull();
-    expect(screen.queryByRole("button", { name: /start challenge/i })).toBeNull();
+    const repositoryInput = await screen.findByLabelText(/public github repository/i);
+    expect(repositoryInput.tagName).toBe("INPUT");
+    expect((repositoryInput as HTMLInputElement).disabled).toBe(false);
+    expect((screen.getByRole("button", { name: /start challenge/i }) as HTMLButtonElement).disabled).toBe(false);
+    expect(screen.getByText(/personal challenges stay private/i)).toBeTruthy();
+    expect(screen.getByRole("button", { name: /request instructor access/i })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /publish round/i })).toBeNull();
+    await user.click(screen.getByRole("button", { name: /request instructor access/i }));
+    expect(mocks.requestInstructorAccess).toHaveBeenCalledWith("");
+    expect(await screen.findByText(/request is pending review/i)).toBeTruthy();
   });
 
   it("lets instructors manage rounds and choose only approved repositories", async () => {
     const user = userEvent.setup();
     mocks.config.mockResolvedValue({ hf_oauth: false, google_oauth: true, dev_login: false, dev_diagnostics: false, model_key_configured: true, course_mode: true, approved_repositories: ["https://github.com/acme/approved"] });
-    mocks.session.mockResolvedValue({ authenticated: true, identity, role: "instructor", has_model_key: true, workspace_id: null });
+    mocks.session.mockResolvedValue({ authenticated: true, identity, role: "instructor", is_course_admin: true, has_model_key: true, workspace_id: null });
     mocks.instructorDashboard.mockResolvedValue({ rounds: [{ round_id: "round-prepared", repo_url: "https://github.com/acme/approved", target_file: "src/demo.py", status: "prepared", created_at: null, opened_at: null, closed_at: null, quota_units_per_student: 20, participants: [{ student_name: "Learner", status: "in_progress", last_activity: null, hints_used: 1, submission_count: 0, reflection_saved: false, latest_score: null, passed_tests: null, total_tests: null, submission_outcome: null }] }] });
+    mocks.courseAccess.mockResolvedValue({ role: "instructor", is_course_admin: true, request: null });
+    mocks.courseAccessRequests.mockResolvedValue({ requests: [{ request_id: "request-1", auth_provider: "google", provider_user_id: "student-1", display_name: "New instructor", reason: "I teach this course", requested_at: "2026-01-01T10:00:00Z" }] });
     render(<App />);
 
-    const repositorySelect = await screen.findByRole("combobox", { name: /public github repository/i });
-    expect((repositorySelect as HTMLSelectElement).value).toBe("https://github.com/acme/approved");
-    expect(screen.getByRole("option", { name: "https://github.com/acme/approved" })).toBeTruthy();
-    await user.click(screen.getByRole("button", { name: "Refresh" }));
+    const repositoryInput = await screen.findByRole("textbox", { name: /public github repository/i });
+    expect((repositoryInput as HTMLInputElement).value).toBe("https://github.com/acme/approved");
+    await user.clear(repositoryInput);
+    await user.type(repositoryInput, "https://github.com/acme/unlisted");
+    expect((repositoryInput as HTMLInputElement).value).toBe("https://github.com/acme/unlisted");
+    await user.click(screen.getByRole("button", { name: "Refresh requests" }));
     expect(await screen.findByText("Learner")).toBeTruthy();
     await user.click(screen.getByRole("button", { name: "Open round" }));
     expect(mocks.openRound).toHaveBeenCalledWith("round-prepared");
+    expect(await screen.findByText("New instructor")).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: "Approve" }));
+    expect(mocks.reviewCourseAccessRequest).toHaveBeenCalledWith("request-1", "approved");
   });
 
   it("loads a safe summary of the student's challenge history", async () => {

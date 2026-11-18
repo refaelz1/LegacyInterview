@@ -498,3 +498,216 @@ grant execute on function public.admit_challenge_round(uuid, text) to service_ro
 insert into storage.buckets (id, name, public)
 values ('challenge-rounds', 'challenge-rounds', false)
 on conflict (id) do update set public = false;
+
+create table if not exists public.course_memberships (
+    course_id text not null,
+    auth_provider text not null,
+    provider_user_id text not null,
+    role text not null check (role in ('admin', 'instructor')),
+    granted_by text not null,
+    created_at timestamptz not null default now(),
+    updated_at timestamptz not null default now(),
+    primary key (course_id, auth_provider, provider_user_id)
+);
+alter table public.course_memberships enable row level security;
+revoke all on table public.course_memberships from public, anon, authenticated;
+grant select, insert, update, delete on table public.course_memberships to service_role;
+
+create table if not exists public.course_access_requests (
+    request_id uuid primary key default gen_random_uuid(),
+    course_id text not null,
+    auth_provider text not null,
+    provider_user_id text not null,
+    display_name text not null,
+    reason text not null default '',
+    status text not null default 'pending' check (status in ('pending', 'approved', 'rejected')),
+    requested_at timestamptz not null default now(),
+    reviewed_at timestamptz,
+    reviewer_provider text,
+    reviewer_user_id text
+);
+create unique index if not exists course_access_requests_one_pending_idx
+    on public.course_access_requests (course_id, auth_provider, provider_user_id)
+    where status = 'pending';
+create index if not exists course_access_requests_queue_idx
+    on public.course_access_requests (course_id, requested_at)
+    where status = 'pending';
+alter table public.course_access_requests enable row level security;
+revoke all on table public.course_access_requests from public, anon, authenticated;
+grant select, insert, update on table public.course_access_requests to service_role;
+
+create or replace function public.request_course_instructor_access(
+    p_course_id text,
+    p_auth_provider text,
+    p_provider_user_id text,
+    p_display_name text,
+    p_reason text
+) returns jsonb
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+    v_request public.course_access_requests%rowtype;
+begin
+    if coalesce(trim(p_course_id), '') = ''
+       or coalesce(trim(p_auth_provider), '') = ''
+       or coalesce(trim(p_provider_user_id), '') = ''
+       or length(coalesce(p_reason, '')) > 1000 then
+        return jsonb_build_object('created', false, 'reason', 'invalid_request');
+    end if;
+
+    perform pg_advisory_xact_lock(hashtextextended(
+        p_course_id || ':' || p_auth_provider || ':' || p_provider_user_id, 0
+    ));
+    select * into v_request
+    from public.course_access_requests
+    where course_id = p_course_id
+      and auth_provider = p_auth_provider
+      and provider_user_id = p_provider_user_id
+      and status = 'pending'
+    order by requested_at desc
+    limit 1;
+    if found then
+        return jsonb_build_object(
+            'created', true, 'request_id', v_request.request_id,
+            'status', v_request.status, 'existing', true
+        );
+    end if;
+
+    insert into public.course_access_requests (
+        course_id, auth_provider, provider_user_id, display_name, reason
+    ) values (
+        p_course_id, p_auth_provider, p_provider_user_id,
+        left(coalesce(nullif(trim(p_display_name), ''), 'Student'), 120),
+        coalesce(p_reason, '')
+    ) returning * into v_request;
+    return jsonb_build_object(
+        'created', true, 'request_id', v_request.request_id,
+        'status', v_request.status, 'existing', false
+    );
+end;
+$$;
+revoke all on function public.request_course_instructor_access(text, text, text, text, text) from public, anon, authenticated;
+grant execute on function public.request_course_instructor_access(text, text, text, text, text) to service_role;
+
+create or replace function public.review_course_access_request(
+    p_request_id uuid,
+    p_course_id text,
+    p_reviewer_provider text,
+    p_reviewer_user_id text,
+    p_decision text
+) returns jsonb
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+    v_request public.course_access_requests%rowtype;
+begin
+    if p_decision not in ('approved', 'rejected')
+       or coalesce(trim(p_reviewer_provider), '') = ''
+       or coalesce(trim(p_reviewer_user_id), '') = '' then
+        return jsonb_build_object('reviewed', false, 'reason', 'invalid_decision');
+    end if;
+
+    select * into v_request
+    from public.course_access_requests
+    where request_id = p_request_id and course_id = p_course_id
+    for update;
+    if not found then
+        return jsonb_build_object('reviewed', false, 'reason', 'request_not_found');
+    end if;
+    if v_request.status <> 'pending' then
+        return jsonb_build_object('reviewed', false, 'reason', 'already_reviewed', 'status', v_request.status);
+    end if;
+
+    if p_decision = 'approved' then
+        insert into public.course_memberships (
+            course_id, auth_provider, provider_user_id, role, granted_by
+        ) values (
+            p_course_id, v_request.auth_provider, v_request.provider_user_id,
+            'instructor', p_reviewer_provider || ':' || p_reviewer_user_id
+        )
+        on conflict (course_id, auth_provider, provider_user_id) do update
+        set role = case when public.course_memberships.role = 'admin' then 'admin' else 'instructor' end,
+            granted_by = excluded.granted_by,
+            updated_at = now();
+    end if;
+
+    update public.course_access_requests
+    set status = p_decision,
+        reviewed_at = now(),
+        reviewer_provider = p_reviewer_provider,
+        reviewer_user_id = p_reviewer_user_id
+    where request_id = p_request_id;
+    return jsonb_build_object('reviewed', true, 'status', p_decision);
+end;
+$$;
+revoke all on function public.review_course_access_request(uuid, text, text, text, text) from public, anon, authenticated;
+grant execute on function public.review_course_access_request(uuid, text, text, text, text) to service_role;
+
+create table if not exists public.personal_challenge_generations (
+    operation_id uuid primary key,
+    course_id text not null,
+    auth_provider text not null,
+    provider_user_id text not null,
+    created_at timestamptz not null default now()
+);
+create index if not exists personal_challenge_generations_usage_idx
+    on public.personal_challenge_generations (course_id, auth_provider, provider_user_id, created_at desc);
+alter table public.personal_challenge_generations enable row level security;
+revoke all on table public.personal_challenge_generations from public, anon, authenticated;
+grant select, insert on table public.personal_challenge_generations to service_role;
+
+create or replace function public.reserve_personal_challenge_generation(
+    p_operation_id uuid,
+    p_course_id text,
+    p_auth_provider text,
+    p_provider_user_id text,
+    p_daily_limit integer
+) returns jsonb
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+    v_used integer;
+begin
+    if coalesce(trim(p_course_id), '') = ''
+       or coalesce(trim(p_auth_provider), '') = ''
+       or coalesce(trim(p_provider_user_id), '') = ''
+       or p_daily_limit not between 1 and 10 then
+        return jsonb_build_object('reserved', false, 'reason', 'invalid_request');
+    end if;
+
+    perform pg_advisory_xact_lock(hashtextextended(
+        p_course_id || ':' || p_auth_provider || ':' || p_provider_user_id || ':' || current_date::text, 0
+    ));
+    if exists (
+        select 1 from public.personal_challenge_generations
+        where operation_id = p_operation_id
+    ) then
+        return jsonb_build_object('reserved', true, 'reason', 'already_reserved');
+    end if;
+
+    select count(*) into v_used
+    from public.personal_challenge_generations
+    where course_id = p_course_id
+      and auth_provider = p_auth_provider
+      and provider_user_id = p_provider_user_id
+      and created_at >= date_trunc('day', now());
+    if v_used >= p_daily_limit then
+        return jsonb_build_object('reserved', false, 'reason', 'daily_limit', 'daily_limit', p_daily_limit);
+    end if;
+
+    insert into public.personal_challenge_generations (
+        operation_id, course_id, auth_provider, provider_user_id
+    ) values (
+        p_operation_id, p_course_id, p_auth_provider, p_provider_user_id
+    );
+    return jsonb_build_object('reserved', true, 'daily_limit', p_daily_limit, 'used_today', v_used + 1);
+end;
+$$;
+revoke all on function public.reserve_personal_challenge_generation(uuid, text, text, text, integer) from public, anon, authenticated;
+grant execute on function public.reserve_personal_challenge_generation(uuid, text, text, text, integer) to service_role;

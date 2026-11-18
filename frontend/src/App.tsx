@@ -30,7 +30,7 @@ import {
   XCircle,
 } from "lucide-react";
 import { api, waitForChallenge, waitForJob } from "./api";
-import type { ChallengeData, DevDiagnosis, HintResult, Identity, InstructorDashboard, QuotaInfo, ReflectionAnswers, ScoreReviewRequest, SessionInfo, StudentHistory, SubmissionResult, TestResult } from "./api";
+import type { ChallengeData, CourseAccessRequest, CourseAccessStatus, DevDiagnosis, HintResult, Identity, InstructorDashboard, QuotaInfo, ReflectionAnswers, ScoreReviewRequest, SessionInfo, StudentHistory, SubmissionResult, TestResult } from "./api";
 
 type ChatMessage = { role: "user" | "assistant"; content: string; gave_hint?: boolean };
 type EditorHandle = {
@@ -70,6 +70,11 @@ function App() {
   const [historyLoading, setHistoryLoading] = useState(false);
   const [instructorDashboard, setInstructorDashboard] = useState<InstructorDashboard | null>(null);
   const [dashboardLoading, setDashboardLoading] = useState(false);
+  const [courseAccess, setCourseAccess] = useState<CourseAccessStatus | null>(null);
+  const [courseAccessRequests, setCourseAccessRequests] = useState<CourseAccessRequest[]>([]);
+  const [courseAccessLoading, setCourseAccessLoading] = useState(false);
+  const [courseAccessError, setCourseAccessError] = useState("");
+  const [accessRequestReason, setAccessRequestReason] = useState("");
   const [diagnosis, setDiagnosis] = useState<DevDiagnosis | null>(null);
   const [name, setName] = useState("");
   const [apiKey, setApiKey] = useState("");
@@ -127,6 +132,7 @@ function App() {
         }
         setSession(nextSession);
         setIdentity(nextSession.authenticated ? nextSession.identity ?? null : null);
+        if (nextConfig.course_mode && nextSession.authenticated) void handleLoadCourseAccess();
         if (nextSession.authenticated && nextSession.role === "instructor" && !nextSession.workspace_id) {
           void handleLoadInstructorDashboard();
         }
@@ -685,6 +691,52 @@ function App() {
     }
   }
 
+  async function handleLoadCourseAccess() {
+    setCourseAccessLoading(true);
+    setCourseAccessError("");
+    try {
+      const [nextAccess, nextSession] = await Promise.all([api.courseAccess(), api.session()]);
+      setCourseAccess(nextAccess);
+      setSession(nextSession);
+      if (nextAccess.is_course_admin) {
+        setCourseAccessRequests((await api.courseAccessRequests()).requests);
+      } else {
+        setCourseAccessRequests([]);
+      }
+    } catch (cause) {
+      setCourseAccessError(cause instanceof Error ? cause.message : "Could not load course access status");
+    } finally {
+      setCourseAccessLoading(false);
+    }
+  }
+
+  async function handleRequestInstructorAccess() {
+    setCourseAccessLoading(true);
+    setCourseAccessError("");
+    try {
+      await api.requestInstructorAccess(accessRequestReason);
+      setAccessRequestReason("");
+      await handleLoadCourseAccess();
+    } catch (cause) {
+      setCourseAccessError(cause instanceof Error ? cause.message : "Could not submit the access request");
+    } finally {
+      setCourseAccessLoading(false);
+    }
+  }
+
+  async function handleReviewCourseAccessRequest(requestId: string, decision: "approved" | "rejected") {
+    setCourseAccessLoading(true);
+    setCourseAccessError("");
+    try {
+      await api.reviewCourseAccessRequest(requestId, decision);
+      await handleLoadCourseAccess();
+    } catch (cause) {
+      setCourseAccessError(cause instanceof Error ? cause.message : "Could not review the access request");
+    } finally {
+      setCourseAccessLoading(false);
+    }
+  }
+
   async function handleRoundTransition(roundId: string, action: "open" | "close") {
     setBusy(true);
     setError("");
@@ -811,12 +863,14 @@ function App() {
       {page === "setup" && (
         <main className="setup-layout">
           <div className="setup-intro"><p className="eyebrow">NEW DEBUGGING SESSION</p><h1>Choose your challenge.</h1><p>Each run starts from a fresh repository copy. Your work and results stay attached to this session.</p></div>
+          {config.course_mode && session.role === "student" && <section className="instructor-dashboard course-access-panel"><div className="panel-heading"><div><p className="eyebrow">COURSE ACCESS</p><h2>Instructor access</h2></div><button className="button button-secondary" onClick={() => void handleLoadCourseAccess()} disabled={courseAccessLoading}>Refresh access</button></div>{courseAccessError && <p className="notice notice-error" role="alert">{courseAccessError}</p>}{courseAccess?.request?.status === "pending" ? <p role="status">Your instructor access request is pending review.</p> : courseAccess?.request?.status === "approved" ? <p role="status">Your request was approved. Refresh access to activate instructor tools.</p> : <><label>Why do you need instructor access?<textarea value={accessRequestReason} onChange={(event) => setAccessRequestReason(event.target.value)} maxLength={1000} rows={2} placeholder="Optional note for the course administrator." /></label><button className="button button-secondary" onClick={() => void handleRequestInstructorAccess()} disabled={courseAccessLoading}>Request instructor access</button></>}</section>}
           {session.role === "instructor" && <section className="instructor-dashboard"><div className="panel-heading"><div><p className="eyebrow">COURSE ACTIVITY</p><h2>Managed rounds</h2></div><button className="button button-secondary" onClick={() => void handleLoadInstructorDashboard()} disabled={dashboardLoading}>{dashboardLoading ? <LoaderCircle className="spin" size={15} /> : null}Refresh</button></div>{dashboardLoading ? <p role="status">Loading course activity…</p> : instructorDashboard?.rounds.length ? <div className="managed-round-list">{instructorDashboard.rounds.map((round) => <article className="managed-round" key={round.round_id}><div className="managed-round-heading"><div><strong>{round.repo_url?.split("/").slice(-1)[0] || "Challenge round"}</strong><span>{round.target_file || "Target unavailable"}</span></div><span className={`history-status round-status-${round.status}`}>{round.status}</span></div><small>{round.participants.length} participants · {round.quota_units_per_student ?? 0} LLM units each</small>{round.participants.map((participant, index) => <div className="participant-row" key={`${participant.student_name}-${index}`}><span>{participant.student_name || "Student"}</span><span>{participant.status.replaceAll("_", " ")}</span><span>{participant.submission_count} submissions</span><strong>{participant.latest_score == null ? "—" : `${participant.latest_score}/100`}</strong></div>)}<div className="managed-round-actions">{round.status === "prepared" && <button className="button button-secondary" onClick={() => void handleRoundTransition(round.round_id, "open")} disabled={busy}>Open round</button>}{round.status === "open" && <button className="button button-secondary" onClick={() => void handleRoundTransition(round.round_id, "close")} disabled={busy}>Close round</button>}</div></article>)}</div> : <p>No rounds have been prepared yet.</p>}</section>}
+          {config.course_mode && session.is_course_admin && <section className="instructor-dashboard access-review-panel"><div className="panel-heading"><div><p className="eyebrow">ACCESS REVIEW</p><h2>Instructor requests</h2></div><button className="button button-secondary" onClick={() => void handleLoadCourseAccess()} disabled={courseAccessLoading}>Refresh requests</button></div>{courseAccessError && <p className="notice notice-error" role="alert">{courseAccessError}</p>}{courseAccessRequests.length ? courseAccessRequests.map((accessRequest) => <article className="managed-round" key={accessRequest.request_id}><div className="managed-round-heading"><div><strong>{accessRequest.display_name}</strong><span>{accessRequest.auth_provider} · {accessRequest.provider_user_id}</span></div><small>{accessRequest.requested_at ? new Date(accessRequest.requested_at).toLocaleDateString() : ""}</small></div>{accessRequest.reason && <p>{accessRequest.reason}</p>}<div className="managed-round-actions"><button className="button button-secondary" onClick={() => void handleReviewCourseAccessRequest(accessRequest.request_id, "approved")} disabled={courseAccessLoading}>Approve</button><button className="button button-secondary" onClick={() => void handleReviewCourseAccessRequest(accessRequest.request_id, "rejected")} disabled={courseAccessLoading}>Reject</button></div></article>) : <p>No pending instructor requests.</p>}</section>}
           <form className="setup-panel" onSubmit={handleStartChallenge}>
             <div className="round-join-row"><label>Join a shared class challenge<input value={roundCode} onChange={(event) => setRoundCode(event.target.value)} placeholder="Paste round code" /></label><button type="button" className="button button-secondary" onClick={() => void handleJoinRound()} disabled={busy || !roundCode.trim()}>{busy ? <LoaderCircle className="spin" size={16} /> : null}Join round</button></div>
-            {(!config.course_mode || session.role === "instructor") && <>
-            <div className="round-divider">OR CREATE A NEW CHALLENGE</div>
-            <label className="field-wide">Public GitHub repository{config.course_mode ? <select value={repoUrl} onChange={(event) => setRepoUrl(event.target.value)} required>{(config.approved_repositories ?? []).map((repository) => <option key={repository} value={repository}>{repository}</option>)}</select> : <input value={repoUrl} onChange={(event) => setRepoUrl(event.target.value)} placeholder="https://github.com/owner/repository" required />}{config.course_mode && !config.approved_repositories?.length && <small role="alert">No repositories are approved for this course.</small>}</label>
+            <div className="round-divider">{config.course_mode ? "CREATE A PERSONAL CHALLENGE" : "OR CREATE A NEW CHALLENGE"}</div>
+            {config.course_mode && <p className="muted-copy">Personal challenges stay private. Instructors can publish a separate shared round.</p>}
+            <label className="field-wide">Public GitHub repository<input value={repoUrl} onChange={(event) => setRepoUrl(event.target.value)} placeholder="https://github.com/owner/repository" required /><small>{config.course_mode ? "Personal challenges use any public GitHub repository. Shared rounds require an approved repository." : "Use a public GitHub repository."}</small></label>
             <div className="form-grid">
               <label>Call-chain depth<div className="range-line"><input type="range" min={1} max={6} value={nestingLevel} onChange={(event) => setNestingLevel(Number(event.target.value))} /><output>{nestingLevel}</output></div><small>1 = shallow · 6 = deeply nested</small></label>
               <label>Injected bugs<div className="range-line"><input type="range" min={1} max={5} value={numBugs} onChange={(event) => setNumBugs(Number(event.target.value))} /><output>{numBugs}</output></div><small>Independent faults to locate</small></label>
@@ -824,9 +878,8 @@ function App() {
             <div className="option-row"><div><strong>Refactoring camouflage</strong><small>Obfuscate names and inflate control flow</small></div><button type="button" className={`switch ${refactoring ? "switch-on" : ""}`} role="switch" aria-checked={refactoring} onClick={() => setRefactoring((value) => !value)}><span /></button></div>
             <div className="option-row"><div><strong>Debug mode</strong><small>Show more generation details</small></div><button type="button" className={`switch ${debugMode ? "switch-on" : ""}`} role="switch" aria-checked={debugMode} onClick={() => setDebugMode((value) => !value)}><span /></button></div>
             <label>Time limit in minutes<input type="number" min={0} max={120} step={5} value={timerMinutes} onChange={(event) => setTimerMinutes(Math.min(120, Math.max(0, Number(event.target.value))))} /><small>Set to 0 for no timer</small></label>
-            <button className="button button-primary start-button" disabled={busy || (config.course_mode && !config.approved_repositories?.length)}>{busy ? <LoaderCircle className="spin" size={17} /> : <Sparkles size={17} />}Start challenge<ChevronRight size={17} /></button>
+            <button className="button button-primary start-button" disabled={busy}>{busy ? <LoaderCircle className="spin" size={17} /> : <Sparkles size={17} />}Start challenge<ChevronRight size={17} /></button>
             {busy && <div className="progress-copy"><span className="progress-dot" />{status || "Preparing repository and challenge…"}<small>This can take a minute or two.</small></div>}
-            </>}
           </form>
         </main>
       )}

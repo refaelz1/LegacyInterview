@@ -22,7 +22,7 @@ AI-powered educational tool for debugging legacy code. Students receive buggy co
 
 ## How to Use
 1. Sign in with Hugging Face or Google.
-2. Join an open shared challenge with its code, or prepare a challenge if you are an authorized instructor.
+2. Join an open shared challenge with its code, or create a private personal challenge from any public GitHub repository. Instructors can also publish and manage shared rounds.
 3. Debug the injected bugs, run tests, and submit your fix.
 
 ## Sign-In
@@ -32,6 +32,8 @@ Hugging Face sign-in is enabled for deployed Spaces with `hf_oauth: true`. For l
 Configure `SUPABASE_URL` and `SUPABASE_SECRET_KEY`. An authorized instructor selects an approved repository, prepares a challenge, chooses a per-student LLM cap from 0 to 100 units (default 20), and publishes it as a `prepared` round. The cap is frozen for that round. Repeating Publish for the same workspace returns the same round code; opening the round is a separate action. A student with an authenticated HF or Google identity can use that code while the round is open. The code is a bearer invitation scoped to `COURSE_ID`; anyone who receives it can join. Each join receives a fresh isolated workspace. The private snapshot and tests are stored in Supabase and checked by hash.
 
 For course deployments, configure `COURSE_ID`, `COURSE_INSTRUCTOR_IDENTITIES`, and `COURSE_APPROVED_REPOSITORIES` as server-side settings. Instructor identities use exact `provider:OIDC-subject` entries. Keep instructor grants and provider credentials out of the frontend.
+
+In course mode, users can create up to three private personal challenges per database day from any public GitHub repository. Creating a personal challenge does not grant instructor permissions. Only instructors can publish or manage shared rounds, and those rounds must use repositories in `COURSE_APPROVED_REPOSITORIES`. Students may request instructor access in the app; administrators approve requests in the course access panel, and database-backed grants take effect without restarting the server. `COURSE_INSTRUCTOR_IDENTITIES` is retained as a legacy/bootstrap administrator list, not the routine way to grant new instructors. Personal challenge execution is not a hardened sandbox for hostile code.
 
 ## Submission and Reflection
 Before final submission, students record confidence (1–5) and optional known limitations. A successfully scored submission stores an immutable code snapshot and timestamp, then locks edits, resets, tests, and hints for that challenge. The results screen collects two 1–5 understanding ratings and a short explanation of the core bug; each submission accepts one reflection. Typed lifecycle events are appended to a server-private JSONL file and exclude code, chat text, and personal details. Local development uses per-process file locking; this log is not a cross-worker audit service.

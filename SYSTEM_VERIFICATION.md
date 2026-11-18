@@ -145,7 +145,7 @@ Run the application tests explicitly so vendored challenge repositories are not
 accidentally collected as application regression tests:
 
 ```powershell
-py -3.14 -m pytest -q backend/test_api.py test_challenge_runtime.py test_supabase_submissions_logger.py test_supabase_challenge_rounds.py test_event_log.py test_scoring_security.py test_scoring_fairness.py test_saboteur_generated_test_validation.py test_google_sheets_logger.py test_orchestrator.py test_refactored_saboteur.py
+py -3.14 -m pytest -q backend/test_api.py test_challenge_runtime.py test_supabase_submissions_logger.py test_supabase_challenge_rounds.py test_supabase_course_access.py test_event_log.py test_scoring_security.py test_scoring_fairness.py test_saboteur_generated_test_validation.py test_google_sheets_logger.py test_orchestrator.py test_refactored_saboteur.py
 npm --prefix frontend test
 npm --prefix frontend run build
 docker build -t legacy-interview-verify .

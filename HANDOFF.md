@@ -29,8 +29,13 @@ advisory review state.
   not required for sign-in. Joining requires an authenticated session, a valid round
   code, the deployment's `COURSE_ID`, and an open round.
 - Instructor authorization is separate and uses exact `provider:OIDC-subject`
-  entries in `COURSE_INSTRUCTOR_IDENTITIES`. A round code never grants instructor
-  permissions.
+  memberships in Supabase. Authenticated students can request instructor access;
+  administrators approve requests in-app and grants apply without a restart. The
+  legacy `COURSE_INSTRUCTOR_IDENTITIES` allowlist remains as an administrator bootstrap.
+  A round code never grants instructor permissions.
+- Course users can generate private personal challenges from any public GitHub
+  repository, with a persistent limit of three generations per database day. They
+  cannot publish or manage shared rounds; shared publication remains allowlisted.
 - In course mode, instructors can author only from `COURSE_APPROVED_REPOSITORIES`.
   Round publication creates a `prepared` snapshot; the instructor opens it explicitly.
 - The challenge solution/diagnosis button is instructor-only in the UI and its API
@@ -81,12 +86,12 @@ The local `.env` is intentionally not documented here; never print or commit it.
 ## Verification
 
 Latest checks after the challenge-state privacy, round ownership, scoring, and UI fixes:
-134 Python tests plus 20 subtests passed; 4 opt-in live-LLM tests skipped; 27 React
-tests, the TypeScript/Vite build, Docker build, and Render Blueprint parse passed.
-The updated publisher-ownership SQL has not been applied to or tested against the live
-Supabase project yet. An earlier schema revision passed local PostgreSQL 16 RPC smoke
-tests with Supabase role/storage stubs. The current backend was not restarted as part
-of these checks. Local
+147 Python tests plus 20 subtests passed; 4 opt-in live-LLM tests skipped; 27 React
+tests, the TypeScript/Vite build, Docker build, Render Blueprint parse, and current
+SQL migration/rerun plus RPC smoke tests on local PostgreSQL 16 passed. The new
+course-access and personal-generation tables/RPCs have not been applied to or tested
+against live Supabase yet. The current backend was not restarted as part of these
+checks. Local
 public config reports `course_mode=false`, HF and Google OAuth enabled, and dev login
 disabled; no identity or secret values are stored in this handoff. The local FastAPI
 server is served at `http://localhost:7860/`; Vite is at `http://127.0.0.1:5174/`.

@@ -20,6 +20,7 @@ from challenge_runtime import ChallengeWorkspace
 class BackendApiTests(unittest.TestCase):
     def setUp(self):
         self.progress_upload = self.enterContext(patch.object(api, "upload_challenge_progress_to_supabase", return_value=(True, "")))
+        self.course_role_lookup = self.enterContext(patch.object(api, "get_course_role", return_value=None))
         self.client_context = TestClient(api.app, base_url="https://testserver")
         self.client = self.client_context.__enter__()
 
@@ -139,17 +140,20 @@ class BackendApiTests(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(api.HTTPException):
                 api._check_github_url(value)
 
-    def test_course_instructor_cannot_author_from_unapproved_repository(self):
-        self.add_session()
+    def test_course_instructor_can_create_personal_challenge_from_unapproved_repository(self):
+        session = self.add_session()
         api.app.state.executor = MagicMock()
         with patch.dict(os.environ, {
             "SPACE_ID": "owner/course-space",
             "COURSE_INSTRUCTOR_IDENTITIES": "development:test-user",
             "COURSE_APPROVED_REPOSITORIES": "https://github.com/acme/approved",
-        }, clear=False):
+        }, clear=False), patch.object(
+            api, "reserve_personal_challenge_generation", return_value={"reserved": True}
+        ) as reserve:
             response = self.client.post("/api/challenges", json={"github_url": "https://github.com/acme/unapproved"})
-        self.assertEqual(response.status_code, 403)
-        api.app.state.executor.submit.assert_not_called()
+        self.assertEqual(response.status_code, 202)
+        reserve.assert_called_once_with(response.json()["job_id"], session.identity, "owner/course-space", 3)
+        api.app.state.executor.submit.assert_called_once()
 
     def test_fastapi_serves_built_react_page_and_bundle(self):
         page = self.client.get("/")
@@ -827,6 +831,19 @@ class BackendApiTests(unittest.TestCase):
             session.identity["provider"] = "google"
             self.assertEqual(self.client.get("/api/session").json()["role"], "student")
 
+    def test_database_role_grant_takes_effect_without_restarting_the_session(self):
+        session = self.add_session()
+        with patch.dict(os.environ, {
+            "SPACE_ID": "owner/course-space",
+            "COURSE_INSTRUCTOR_IDENTITIES": "",
+        }), patch.object(api, "get_course_role", side_effect=[None, "instructor"]) as role_lookup:
+            before = self.client.get("/api/session")
+            after = self.client.get("/api/session")
+
+        self.assertEqual(before.json()["role"], "student")
+        self.assertEqual(after.json()["role"], "instructor")
+        self.assertEqual(role_lookup.call_count, 2)
+
     def test_students_cannot_transition_shared_rounds(self):
         self.add_session()
         with patch.object(api, "transition_challenge_round") as transition:
@@ -837,6 +854,111 @@ class BackendApiTests(unittest.TestCase):
         self.assertEqual(closed.status_code, 403)
         self.assertEqual(publish.status_code, 403)
         transition.assert_not_called()
+
+    def test_course_student_can_create_a_personal_challenge_from_approved_repo(self):
+        session = self.add_session()
+        queued_executor = self.QueuedExecutor()
+        api.app.state.executor = queued_executor
+        with patch.dict(os.environ, {
+            "SPACE_ID": "owner/course-space",
+            "COURSE_APPROVED_REPOSITORIES": "https://github.com/acme/approved-only",
+            "COURSE_INSTRUCTOR_IDENTITIES": "",
+        }), patch.object(api, "get_course_role", return_value=None), patch.object(
+            api, "reserve_personal_challenge_generation", return_value={"reserved": True}
+        ) as reserve:
+            response = self.client.post("/api/challenges", json={
+                "github_url": "https://github.com/acme/demo",
+                "nesting_level": 2,
+                "num_bugs": 1,
+            })
+
+        self.assertEqual(response.status_code, 202)
+        reserve.assert_called_once_with(
+            response.json()["job_id"], session.identity, "owner/course-space", 3
+        )
+        self.assertEqual(len(queued_executor.pending), 1)
+
+    def test_instructor_cannot_publish_personal_challenge_from_unapproved_repo(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(repo_cloner, "WORKSPACES_DIR", root), patch.object(
+            api, "WORKSPACES_DIR", Path(root)
+        ), patch.dict(os.environ, {
+            "SPACE_ID": "owner/course-space",
+            "COURSE_INSTRUCTOR_IDENTITIES": "development:test-user",
+            "COURSE_APPROVED_REPOSITORIES": "https://github.com/acme/approved-only",
+        }):
+            workspace = Path(root) / str(uuid4())
+            workspace.mkdir()
+            (workspace / "main.py").write_text("value = 0\n", encoding="utf-8")
+            (workspace / "challenge_state.json").write_text(json.dumps({
+                "github_url": "https://github.com/acme/unapproved",
+                "target_file": "main.py",
+                "sabotaged_code": "value = 0\n",
+            }), encoding="utf-8")
+            self.add_session(workspace_path=str(workspace))
+            with patch.object(api, "create_challenge_round") as create_round:
+                response = self.client.post("/api/challenge-rounds")
+
+        self.assertEqual(response.status_code, 403)
+        create_round.assert_not_called()
+
+    def test_course_student_personal_challenge_quota_is_enforced_before_enqueue(self):
+        session = self.add_session()
+        queued_executor = self.QueuedExecutor()
+        api.app.state.executor = queued_executor
+        with patch.dict(os.environ, {
+            "SPACE_ID": "owner/course-space",
+            "COURSE_APPROVED_REPOSITORIES": "https://github.com/acme/demo",
+            "COURSE_INSTRUCTOR_IDENTITIES": "",
+        }), patch.object(api, "get_course_role", return_value=None), patch.object(
+            api, "reserve_personal_challenge_generation", return_value={"reserved": False, "reason": "daily_limit"}
+        ):
+            response = self.client.post("/api/challenges", json={
+                "github_url": "https://github.com/acme/demo",
+                "nesting_level": 2,
+                "num_bugs": 1,
+            })
+
+        self.assertEqual(response.status_code, 429)
+        self.assertEqual(len(queued_executor.pending), 0)
+        self.assertIsNone(session.active_job_id)
+
+    def test_course_access_request_and_admin_review_endpoints(self):
+        session = self.add_session()
+        request_id = str(uuid4())
+        with patch.dict(os.environ, {
+            "SPACE_ID": "owner/course-space",
+            "COURSE_INSTRUCTOR_IDENTITIES": "",
+        }), patch.object(api, "get_course_role", return_value=None), patch.object(
+            api, "get_access_request", return_value=None
+        ), patch.object(api, "request_course_instructor_access", return_value={
+            "request_id": request_id, "status": "pending", "created": True,
+        }) as create_request:
+            status = self.client.get("/api/course/access")
+            requested = self.client.post("/api/course/access-requests", json={"reason": "I teach this course"})
+
+        self.assertEqual(status.status_code, 200)
+        self.assertEqual(status.json()["role"], "student")
+        self.assertEqual(requested.status_code, 200)
+        create_request.assert_called_once_with(session.identity, "owner/course-space", "I teach this course")
+
+        with patch.dict(os.environ, {
+            "SPACE_ID": "owner/course-space",
+            "COURSE_INSTRUCTOR_IDENTITIES": "development:test-user",
+        }), patch.object(api, "list_pending_course_access_requests", return_value=[{
+            "request_id": request_id, "display_name": "Learner",
+        }]) as list_requests, patch.object(api, "review_course_access_request", return_value={
+            "reviewed": True, "status": "approved",
+        }) as review_request:
+            queue = self.client.get("/api/admin/course-access-requests")
+            reviewed = self.client.post(
+                f"/api/admin/course-access-requests/{request_id}/review", json={"decision": "approved"}
+            )
+
+        self.assertEqual(queue.status_code, 200)
+        self.assertEqual(queue.json()["requests"][0]["request_id"], request_id)
+        list_requests.assert_called_once_with("owner/course-space")
+        self.assertEqual(reviewed.status_code, 200)
+        review_request.assert_called_once_with(request_id, "owner/course-space", session.identity, "approved")
 
     def test_round_publish_rejects_out_of_range_instructor_quota(self):
         session = self.add_session(workspace_path="unused-workspace")
@@ -892,6 +1014,7 @@ class BackendApiTests(unittest.TestCase):
             "SPACE_ID": "owner/course-space",
             "COURSE_ID": "course-7",
             "COURSE_INSTRUCTOR_IDENTITIES": "huggingface:teacher-1",
+            "COURSE_APPROVED_REPOSITORIES": "https://github.com/acme/demo",
         }, clear=False):
             instructor_workspace = Path(root) / str(uuid4())
             instructor_workspace.mkdir()
@@ -948,14 +1071,17 @@ class BackendApiTests(unittest.TestCase):
             self.assertEqual(blocked.status_code, 410)
             self.assertEqual(admit.call_count, 2)
 
-    def test_course_students_cannot_generate_unmetered_challenges(self):
-        self.add_session()
+    def test_course_student_personal_challenges_are_metered(self):
+        session = self.add_session()
         queued_executor = MagicMock()
         api.app.state.executor = queued_executor
-        with patch.dict(os.environ, {"SPACE_ID": "owner/course-space"}):
+        with patch.dict(os.environ, {"SPACE_ID": "owner/course-space"}), patch.object(
+            api, "reserve_personal_challenge_generation", return_value={"reserved": True}
+        ) as reserve:
             response = self.client.post("/api/challenges", json={"github_url": "https://github.com/acme/demo"})
-        self.assertEqual(response.status_code, 403)
-        queued_executor.submit.assert_not_called()
+        self.assertEqual(response.status_code, 202)
+        reserve.assert_called_once_with(response.json()["job_id"], session.identity, "owner/course-space", 3)
+        queued_executor.submit.assert_called_once()
 
     def test_round_publish_does_not_issue_share_code_when_persistence_fails(self):
         with tempfile.TemporaryDirectory() as root, patch.object(repo_cloner, "WORKSPACES_DIR", root):
