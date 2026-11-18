@@ -1,0 +1,2156 @@
+"""FastAPI backend for the React-based Legacy Code Challenge UI."""
+
+from __future__ import annotations
+
+import asyncio
+import ast
+import difflib
+import json
+import logging
+import os
+import re
+import secrets
+import tempfile
+import threading
+import time
+from contextlib import asynccontextmanager
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlencode, urlsplit
+from uuid import UUID, uuid4
+
+import httpx
+from fastapi import BackgroundTasks, Body, Depends, FastAPI, HTTPException, Query, Request, Response
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+from starlette.concurrency import run_in_threadpool
+
+from architect.repo_cloner import WORKSPACES_DIR
+from architect.private_artifacts import ensure_private_workspace_dir, private_workspace_dir
+from challenge_runtime import (
+    ChallengeWorkspace,
+    create_challenge,
+    create_challenge_from_round,
+    create_challenge_round,
+    create_challenge_round_archive,
+    delete_challenge_round,
+)
+from llm_config import llm_api_key_context, llm_quota_error_message, validate_api_key
+from orchestrator.hint_graph import MAX_HINTS, courtesy_response, get_hint, is_hint_confirmation
+from orchestrator.scoring import evaluate_submission, review_submission_record, run_tests
+from supabase_submissions_logger import upload_challenge_progress_to_supabase, upload_submission_to_supabase
+from supabase_quota import (
+    LLMQuotaStoreError,
+    claim_submission_score_review,
+    complete_submission_score_review,
+    fail_submission_score_review,
+    get_round_llm_quota,
+    reserve_round_llm_quota,
+)
+from supabase_history import HistoryStoreError, get_instructor_dashboard, get_student_history
+from backend.event_log import append_workspace_event
+from backend.submission_records import build_submission_record, expected_fixed_code
+from supabase_challenge_rounds import (
+    ChallengeRoundStoreError,
+    admit_challenge_round,
+    save_challenge_round,
+    transition_challenge_round,
+)
+
+logger = logging.getLogger("legacy_api")
+SESSION_COOKIE = "legacy_challenge_session"
+OAUTH_STATE_COOKIE = "legacy_hf_oauth_state"
+GOOGLE_OAUTH_STATE_COOKIE = "legacy_google_oauth_state"
+SESSION_TTL_SECONDS = 8 * 60 * 60
+OAUTH_STATE_TTL_SECONDS = 10 * 60
+JOB_RETENTION_SECONDS = 24 * 60 * 60
+STATE_CLEANUP_INTERVAL_SECONDS = 5 * 60
+PENALTY_TABLE = [0, 2, 6, 12, 20, 30]
+_HINT_AFFIRMATIONS = {
+    "yes", "y", "yeah", "yep", "sure", "ok", "okay", "proceed", "go ahead", "do it",
+    "please do", "continue", "hint", "give me a hint",
+    "כן", "כן בבקשה", "תמשיך", "תן רמז", "תן לי רמז", "יאללה", "סבבה", "מצוין", "מצויין",
+}
+_HINT_DECLINES = {"no", "n", "no thanks", "no thank you", "nope", "nah", "לא", "לא תודה", "עזוב"}
+_FRONTEND_DIST = Path(__file__).resolve().parents[1] / "frontend" / "dist"
+_RECORD_UPDATE_LOCK = threading.RLock()
+
+
+@dataclass
+class UserSession:
+    session_id: str
+    identity: dict[str, str]
+    expires_at: float
+    identity_verified: bool = False
+    api_key: str | None = None
+    workspace_id: str | None = None
+    workspace_path: str | None = None
+    challenge_round_id: str | None = None
+    published_round: dict[str, Any] | None = None
+    timer_deadline: float | None = None
+    challenge_timer_minutes: int = 0
+    active_job_id: str | None = None
+    hints_used: int = 0
+    submission_count: int = 0
+    submitted_at: str | None = None
+    submission_locked: bool = False
+    last_submission_id: str | None = None
+    last_submission_result: dict[str, Any] | None = None
+    reflection_saved: bool = False
+    chat_history: list[dict[str, Any]] = field(default_factory=list)
+    chat_log: list[dict[str, Any]] = field(default_factory=list)
+    hint_log: list[dict[str, Any]] = field(default_factory=list)
+    confirmation_pending: bool = False
+    pending_hint_result: dict[str, Any] | None = None
+    progress_storage_warning: str = ""
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    thread_lock: threading.RLock = field(default_factory=threading.RLock)
+
+
+@dataclass
+class ChallengeJob:
+    job_id: str
+    owner_session_id: str
+    kind: str = "challenge"
+    status: str = "queued"
+    error: str = ""
+    result: dict[str, Any] = field(default_factory=dict)
+    created_at: float = field(default_factory=time.time)
+
+
+def _cleanup_runtime_state_once(application: FastAPI, now: float | None = None) -> dict[str, int]:
+    current_time = time.time() if now is None else now
+    removed = {"oauth_states": 0, "sessions": 0, "jobs": 0}
+    with application.state.lock:
+        for state_id, state in list(application.state.oauth_states.items()):
+            if state.get("expires_at", 0) <= current_time:
+                application.state.oauth_states.pop(state_id, None)
+                removed["oauth_states"] += 1
+
+        for session_id, session in list(application.state.sessions.items()):
+            with session.thread_lock:
+                expired = session.expires_at <= current_time and not session.active_job_id
+            if expired:
+                application.state.sessions.pop(session_id, None)
+                removed["sessions"] += 1
+
+        for job_id, job in list(application.state.jobs.items()):
+            finished = job.status in {"completed", "failed"}
+            if finished and job.created_at <= current_time - JOB_RETENTION_SECONDS:
+                application.state.jobs.pop(job_id, None)
+                removed["jobs"] += 1
+    return removed
+
+
+async def _runtime_state_cleanup_loop(application: FastAPI) -> None:
+    while True:
+        await asyncio.sleep(STATE_CLEANUP_INTERVAL_SECONDS)
+        _cleanup_runtime_state_once(application)
+
+
+@asynccontextmanager
+async def lifespan(application: FastAPI):
+    application.state.sessions = {}
+    application.state.jobs = {}
+    application.state.oauth_states = {}
+    application.state.lock = threading.RLock()
+    application.state.executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="challenge-job")
+    application.state.oidc_config = {}
+    cleanup_task = asyncio.create_task(_runtime_state_cleanup_loop(application))
+    try:
+        yield
+    finally:
+        cleanup_task.cancel()
+        try:
+            await cleanup_task
+        except asyncio.CancelledError:
+            pass
+        application.state.executor.shutdown(wait=False, cancel_futures=True)
+
+
+_is_space = bool(os.getenv("SPACE_ID"))
+app = FastAPI(
+    title="Legacy Code Challenge API",
+    docs_url=None if _is_space else "/docs",
+    redoc_url=None if _is_space else "/redoc",
+    lifespan=lifespan,
+)
+
+if (_FRONTEND_DIST / "assets").is_dir():
+    app.mount("/assets", StaticFiles(directory=_FRONTEND_DIST / "assets"), name="assets")
+
+
+class DevLoginRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=120)
+    api_key: str | None = Field(default=None, max_length=500)
+
+
+class ModelKeyRequest(BaseModel):
+    api_key: str = Field(min_length=1, max_length=500)
+
+
+class ChallengeStartRequest(BaseModel):
+    github_url: str = Field(default="", max_length=500)
+    round_id: str | None = Field(default=None, max_length=36)
+    nesting_level: int = Field(default=3, ge=1, le=6)
+    num_bugs: int = Field(default=1, ge=1, le=5)
+    refactoring_enabled: bool = False
+    debug_mode: bool = False
+    timer_minutes: int = Field(default=0, ge=0, le=120)
+
+
+class ChallengeRoundPublishRequest(BaseModel):
+    quota_units_per_student: int = Field(default=20, ge=0, le=100, strict=True)
+
+
+class FileWriteRequest(BaseModel):
+    content: str = Field(max_length=1_000_000)
+
+
+class RunTestsRequest(BaseModel):
+    file_path: str = Field(min_length=1, max_length=500)
+    code: str | None = Field(default=None, max_length=1_000_000)
+
+
+class DiffRequest(BaseModel):
+    file_path: str = Field(min_length=1, max_length=500)
+    code: str = Field(max_length=1_000_000)
+
+
+class HintRequest(BaseModel):
+    message: str = Field(min_length=1, max_length=10_000)
+
+
+class SelfAssessmentRequest(BaseModel):
+    confidence: int = Field(ge=1, le=5)
+    known_limitations: str = Field(default="", max_length=4000)
+
+
+class SubmitRequest(BaseModel):
+    file_path: str = Field(min_length=1, max_length=500)
+    code: str = Field(max_length=1_000_000)
+    self_assessment: SelfAssessmentRequest
+
+
+class ReflectionRequest(BaseModel):
+    understanding_rating: int = Field(ge=1, le=5)
+    independent_fix_rating: int = Field(ge=1, le=5)
+    core_bug_explanation: str = Field(min_length=1, max_length=4000)
+
+
+def _configured_llm_key() -> str:
+    provider = os.getenv("LLM_PROVIDER", "openai").lower()
+    variable = "GROQ_API_KEY" if provider == "groq" else "OPENAI_API_KEY"
+    return os.getenv(variable, "").strip()
+
+
+def _secure_cookie(request: Request) -> bool:
+    return bool(os.getenv("SPACE_ID")) or request.url.scheme == "https"
+
+
+def _set_session_cookie(response: Response, request: Request, session_id: str) -> None:
+    response.set_cookie(
+        SESSION_COOKIE,
+        session_id,
+        max_age=SESSION_TTL_SECONDS,
+        httponly=True,
+        secure=_secure_cookie(request),
+        samesite="lax",
+        path="/",
+    )
+
+
+def _verify_origin(request: Request) -> None:
+    origin = request.headers.get("origin")
+    if not origin or not os.getenv("SPACE_ID"):
+        return
+    origin_host = urlsplit(origin).hostname
+    allowed_host = os.getenv("SPACE_HOST", "").removeprefix("https://").rstrip("/")
+    if allowed_host and origin_host != allowed_host:
+        raise HTTPException(status_code=403, detail="Origin not allowed")
+
+
+def _new_session(request: Request, identity: dict[str, str], api_key: str | None = None) -> tuple[UserSession, Response]:
+    session_id = secrets.token_urlsafe(32)
+    session = UserSession(
+        session_id=session_id,
+        identity=identity,
+        expires_at=time.time() + SESSION_TTL_SECONDS,
+        identity_verified=not bool(os.getenv("SPACE_ID")),
+        api_key=api_key,
+    )
+    request.app.state.sessions[session_id] = session
+    response = Response(status_code=204)
+    _set_session_cookie(response, request, session_id)
+    return session, response
+
+
+def require_session(request: Request) -> UserSession:
+    session_id = request.cookies.get(SESSION_COOKIE)
+    if not session_id:
+        raise HTTPException(status_code=401, detail="Please sign in")
+    with request.app.state.lock:
+        session = request.app.state.sessions.get(session_id)
+        if session is None or session.expires_at <= time.time():
+            request.app.state.sessions.pop(session_id, None)
+            raise HTTPException(status_code=401, detail="Session expired")
+        if os.getenv("SPACE_ID") and not session.identity_verified:
+            raise HTTPException(status_code=403, detail="A verified sign-in is required")
+        session.expires_at = time.time() + SESSION_TTL_SECONDS
+        return session
+
+
+def _is_course_instructor(identity: dict[str, str]) -> bool:
+    provider = str(identity.get("provider") or "").strip().casefold()
+    user_id = str(identity.get("user_id") or "").strip()
+    if not provider or not user_id:
+        return False
+    configured = os.getenv("COURSE_INSTRUCTOR_IDENTITIES", "")
+    for entry in configured.split(","):
+        grant_provider, separator, grant_user_id = entry.strip().partition(":")
+        if separator and grant_provider.strip().casefold() == provider and grant_user_id.strip() == user_id:
+            return True
+    return False
+
+
+def _course_id() -> str:
+    return str(os.getenv("COURSE_ID") or os.getenv("SPACE_ID") or "local").strip()
+
+
+def require_instructor(session: UserSession = Depends(require_session)) -> UserSession:
+    if not _is_course_instructor(session.identity):
+        raise HTTPException(status_code=403, detail="Instructor access is required")
+    return session
+
+
+def _require_model_key(session: UserSession) -> None:
+    if not session.api_key and not _configured_llm_key():
+        raise HTTPException(status_code=400, detail="Add an OpenAI or Groq API key for this session")
+
+
+def _reserve_session_llm_quota(
+    session: UserSession,
+    operation_id: str,
+    operation_type: str,
+    units: int = 1,
+) -> dict[str, Any] | None:
+    if not session.challenge_round_id:
+        return None
+    try:
+        result = reserve_round_llm_quota(
+            session.challenge_round_id, session.identity, operation_type, units, operation_id
+        )
+    except LLMQuotaStoreError as exc:
+        logger.warning("Round LLM quota reservation failed: %s", type(exc).__name__)
+        raise HTTPException(status_code=503, detail="Round usage limit is temporarily unavailable; no LLM request was sent") from exc
+    if not result.get("reserved"):
+        reason = result.get("reason")
+        if reason == "quota_exhausted":
+            raise HTTPException(
+                status_code=429,
+                detail=f"Round LLM usage limit reached ({result.get('units_used', 0)}/{result.get('units_limit', 0)} units).",
+            )
+        if reason == "duplicate_operation":
+            raise HTTPException(status_code=409, detail="This LLM operation was already charged")
+        if reason == "round_unavailable":
+            raise HTTPException(status_code=410, detail="This challenge round is closed or unavailable for LLM requests")
+        raise HTTPException(status_code=503, detail="Could not reserve round LLM usage")
+    return result
+
+
+def _clear_active_job(session: UserSession, job_id: str) -> None:
+    with session.thread_lock:
+        if session.active_job_id == job_id:
+            session.active_job_id = None
+
+
+def _require_idle_session(session: UserSession) -> None:
+    with session.thread_lock:
+        if session.active_job_id:
+            raise HTTPException(status_code=409, detail="A challenge operation is already running")
+
+
+def _dev_diagnostics_enabled() -> bool:
+    return not os.getenv("SPACE_ID") and os.getenv("DEV_DIAGNOSTICS_ENABLED") == "1"
+
+
+def _reserve_session_operation(session: UserSession, operation_id: str) -> None:
+    with session.thread_lock:
+        if session.active_job_id:
+            raise HTTPException(status_code=409, detail="A challenge operation is already running")
+        session.active_job_id = operation_id
+
+
+def _release_session_operation(session: UserSession, operation_id: str) -> None:
+    with session.thread_lock:
+        if session.active_job_id == operation_id:
+            session.active_job_id = None
+
+
+def _ensure_submission_open(session: UserSession) -> None:
+    with session.thread_lock:
+        if session.submission_locked:
+            raise HTTPException(status_code=409, detail="This challenge has already been submitted")
+
+
+def _ensure_challenge_time_remaining(session: UserSession) -> None:
+    with session.thread_lock:
+        if session.timer_deadline is not None and time.time() >= session.timer_deadline:
+            raise HTTPException(status_code=409, detail="Challenge time limit has expired")
+
+
+def _append_workspace_event_best_effort(workspace_path: str | Path, event_type: str, **fields: str | int) -> None:
+    try:
+        append_workspace_event(workspace_path, event_type, **fields)
+    except (OSError, ValueError) as exc:
+        logger.warning("Challenge event logging failed: %s", type(exc).__name__)
+
+
+def _log_session_event(session: UserSession, event_type: str, **fields: str | int) -> None:
+    if session.workspace_path:
+        _append_workspace_event_best_effort(session.workspace_path, event_type, **fields)
+
+
+def _is_affirmation(message: str) -> bool:
+    value = " ".join(message.strip().lower().split()).strip(" \t.,!?;:")
+    return value in _HINT_AFFIRMATIONS
+
+
+def _is_hint_decline(message: str) -> bool:
+    value = " ".join(message.strip().lower().split()).strip(" \t.,!?;:")
+    return value in _HINT_DECLINES
+
+
+def _is_confirmation_question(message: str) -> bool:
+    return is_hint_confirmation(message)
+
+
+def _workspace(session: UserSession) -> ChallengeWorkspace:
+    if not session.workspace_path:
+        raise HTTPException(status_code=409, detail="Start a challenge first")
+    try:
+        return ChallengeWorkspace(session.workspace_path)
+    except (OSError, ValueError) as exc:
+        logger.warning("Workspace load failed: %s", type(exc).__name__)
+        raise HTTPException(status_code=404, detail="Challenge workspace is unavailable") from exc
+
+
+def _focused_expected_diff(workspace: ChallengeWorkspace, submitted_code: str) -> str:
+    fixed_code = expected_fixed_code(workspace)
+    if fixed_code is None:
+        return ""
+    return "".join(difflib.unified_diff(
+        submitted_code.splitlines(keepends=True),
+        fixed_code.splitlines(keepends=True),
+        fromfile=f"your-submission/{workspace.target_file}",
+        tofile=f"expected/{workspace.target_file}",
+        lineterm="",
+    ))
+
+
+def _check_github_url(value: str) -> str:
+    try:
+        parsed = urlsplit(value.strip())
+        port = parsed.port
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="Use a public GitHub repository URL") from exc
+    parts = parsed.path.strip("/").split("/")
+    if (
+        parsed.scheme != "https"
+        or parsed.hostname != "github.com"
+        or parsed.username is not None
+        or parsed.password is not None
+        or port not in (None, 443)
+        or parsed.query
+        or parsed.fragment
+        or len(parts) != 2
+        or any(not re.fullmatch(r"[A-Za-z0-9_.-]+", part) or part in {".", ".."} for part in parts)
+    ):
+        raise HTTPException(status_code=422, detail="Use a public GitHub repository URL")
+    owner, repository = parts
+    return f"https://github.com/{owner}/{repository.removesuffix('.git')}"
+
+
+def _approved_course_repositories() -> list[str]:
+    approved = []
+    for candidate in os.getenv("COURSE_APPROVED_REPOSITORIES", "").split(","):
+        if not candidate.strip():
+            continue
+        try:
+            canonical = _check_github_url(candidate)
+        except HTTPException:
+            continue
+        if canonical not in approved:
+            approved.append(canonical)
+    return approved
+
+
+def _run_challenge_job(
+    job_id: str,
+    session_id: str,
+    payload: ChallengeStartRequest,
+    captured_api_key: str | None = None,
+) -> None:
+    job: ChallengeJob | None = app.state.jobs.get(job_id)
+    session: UserSession | None = app.state.sessions.get(session_id)
+    if job is None or session is None:
+        return
+    job.status = "running"
+    try:
+        if not payload.round_id:
+            _require_model_key(session)
+        workspace_id = str(uuid4())
+        if payload.round_id:
+            workspace_path, round_info = create_challenge_from_round(payload.round_id, workspace_id, _course_id())
+            timer_minutes = int(round_info.get("timer_minutes", 0))
+        else:
+            with llm_api_key_context(captured_api_key):
+                workspace_path = create_challenge(
+                    github_url=payload.github_url,
+                    nesting_level=payload.nesting_level,
+                    num_bugs=payload.num_bugs,
+                    refactoring_enabled=payload.refactoring_enabled,
+                    debug_mode=payload.debug_mode,
+                    workspace_id=workspace_id,
+                )
+            timer_minutes = payload.timer_minutes
+        workspace = ChallengeWorkspace(workspace_path)
+        _append_workspace_event_best_effort(
+            workspace_path,
+            "challenge_round_joined" if payload.round_id else "challenge_started",
+            **({"round_id": payload.round_id} if payload.round_id else {}),
+        )
+        with session.thread_lock:
+            session.workspace_id = workspace_id
+            session.workspace_path = workspace_path
+            session.challenge_round_id = payload.round_id
+            session.published_round = None
+            session.timer_deadline = (
+                time.time() + timer_minutes * 60 if timer_minutes else None
+            )
+            session.challenge_timer_minutes = timer_minutes
+            session.hints_used = 0
+            session.submission_count = 0
+            session.submitted_at = None
+            session.submission_locked = False
+            session.last_submission_id = None
+            session.last_submission_result = None
+            session.reflection_saved = False
+            session.chat_history.clear()
+            session.chat_log.clear()
+            session.hint_log.clear()
+            session.confirmation_pending = False
+            session.pending_hint_result = None
+            session.progress_storage_warning = ""
+        _persist_challenge_progress(session)
+        job.result = {
+            "workspace_id": workspace_id,
+            "repo_url": workspace.github_url,
+            "target_file": workspace.target_file,
+            "file_path": workspace.target_file,
+            "code": workspace.read_file(workspace.target_file),
+            "readme": workspace.readme(),
+            "files": workspace.list_python_files(),
+            "timer_minutes": timer_minutes,
+            "timer_remaining": timer_minutes * 60,
+            "challenge_summary": workspace.challenge_summary,
+            "challenge_round_id": payload.round_id,
+            "storage_warning": session.progress_storage_warning,
+        }
+        job.status = "completed"
+    except Exception as exc:
+        logger.exception("Challenge generation failed for job %s", job_id)
+        job.error = llm_quota_error_message(exc) or f"Challenge generation failed ({type(exc).__name__}). Check the server logs and try again."
+        job.status = "failed"
+    finally:
+        with session.thread_lock:
+            if session.active_job_id == job_id:
+                session.active_job_id = None
+
+
+def _google_oauth_credentials() -> tuple[str, str]:
+    client_id = os.getenv("GOOGLE_OAUTH_CLIENT_ID") or os.getenv("GOOGLE_CLIENT_ID", "")
+    client_secret = os.getenv("GOOGLE_OAUTH_CLIENT_SECRET") or os.getenv("GOOGLE_CLIENT_SECRET", "")
+    return client_id.strip(), client_secret.strip()
+
+
+def _google_signin_enabled() -> bool:
+    client_id, client_secret = _google_oauth_credentials()
+    return bool(client_id and client_secret)
+
+
+def _hf_oauth_enabled() -> bool:
+    client_id = os.getenv("OAUTH_CLIENT_ID", "").strip()
+    if os.getenv("SPACE_ID"):
+        return bool(client_id)
+    return bool(
+        client_id
+        and os.getenv("OAUTH_CLIENT_SECRET", "").strip()
+    )
+
+
+async def _oidc_configuration(provider: str) -> dict[str, Any]:
+    cached = app.state.oidc_config.get(provider)
+    if cached:
+        return cached
+    issuer = (
+        os.getenv("OPENID_PROVIDER_URL", "https://huggingface.co").rstrip("/")
+        if provider == "huggingface"
+        else "https://accounts.google.com"
+    )
+    try:
+        async with httpx.AsyncClient(timeout=12) as client:
+            response = await client.get(f"{issuer}/.well-known/openid-configuration")
+            response.raise_for_status()
+            metadata = response.json()
+    except (httpx.HTTPError, ValueError) as exc:
+        logger.warning("%s OIDC discovery failed: %s", provider, type(exc).__name__)
+        raise HTTPException(status_code=502, detail="Sign-in is temporarily unavailable") from exc
+    app.state.oidc_config[provider] = metadata
+    return metadata
+
+
+@app.get("/health")
+def health() -> dict[str, str]:
+    return {"status": "ok"}
+
+
+@app.get("/api/config")
+def public_config() -> dict[str, Any]:
+    return {
+        "course_mode": bool(os.getenv("SPACE_ID")),
+        "approved_repositories": _approved_course_repositories(),
+        "hf_oauth": _hf_oauth_enabled(),
+        "google_oauth": _google_signin_enabled(),
+        "dev_login": not bool(os.getenv("SPACE_ID")) and os.getenv("DEV_AUTH_ENABLED") == "1",
+        "dev_diagnostics": _dev_diagnostics_enabled(),
+        "model_key_configured": bool(_configured_llm_key()),
+    }
+
+
+@app.get("/api/session")
+def session_info(request: Request) -> dict[str, Any]:
+    try:
+        session = require_session(request)
+    except HTTPException:
+        return {"authenticated": False}
+    return {
+        "authenticated": True,
+        "identity": session.identity,
+        "role": "instructor" if _is_course_instructor(session.identity) else "student",
+        "has_model_key": bool(session.api_key or _configured_llm_key()),
+        "workspace_id": session.workspace_id,
+        "hints_used": session.hints_used,
+        "submission_count": session.submission_count,
+        "submission_locked": session.submission_locked,
+        "submitted_at": session.submitted_at,
+        "last_submission_result": session.last_submission_result,
+        "reflection_saved": session.reflection_saved,
+    }
+
+
+def _oauth_redirect_uri(request: Request, provider: str) -> str:
+    path = "/auth/callback" if provider == "huggingface" else "/auth/google/callback"
+    space_host = os.getenv("SPACE_HOST", "").removeprefix("https://").rstrip("/")
+    if space_host:
+        return f"https://{space_host}{path}"
+    configured_base = os.getenv("OAUTH_REDIRECT_BASE_URL", "").rstrip("/")
+    if configured_base:
+        return f"{configured_base}{path}"
+    route_name = "oauth_callback" if provider == "huggingface" else "google_oauth_callback"
+    return str(request.url_for(route_name))
+
+
+async def _start_oauth_login(request: Request, provider: str) -> Response:
+    if provider == "huggingface":
+        client_id = os.getenv("OAUTH_CLIENT_ID", "")
+        if not _hf_oauth_enabled():
+            raise HTTPException(status_code=404, detail="Hugging Face sign-in is not configured")
+        cookie_name = OAUTH_STATE_COOKIE
+    else:
+        client_id, client_secret = _google_oauth_credentials()
+        if not _google_signin_enabled():
+            raise HTTPException(status_code=404, detail="Google sign-in is not configured")
+        cookie_name = GOOGLE_OAUTH_STATE_COOKIE
+
+    redirect_uri = _oauth_redirect_uri(request, provider)
+    callback_url = urlsplit(redirect_uri)
+    local_hosts = {"localhost", "127.0.0.1", "::1"}
+    if (
+        request.url.hostname in local_hosts
+        and callback_url.hostname in local_hosts
+        and (request.url.scheme, request.url.netloc) != (callback_url.scheme, callback_url.netloc)
+    ):
+        login_path = "/auth/login" if provider == "huggingface" else "/auth/google/login"
+        return RedirectResponse(
+            f"{callback_url.scheme}://{callback_url.netloc}{login_path}", status_code=302
+        )
+
+    metadata = await _oidc_configuration(provider)
+    state = secrets.token_urlsafe(32)
+    request.app.state.oauth_states[state] = {
+        "provider": provider,
+        "expires_at": time.time() + OAUTH_STATE_TTL_SECONDS,
+    }
+    scope = "openid profile email" if provider == "google" else "openid profile"
+    query = urlencode({
+        "client_id": client_id,
+        "redirect_uri": redirect_uri,
+        "response_type": "code",
+        "scope": scope,
+        "state": state,
+    })
+    response = RedirectResponse(f"{metadata['authorization_endpoint']}?{query}", status_code=302)
+    response.set_cookie(
+        cookie_name,
+        state,
+        max_age=OAUTH_STATE_TTL_SECONDS,
+        httponly=True,
+        secure=_secure_cookie(request),
+        samesite="lax",
+        path="/auth/callback" if provider == "huggingface" else "/auth/google/callback",
+    )
+    return response
+
+
+async def _finish_oauth_login(
+    request: Request,
+    provider: str,
+    code: str | None = Query(default=None),
+    state: str | None = Query(default=None),
+    error: str | None = Query(default=None),
+) -> Response:
+    if error or not code or not state:
+        return RedirectResponse("/?auth_error=cancelled", status_code=303)
+    cookie_name = OAUTH_STATE_COOKIE if provider == "huggingface" else GOOGLE_OAUTH_STATE_COOKIE
+    expected_state = request.cookies.get(cookie_name)
+    state_record = request.app.state.oauth_states.pop(state, None)
+    if (
+        not expected_state
+        or not secrets.compare_digest(expected_state, state)
+        or not state_record
+        or state_record.get("provider") != provider
+        or state_record.get("expires_at", 0) < time.time()
+    ):
+        return RedirectResponse("/?auth_error=invalid_state", status_code=303)
+
+    if provider == "huggingface":
+        client_id = os.getenv("OAUTH_CLIENT_ID", "")
+        client_secret = os.getenv("OAUTH_CLIENT_SECRET", "")
+    else:
+        client_id, client_secret = _google_oauth_credentials()
+    metadata = await _oidc_configuration(provider)
+    redirect_uri = _oauth_redirect_uri(request, provider)
+    try:
+        async with httpx.AsyncClient(timeout=12) as client:
+            token_data = {
+                "code": code,
+                "grant_type": "authorization_code",
+                "redirect_uri": redirect_uri,
+            }
+            token_auth = (client_id, client_secret)
+            if provider == "google":
+                token_data.update({"client_id": client_id, "client_secret": client_secret})
+                token_auth = None
+            token_response = await client.post(
+                metadata["token_endpoint"],
+                data=token_data,
+                auth=token_auth,
+            )
+            token_response.raise_for_status()
+            access_token = token_response.json().get("access_token")
+            if not access_token:
+                raise ValueError("Missing access token")
+            profile_response = await client.get(
+                metadata["userinfo_endpoint"],
+                headers={"Authorization": f"Bearer {access_token}"},
+            )
+            profile_response.raise_for_status()
+            profile = profile_response.json()
+    except (httpx.HTTPError, ValueError, KeyError) as exc:
+        logger.warning("%s OAuth callback failed: %s", provider, type(exc).__name__)
+        return RedirectResponse("/?auth_error=oauth_failed", status_code=303)
+
+    email = str(profile.get("email") or "").strip()
+    user_id = str(profile.get("sub") or "").strip()
+    username = str(profile.get("preferred_username") or profile.get("username") or email.partition("@")[0] or user_id).strip()
+    if not username or not user_id:
+        return RedirectResponse("/?auth_error=profile_missing", status_code=303)
+    identity = {
+        "provider": provider,
+        "user_id": user_id,
+        "username": username,
+        "display_name": str(profile.get("name") or username),
+        "profile_url": str(profile.get("profile") or (f"https://huggingface.co/{username}" if provider == "huggingface" else "https://accounts.google.com")),
+        "email": email,
+    }
+    session_id = secrets.token_urlsafe(32)
+    session = UserSession(
+        identity=identity,
+        session_id=session_id,
+        expires_at=time.time() + SESSION_TTL_SECONDS,
+        identity_verified=True,
+    )
+    request.app.state.sessions[session_id] = session
+    response = RedirectResponse("/", status_code=303)
+    _set_session_cookie(response, request, session_id)
+    response.delete_cookie(cookie_name, path="/auth/callback" if provider == "huggingface" else "/auth/google/callback")
+    return response
+
+
+@app.get("/auth/login", name="oauth_login")
+async def oauth_login(request: Request) -> Response:
+    return await _start_oauth_login(request, "huggingface")
+
+
+@app.get("/auth/callback", name="oauth_callback")
+async def oauth_callback(request: Request, code: str | None = None, state: str | None = None, error: str | None = None) -> Response:
+    return await _finish_oauth_login(request, "huggingface", code, state, error)
+
+
+@app.get("/auth/google/login", name="google_oauth_login")
+async def google_oauth_login(request: Request) -> Response:
+    return await _start_oauth_login(request, "google")
+
+
+@app.get("/auth/google/callback", name="google_oauth_callback")
+async def google_oauth_callback(request: Request, code: str | None = None, state: str | None = None, error: str | None = None) -> Response:
+    return await _finish_oauth_login(request, "google", code, state, error)
+
+
+@app.post("/api/dev/login")
+async def dev_login(payload: DevLoginRequest, request: Request) -> Response:
+    if os.getenv("SPACE_ID") or os.getenv("DEV_AUTH_ENABLED") != "1":
+        raise HTTPException(status_code=404, detail="Development login is disabled")
+    api_key = (payload.api_key or _configured_llm_key()).strip()
+    if not api_key:
+        raise HTTPException(status_code=400, detail="An LLM API key is required")
+    valid, message = await asyncio.to_thread(validate_api_key, api_key)
+    if not valid:
+        raise HTTPException(status_code=401, detail=message)
+    identity = {
+        "provider": "development",
+        "user_id": payload.name.strip().lower(),
+        "username": payload.name.strip(),
+        "display_name": payload.name.strip(),
+        "profile_url": "",
+        "email": "",
+    }
+    _session, response = _new_session(request, identity, api_key=api_key)
+    return response
+
+
+@app.post("/api/session/model-key")
+def set_model_key(payload: ModelKeyRequest, request: Request, session: UserSession = Depends(require_session)) -> dict[str, str]:
+    _verify_origin(request)
+    _require_idle_session(session)
+    valid, message = validate_api_key(payload.api_key)
+    if not valid:
+        raise HTTPException(status_code=401, detail=message)
+    with session.thread_lock:
+        if session.active_job_id:
+            raise HTTPException(status_code=409, detail="Finish the active operation before changing your API key")
+        session.api_key = payload.api_key.strip()
+    return {"status": "saved-for-session"}
+
+
+@app.post("/api/logout")
+def logout(request: Request, response: Response, session: UserSession = Depends(require_session)) -> Response:
+    _verify_origin(request)
+    _require_idle_session(session)
+    request.app.state.sessions.pop(session.session_id, None)
+    response.delete_cookie(SESSION_COOKIE, path="/")
+    response.status_code = 204
+    return response
+
+
+@app.post("/api/challenges", status_code=202)
+def start_challenge(
+    payload: ChallengeStartRequest,
+    request: Request,
+    session: UserSession = Depends(require_session),
+) -> dict[str, str]:
+    _verify_origin(request)
+    if payload.round_id:
+        try:
+            round_id = str(UUID(payload.round_id))
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail="Invalid challenge round code") from exc
+        normalized = payload.model_copy(update={"round_id": round_id})
+        try:
+            admission = admit_challenge_round(round_id, _course_id())
+        except ChallengeRoundStoreError as exc:
+            logger.warning("Challenge round admission failed: %s", type(exc).__name__)
+            raise HTTPException(status_code=503, detail="Challenge round status is unavailable") from exc
+        if not admission.get("admitted"):
+            if admission.get("reason") == "round_not_found":
+                raise HTTPException(status_code=404, detail="Challenge round not found")
+            raise HTTPException(status_code=410, detail="This challenge round is not open for new participants")
+    else:
+        if os.getenv("SPACE_ID") and not _is_course_instructor(session.identity):
+            raise HTTPException(status_code=403, detail="Students must join an instructor-prepared challenge round")
+        github_url = _check_github_url(payload.github_url)
+        if os.getenv("SPACE_ID") and github_url not in _approved_course_repositories():
+            raise HTTPException(status_code=403, detail="Choose a repository approved for this course")
+        _require_model_key(session)
+        normalized = payload.model_copy(update={"github_url": github_url})
+    job_id = str(uuid4())
+    with session.thread_lock:
+        if session.active_job_id:
+            raise HTTPException(status_code=409, detail="A challenge operation is already running")
+        session.active_job_id = job_id
+        captured_api_key = session.api_key or _configured_llm_key() or None
+    job = ChallengeJob(job_id=job_id, owner_session_id=session.session_id)
+    request.app.state.jobs[job_id] = job
+    try:
+        request.app.state.executor.submit(
+            _run_challenge_job, job_id, session.session_id, normalized, captured_api_key
+        )
+    except Exception:
+        _release_session_operation(session, job_id)
+        request.app.state.jobs.pop(job_id, None)
+        raise
+    return {"job_id": job_id, "status": job.status}
+
+
+@app.post("/api/challenge-rounds")
+def publish_challenge_round(
+    request: Request,
+    payload: ChallengeRoundPublishRequest = Body(default=ChallengeRoundPublishRequest()),
+    session: UserSession = Depends(require_instructor),
+) -> dict[str, str | int]:
+    _verify_origin(request)
+    if not session.workspace_path:
+        raise HTTPException(status_code=409, detail="Start a challenge before publishing a round")
+    operation_id = str(uuid4())
+    _reserve_session_operation(session, operation_id)
+    try:
+        with session.thread_lock:
+            previous = session.published_round
+            if (
+                previous
+                and previous.get("workspace_id") == session.workspace_id
+                and previous.get("course_id") == _course_id()
+            ):
+                return dict(previous)
+        manifest = create_challenge_round(
+            session.workspace_path,
+            session.challenge_timer_minutes,
+            payload.quota_units_per_student,
+        )
+        try:
+            archive = create_challenge_round_archive(str(manifest["round_id"]))
+            actor = f"{session.identity.get('provider', '')}:{session.identity.get('user_id', '')}"
+            save_challenge_round(manifest, archive, actor, _course_id())
+        except (ChallengeRoundStoreError, OSError, ValueError) as exc:
+            delete_challenge_round(str(manifest["round_id"]))
+            logger.warning("Persistent challenge round publish failed: %s", type(exc).__name__)
+            detail = str(exc) if isinstance(exc, ChallengeRoundStoreError) else "Could not package this challenge for persistent storage"
+            raise HTTPException(status_code=503, detail=detail) from exc
+        manifest["persistence"] = "supabase"
+        manifest["status"] = "prepared"
+        manifest["course_id"] = _course_id()
+        manifest["workspace_id"] = session.workspace_id
+        with session.thread_lock:
+            session.published_round = dict(manifest)
+        _persist_challenge_progress(session)
+        return manifest
+    except (OSError, ValueError) as exc:
+        logger.warning("Challenge round publish failed: %s", type(exc).__name__)
+        raise HTTPException(status_code=500, detail="Could not publish this challenge round") from exc
+    finally:
+        _release_session_operation(session, operation_id)
+
+
+def _transition_round(round_id: str, action: str, session: UserSession) -> dict[str, Any]:
+    try:
+        result = transition_challenge_round(
+            round_id,
+            f"{session.identity.get('provider', '')}:{session.identity.get('user_id', '')}",
+            action,
+            _course_id(),
+        )
+    except ChallengeRoundStoreError as exc:
+        logger.warning("Challenge round transition failed: %s", type(exc).__name__)
+        raise HTTPException(status_code=503, detail="Challenge round state could not be updated") from exc
+    if not result.get("updated"):
+        reason = result.get("reason")
+        if reason == "round_not_found":
+            raise HTTPException(status_code=404, detail="Challenge round not found")
+        if reason == "not_publisher":
+            raise HTTPException(status_code=403, detail="Only the instructor who prepared this round can change it")
+        raise HTTPException(status_code=409, detail="Invalid challenge round state transition")
+    with session.thread_lock:
+        if session.published_round and session.published_round.get("round_id") == round_id:
+            session.published_round["status"] = result["status"]
+            persist_round_state = bool(session.workspace_path)
+        else:
+            persist_round_state = False
+    if persist_round_state:
+        _persist_challenge_progress(session)
+    return {"round_id": round_id, "status": result["status"]}
+
+
+@app.post("/api/challenge-rounds/{round_id}/open")
+def open_challenge_round(
+    round_id: str,
+    session: UserSession = Depends(require_instructor),
+) -> dict[str, Any]:
+    return _transition_round(round_id, "open", session)
+
+
+@app.post("/api/challenge-rounds/{round_id}/close")
+def close_challenge_round(
+    round_id: str,
+    session: UserSession = Depends(require_instructor),
+) -> dict[str, Any]:
+    return _transition_round(round_id, "close", session)
+
+
+@app.get("/api/jobs/{job_id}")
+def get_job(job_id: str, request: Request, session: UserSession = Depends(require_session)) -> dict[str, Any]:
+    job = request.app.state.jobs.get(job_id)
+    if job is None or job.owner_session_id != session.session_id:
+        raise HTTPException(status_code=404, detail="Job not found")
+    return {"job_id": job.job_id, "kind": job.kind, "status": job.status, "error": job.error, "result": job.result}
+
+
+@app.get("/api/challenge")
+def get_challenge(session: UserSession = Depends(require_session)) -> dict[str, Any]:
+    workspace = _workspace(session)
+    return {
+        "workspace_id": session.workspace_id,
+        "repo_url": workspace.github_url,
+        "target_file": workspace.target_file,
+        "code": workspace.read_file(workspace.target_file),
+        "readme": workspace.readme(),
+        "files": workspace.list_python_files(),
+        "hints_used": session.hints_used,
+        "submission_count": session.submission_count,
+        "timer_remaining": max(0, int(session.timer_deadline - time.time())) if session.timer_deadline else 0,
+        "challenge_summary": workspace.challenge_summary,
+        "chat_history": session.chat_history,
+        "chat_log": session.chat_log,
+        "hint_log": session.hint_log,
+        "storage_warning": session.progress_storage_warning,
+        "confirmation_pending": session.confirmation_pending,
+    }
+
+
+@app.get("/api/session/quota")
+def get_session_quota(session: UserSession = Depends(require_session)) -> dict[str, Any]:
+    if not session.challenge_round_id:
+        return {"enabled": False, "units_limit": None, "units_used": 0, "units_remaining": None}
+    try:
+        return {"enabled": True, **get_round_llm_quota(session.challenge_round_id, session.identity)}
+    except LLMQuotaStoreError as exc:
+        logger.warning("Round LLM quota lookup failed: %s", type(exc).__name__)
+        raise HTTPException(status_code=503, detail="Round usage limit is temporarily unavailable") from exc
+
+
+def _local_student_history(identity: dict[str, str], limit: int) -> dict[str, list[dict[str, Any]]]:
+    attempts: list[dict[str, Any]] = []
+    submissions: list[dict[str, Any]] = []
+    root = Path(WORKSPACES_DIR)
+    if not root.is_dir():
+        return {"attempts": attempts, "submissions": submissions}
+    for workspace_path in root.iterdir():
+        if not workspace_path.is_dir() or workspace_path.name.startswith("."):
+            continue
+        progress_path = private_workspace_dir(workspace_path) / "progress.json"
+        try:
+            progress = json.loads(progress_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        owner = progress.get("student") or {}
+        if (
+            owner.get("provider") != identity.get("provider")
+            or owner.get("user_id") != identity.get("user_id")
+            or progress.get("course_id", "local") != _course_id()
+        ):
+            continue
+        challenge = progress.get("challenge") or {}
+        attempts.append({
+            "workspace_id": progress.get("workspace_id", workspace_path.name),
+            "started_at": progress.get("started_at"),
+            "updated_at": progress.get("updated_at"),
+            "status": progress.get("status", "in_progress"),
+            "hints_used": int(progress.get("hints_used", 0)),
+            "repo_url": challenge.get("repo_url"),
+            "target_file": challenge.get("target_file"),
+            "round_id": progress.get("round_id"),
+            "submission_count": int(progress.get("submission_count", 0)),
+            "reflection_saved": bool(progress.get("reflection_saved", False)),
+        })
+        for record_path in (workspace_path / "submissions").glob("*.json"):
+            if record_path.name.endswith(".advisory.json"):
+                continue
+            try:
+                record = json.loads(record_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            record_owner = record.get("student") or {}
+            if record_owner.get("auth_provider") != identity.get("provider") or record_owner.get("provider_user_id") != identity.get("user_id"):
+                continue
+            submission = record.get("submission") or {}
+            challenge_record = record.get("challenge") or {}
+            tests = record.get("tests") or {}
+            scoring = record.get("scoring") or {}
+            submissions.append({
+                "submission_id": record.get("submission_id"),
+                "submitted_at": submission.get("submitted_at") or record.get("timestamp"),
+                "workspace_id": challenge_record.get("workspace_id", workspace_path.name),
+                "repo_url": challenge_record.get("repo_url"),
+                "target_file": challenge_record.get("target_file"),
+                "attempt_number": submission.get("attempt_number", 1),
+                "total_score": scoring.get("total_score"),
+                "passed_tests": tests.get("passed_tests"),
+                "total_tests": tests.get("total_tests"),
+                "submission_outcome": scoring.get("submission_outcome"),
+            })
+    attempts.sort(key=lambda row: (str(row.get("updated_at") or ""), str(row.get("workspace_id") or "")), reverse=True)
+    submissions.sort(key=lambda row: (str(row.get("submitted_at") or ""), str(row.get("submission_id") or "")), reverse=True)
+    return {"attempts": attempts[:limit], "submissions": submissions[:limit]}
+
+
+@app.get("/api/me/history")
+def get_my_history(
+    limit: int = Query(default=50, ge=1, le=100),
+    session: UserSession = Depends(require_session),
+) -> dict[str, Any]:
+    try:
+        data = get_student_history(dict(session.identity), limit, _course_id())
+        if data is None:
+            data = _local_student_history(dict(session.identity), limit)
+    except HistoryStoreError as exc:
+        logger.warning("Student history lookup failed: %s", type(exc).__name__)
+        raise HTTPException(status_code=503, detail="Student history is temporarily unavailable") from exc
+    submissions_by_workspace: dict[str, list[dict[str, Any]]] = {}
+    for submission in data["submissions"]:
+        workspace_id = submission.get("workspace_id")
+        if workspace_id:
+            submissions_by_workspace.setdefault(str(workspace_id), []).append(submission)
+    attempts = []
+    for attempt in data["attempts"]:
+        workspace_id = str(attempt.get("workspace_id") or "")
+        try:
+            safe_workspace_id = str(UUID(workspace_id))
+        except (ValueError, TypeError, AttributeError):
+            safe_workspace_id = ""
+        safe_submissions = [
+            {
+                "submission_id": submission.get("submission_id"),
+                "submitted_at": submission.get("submitted_at"),
+                "attempt_number": submission.get("attempt_number", 1),
+                "total_score": submission.get("total_score"),
+                "passed_tests": submission.get("passed_tests"),
+                "total_tests": submission.get("total_tests"),
+                "submission_outcome": submission.get("submission_outcome"),
+            }
+            for submission in submissions_by_workspace.get(workspace_id, [])
+        ]
+        attempts.append({
+            "workspace_id": workspace_id,
+            "started_at": attempt.get("started_at"),
+            "updated_at": attempt.get("updated_at"),
+            "status": attempt.get("status"),
+            "hints_used": attempt.get("hints_used", 0),
+            "repo_url": attempt.get("repo_url"),
+            "target_file": attempt.get("target_file"),
+            "round_id": attempt.get("round_id"),
+            "submission_count": attempt.get("submission_count", 0),
+            "reflection_saved": attempt.get("reflection_saved", False),
+            "resumable": (
+                attempt.get("status") == "in_progress"
+                and bool(safe_workspace_id)
+                and (Path(WORKSPACES_DIR) / safe_workspace_id).is_dir()
+            ),
+            "submissions": safe_submissions,
+        })
+    return {"attempts": attempts, "limit": limit}
+
+
+@app.get("/api/instructor/dashboard")
+def get_instructor_course_dashboard(
+    limit: int = Query(default=100, ge=1, le=200),
+    session: UserSession = Depends(require_instructor),
+) -> dict[str, Any]:
+    try:
+        result = get_instructor_dashboard(dict(session.identity), limit, _course_id())
+    except HistoryStoreError as exc:
+        logger.warning("Instructor dashboard lookup failed: %s", type(exc).__name__)
+        raise HTTPException(status_code=503, detail="Instructor dashboard is temporarily unavailable") from exc
+    rounds = []
+    for row in (result or {}).get("rounds", []):
+        participants = [
+            {
+                "student_name": participant.get("student_name"),
+                "status": participant.get("status"),
+                "last_activity": participant.get("last_activity"),
+                "hints_used": participant.get("hints_used", 0),
+                "submission_count": participant.get("submission_count", 0),
+                "reflection_saved": participant.get("reflection_saved", False),
+                "latest_score": participant.get("latest_score"),
+                "passed_tests": participant.get("passed_tests"),
+                "total_tests": participant.get("total_tests"),
+                "submission_outcome": participant.get("submission_outcome"),
+            }
+            for participant in row.get("participants", [])
+        ]
+        rounds.append({
+            "round_id": row.get("round_id"),
+            "repo_url": row.get("repo_url"),
+            "target_file": row.get("target_file"),
+            "status": row.get("status"),
+            "created_at": row.get("created_at"),
+            "opened_at": row.get("opened_at"),
+            "closed_at": row.get("closed_at"),
+            "quota_units_per_student": row.get("quota_units_per_student"),
+            "participants": participants,
+        })
+    return {"rounds": rounds}
+
+
+@app.post("/api/challenges/{workspace_id}/resume")
+def resume_challenge(
+    workspace_id: str,
+    request: Request,
+    session: UserSession = Depends(require_session),
+) -> dict[str, Any]:
+    _verify_origin(request)
+    try:
+        safe_workspace_id = str(UUID(workspace_id))
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise HTTPException(status_code=404, detail="Challenge attempt not found") from exc
+    workspace_root = Path(WORKSPACES_DIR).resolve()
+    workspace_path = (workspace_root / safe_workspace_id).resolve()
+    if workspace_path.parent != workspace_root or not workspace_path.is_dir():
+        raise HTTPException(status_code=404, detail="Challenge attempt is no longer available on this server")
+    progress_path = private_workspace_dir(workspace_path) / "progress.json"
+    try:
+        progress = json.loads(progress_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise HTTPException(status_code=404, detail="Challenge progress is unavailable") from exc
+    owner = progress.get("student") or {}
+    if owner.get("provider") != session.identity.get("provider") or owner.get("user_id") != session.identity.get("user_id"):
+        raise HTTPException(status_code=404, detail="Challenge attempt not found")
+    if progress.get("course_id", "local") != _course_id():
+        raise HTTPException(status_code=404, detail="Challenge attempt not found")
+    if progress.get("workspace_id") != safe_workspace_id or progress.get("status") != "in_progress":
+        raise HTTPException(status_code=409, detail="Only an unfinished attempt can be resumed")
+    with session.thread_lock:
+        if session.active_job_id:
+            raise HTTPException(status_code=409, detail="A challenge operation is already running")
+    workspace = ChallengeWorkspace(str(workspace_path))
+    for relative_path, content in (progress.get("files") or {}).items():
+        if not isinstance(relative_path, str) or not isinstance(content, str):
+            continue
+        try:
+            workspace.write_file(relative_path, content)
+        except (ValueError, FileNotFoundError):
+            continue
+    with session.thread_lock:
+        session.workspace_id = safe_workspace_id
+        session.workspace_path = str(workspace_path)
+        session.challenge_round_id = progress.get("round_id")
+        session.published_round = progress.get("published_round")
+        session.hints_used = int(progress.get("hints_used", 0))
+        session.submission_count = int(progress.get("submission_count", 0))
+        session.challenge_timer_minutes = int(progress.get("challenge_timer_minutes", 0))
+        session.timer_deadline = progress.get("timer_deadline")
+        session.submission_locked = False
+        session.last_submission_id = None
+        session.last_submission_result = None
+        session.reflection_saved = False
+        session.chat_history = list(progress.get("chat_history") or [])
+        session.chat_log = list(progress.get("chat_log") or [])
+        session.hint_log = list(progress.get("hint_log") or [])
+        session.confirmation_pending = bool(progress.get("confirmation_pending"))
+        session.pending_hint_result = progress.get("pending_hint_result")
+    _persist_challenge_progress(session)
+    return get_challenge(session)
+
+
+@app.get("/api/challenge/files")
+def list_challenge_files(session: UserSession = Depends(require_session)) -> dict[str, list[str]]:
+    return {"files": _workspace(session).list_python_files()}
+
+
+def _public_test_preview(value: Any, *, is_repr: bool, workspace: ChallengeWorkspace) -> str:
+    if is_repr:
+        from architect.challenge_deployer import _normalize_runtime_repr
+
+        value = _normalize_runtime_repr(str(value))
+        try:
+            value = ast.literal_eval(value)
+        except (ValueError, SyntaxError, TypeError):
+            pass
+        if isinstance(value, str):
+            try:
+                parsed = json.loads(value)
+            except json.JSONDecodeError:
+                pass
+            else:
+                value = json.dumps(parsed, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+    sensitive_paths = {str(workspace.workspace), str(workspace.workspace.resolve()), os.path.expanduser("~")}
+
+    def redact(item: Any) -> Any:
+        if isinstance(item, str):
+            for path in sorted((path for path in sensitive_paths if path and path != "."), key=len, reverse=True):
+                item = item.replace(path, "<local-path>")
+            return item
+        if isinstance(item, tuple):
+            return tuple(redact(child) for child in item)
+        if isinstance(item, list):
+            return [redact(child) for child in item]
+        if isinstance(item, dict):
+            return {redact(key): redact(child) for key, child in item.items()}
+        return item
+
+    rendered = repr(redact(value))
+    if len(rendered) > 120:
+        return rendered[:117] + "..."
+    return rendered
+
+
+@app.get("/api/challenge/public-tests")
+def get_public_test_source(session: UserSession = Depends(require_session)) -> dict[str, Any]:
+    workspace = _workspace(session)
+    tests = workspace.public_tests
+    lines = ["# Public challenge tests (read-only)", f"# Target: {workspace.target_file}", ""]
+    function_names = list(dict.fromkeys(
+        str(test.get("function_name") or (workspace.bug_func_names[0] if workspace.bug_func_names else workspace.bug_func_name or workspace.function_name))
+        for test in tests
+    ))
+    for index, test in enumerate(tests, 1):
+        function_name = str(test.get("function_name") or (function_names[0] if function_names else "target"))
+        raw_args = test.get("args", "()")
+        try:
+            args = ast.literal_eval(raw_args) if isinstance(raw_args, str) else raw_args
+        except (ValueError, SyntaxError, TypeError):
+            args = "<invalid test arguments>"
+        lines.append(f"# Test {index}: {function_name}(*{_public_test_preview(args, is_repr=False, workspace=workspace)})")
+        if "expected" in test or "correct_output" in test:
+            expected = test.get("expected", test.get("correct_output"))
+            lines.append(f"# Expected: {_public_test_preview(expected, is_repr=bool(test.get('expected_is_repr')), workspace=workspace)}")
+
+    return {"file_path": workspace.target_file, "source": "\n".join(lines), "functions": function_names, "total": len(tests)}
+
+
+@app.get("/api/challenge/files/{relative_path:path}")
+def read_challenge_file(relative_path: str, session: UserSession = Depends(require_session)) -> dict[str, str]:
+    try:
+        return {"path": relative_path, "content": _workspace(session).read_file(relative_path)}
+    except ValueError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@app.put("/api/challenge/files/{relative_path:path}")
+def write_challenge_file(
+    relative_path: str,
+    payload: FileWriteRequest,
+    request: Request,
+    session: UserSession = Depends(require_session),
+) -> dict[str, str]:
+    _verify_origin(request)
+    _ensure_submission_open(session)
+    operation_id = str(uuid4())
+    _reserve_session_operation(session, operation_id)
+    try:
+        _workspace(session).write_file(relative_path, payload.content)
+        _log_session_event(session, "file_saved")
+        _persist_challenge_progress(session, relative_path)
+    except ValueError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    finally:
+        _release_session_operation(session, operation_id)
+    return {"status": "saved", "path": relative_path, "storage_warning": session.progress_storage_warning}
+
+
+@app.post("/api/challenge/diff")
+def get_challenge_diff(
+    payload: DiffRequest,
+    request: Request,
+    session: UserSession = Depends(require_session),
+) -> dict[str, Any]:
+    workspace = _workspace(session)
+    if payload.file_path != workspace.target_file:
+        raise HTTPException(status_code=404, detail="Received-code snapshot is unavailable")
+    received_code = workspace.sabotaged_files.get(payload.file_path)
+    if received_code is None:
+        raise HTTPException(status_code=404, detail="Received-code snapshot is unavailable")
+    diff = "".join(difflib.unified_diff(
+        received_code.splitlines(keepends=True),
+        payload.code.splitlines(keepends=True),
+        fromfile=f"received/{payload.file_path}",
+        tofile=f"student/{payload.file_path}",
+        lineterm="",
+    ))
+    return {"diff": diff, "has_changes": bool(diff)}
+
+
+@app.post("/api/challenge/reset")
+def reset_challenge(request: Request, session: UserSession = Depends(require_session)) -> dict[str, str]:
+    _verify_origin(request)
+    _ensure_submission_open(session)
+    operation_id = str(uuid4())
+    _reserve_session_operation(session, operation_id)
+    try:
+        workspace = _workspace(session)
+        code = workspace.reset_target()
+        _log_session_event(session, "challenge_reset")
+        _persist_challenge_progress(session, workspace.target_file)
+        return {"status": "reset", "code": code, "path": workspace.target_file, "storage_warning": session.progress_storage_warning}
+    finally:
+        _release_session_operation(session, operation_id)
+
+
+@app.get("/api/challenge/dev-diagnosis")
+def get_dev_diagnosis(session: UserSession = Depends(require_instructor)) -> dict[str, Any]:
+    workspace = _workspace(session)
+    target_path = workspace.target_file
+    received_code = workspace.sabotaged_files.get(target_path) or workspace.sabotaged_code
+    fixed_code = expected_fixed_code(workspace)
+    if not fixed_code:
+        raise HTTPException(status_code=422, detail="Could not derive a focused fix for this challenge")
+    diff = "".join(difflib.unified_diff(
+        received_code.splitlines(keepends=True),
+        fixed_code.splitlines(keepends=True),
+        fromfile=f"buggy/{target_path}",
+        tofile=f"expected/{target_path}",
+        lineterm="",
+    ))
+    return {
+        "file_path": target_path,
+        "functions": workspace.bug_func_names,
+        "bug_description": workspace.bug_description,
+        "diff": diff,
+    }
+
+
+@app.post("/api/challenge/run-tests")
+async def run_challenge_tests(
+    payload: RunTestsRequest,
+    request: Request,
+    session: UserSession = Depends(require_session),
+) -> dict[str, Any]:
+    _verify_origin(request)
+    _ensure_submission_open(session)
+    operation_id = str(uuid4())
+    _reserve_session_operation(session, operation_id)
+    try:
+        workspace = _workspace(session)
+        if payload.code is not None:
+            workspace.write_file(payload.file_path, payload.code)
+        result = await asyncio.to_thread(run_tests, str(workspace.workspace))
+        _log_session_event(session, "public_tests_run", passed=int(result.get("passed", 0)), total=int(result.get("total", 0)))
+        await asyncio.to_thread(_persist_challenge_progress, session, payload.file_path, result)
+        result["storage_warning"] = session.progress_storage_warning
+        return result
+    except ValueError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    finally:
+        _release_session_operation(session, operation_id)
+
+
+@app.post("/api/challenge/hints")
+async def send_hint(
+    payload: HintRequest,
+    request: Request,
+    session: UserSession = Depends(require_session),
+) -> dict[str, Any]:
+    _verify_origin(request)
+    _ensure_submission_open(session)
+    message = payload.message.strip()
+    if not message:
+        raise HTTPException(status_code=422, detail="Message cannot be empty")
+    operation_id = str(uuid4())
+    _reserve_session_operation(session, operation_id)
+    try:
+        async with session.lock:
+            _log_session_event(session, "hint_requested", hints_used=session.hints_used)
+            courtesy = courtesy_response(message)
+            if courtesy is not None or session.hints_used >= MAX_HINTS or (session.confirmation_pending and not _is_affirmation(message)):
+                declined = _is_hint_decline(message)
+                response_text = (
+                    courtesy if courtesy is not None
+                    else f"You've reached the maximum of {MAX_HINTS} hints for this challenge."
+                    if session.hints_used >= MAX_HINTS
+                    else "Okay, I will not give a hint."
+                    if declined
+                    else "Please reply yes (or סבבה) to receive the hint, or no (לא) to cancel."
+                )
+                session.confirmation_pending = courtesy is None and not declined and session.hints_used < MAX_HINTS
+                if not session.confirmation_pending:
+                    session.pending_hint_result = None
+                session.chat_history.extend([
+                    {"role": "user", "content": message},
+                    {"role": "assistant", "content": response_text, "gave_hint": False},
+                ])
+                session.chat_log.append({
+                    "question": message,
+                    "response": response_text,
+                    "gave_hint": False,
+                    "hint_summary": "",
+                })
+                await asyncio.to_thread(_persist_challenge_progress, session)
+                return {
+                    "response": response_text,
+                    "gave_hint": False,
+                    "hints_used": session.hints_used,
+                    "penalty": PENALTY_TABLE[min(session.hints_used, len(PENALTY_TABLE) - 1)],
+                    "confirmation_pending": session.confirmation_pending,
+                    "chat_history": session.chat_log,
+                    "storage_warning": session.progress_storage_warning,
+                }
+
+            _require_model_key(session)
+            workspace = _workspace(session)
+            def generate_hint() -> dict[str, Any]:
+                with llm_api_key_context(session.api_key or _configured_llm_key() or None):
+                    return get_hint(
+                        user_message=message,
+                        history=session.chat_history,
+                        hints_used=session.hints_used,
+                        submission_attempts=session.submission_count,
+                        challenge_info=workspace.challenge_info(),
+                    )
+
+            confirmed = session.confirmation_pending and _is_affirmation(message)
+            if confirmed and session.pending_hint_result is not None:
+                result = session.pending_hint_result
+            else:
+                await run_in_threadpool(
+                    _reserve_session_llm_quota, session, operation_id, "chat", 1
+                )
+                result = await asyncio.to_thread(generate_hint)
+            session.pending_hint_result = None
+            if (result.get("gave_hint") or result.get("hint_summary")) and not confirmed:
+                session.pending_hint_result = dict(result)
+                next_penalty = PENALTY_TABLE[min(session.hints_used + 1, len(PENALTY_TABLE) - 1)]
+                result = {
+                    "response": f"This hint will bring your cumulative penalty to {next_penalty} points. Would you like to receive it? Reply yes or no.",
+                    "gave_hint": False,
+                    "hint_summary": "",
+                }
+            gave_hint = bool(result.get("gave_hint")) or (confirmed and bool(result.get("hint_summary")))
+            response_text = str(result.get("response", ""))
+            session.confirmation_pending = not gave_hint and _is_confirmation_question(response_text)
+            session.chat_history.extend([
+                {"role": "user", "content": message},
+                {"role": "assistant", "content": response_text, "gave_hint": gave_hint},
+            ])
+            chat_entry = {
+                "question": message,
+                "response": response_text,
+                "gave_hint": gave_hint,
+                "hint_summary": result.get("hint_summary", ""),
+            }
+            session.chat_log.append(chat_entry)
+            if gave_hint:
+                session.hints_used += 1
+                session.hint_log.append(chat_entry)
+                _log_session_event(session, "hint_given", hints_used=session.hints_used)
+            penalty = PENALTY_TABLE[min(session.hints_used, len(PENALTY_TABLE) - 1)]
+            await asyncio.to_thread(_persist_challenge_progress, session)
+            return {
+                "response": response_text,
+                "gave_hint": gave_hint,
+                "hints_used": session.hints_used,
+                "penalty": penalty,
+                "confirmation_pending": session.confirmation_pending,
+                "chat_history": session.chat_log,
+                "storage_warning": session.progress_storage_warning,
+            }
+    finally:
+        _release_session_operation(session, operation_id)
+
+
+def _persist_challenge_progress(
+    session: UserSession,
+    file_path: str | None = None,
+    test_result: dict[str, Any] | None = None,
+) -> None:
+    with session.thread_lock:
+        temp_path: str | None = None
+        try:
+            workspace = _workspace(session)
+            progress_path = ensure_private_workspace_dir(workspace.workspace) / "progress.json"
+            previous = json.loads(progress_path.read_text(encoding="utf-8")) if progress_path.exists() else {}
+            files = dict(previous.get("files", {}))
+            files[workspace.target_file] = workspace.read_file(workspace.target_file)
+            if file_path:
+                files[file_path] = workspace.read_file(file_path)
+            now = datetime.now(timezone.utc).isoformat()
+            progress = {
+                "workspace_id": workspace.workspace.name,
+                "course_id": _course_id(),
+                "started_at": previous.get("started_at", now),
+                "updated_at": now,
+                "round_id": session.challenge_round_id,
+                "published_round": session.published_round,
+                "status": "submitted" if session.submission_locked else "in_progress",
+                "student": {key: session.identity.get(key, "") for key in (
+                    "provider", "user_id", "username", "display_name",
+                )},
+                "challenge": {
+                    "repo_url": workspace.github_url,
+                    "target_file": workspace.target_file,
+                    "challenge_summary": workspace.challenge_summary,
+                    "received_code": workspace.sabotaged_files.get(workspace.target_file) or workspace.sabotaged_code,
+                    "original_code": workspace.original_code,
+                    "bug_func_names": workspace.bug_func_names,
+                    "bug_func_sources_list": workspace.bug_func_sources_list,
+                    "original_bug_func_sources_list": workspace.original_bug_func_sources_list,
+                    "refactoring_enabled": workspace.refactoring_enabled,
+                },
+                "files": files,
+                "hints_used": session.hints_used,
+                "chat_history": session.chat_history,
+                "chat_log": session.chat_log,
+                "hint_log": session.hint_log,
+                "confirmation_pending": session.confirmation_pending,
+                "pending_hint_result": session.pending_hint_result,
+                "timer_deadline": session.timer_deadline,
+                "challenge_timer_minutes": session.challenge_timer_minutes,
+                "submission_count": session.submission_count,
+                "last_submission_result": session.last_submission_result,
+                "reflection_saved": session.reflection_saved,
+                "last_public_test_result": test_result if test_result is not None else previous.get("last_public_test_result"),
+            }
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=progress_path.parent,
+                prefix=".progress-", suffix=".tmp", delete=False,
+            ) as output:
+                temp_path = output.name
+                json.dump(progress, output, ensure_ascii=False)
+                output.flush()
+                os.fsync(output.fileno())
+            os.chmod(temp_path, 0o600)
+            os.replace(temp_path, progress_path)
+            temp_path = None
+            ok, reason = upload_challenge_progress_to_supabase(progress)
+            _update_record(progress_path, {"cloud": {"supabase": {
+                "status": "success" if ok else "failed", "error": reason,
+            }}})
+            session.progress_storage_warning = "" if ok else "Progress is saved locally, but Supabase sync failed."
+            if not ok:
+                logger.warning("Challenge progress cloud sync failed: %s", reason)
+        except (OSError, ValueError, TypeError) as exc:
+            logger.warning("Challenge progress checkpoint failed: %s", type(exc).__name__)
+            session.progress_storage_warning = "Could not save the challenge progress checkpoint."
+        finally:
+            if temp_path and os.path.exists(temp_path):
+                os.unlink(temp_path)
+
+
+def _save_local_record(workspace: ChallengeWorkspace, record: dict[str, Any]) -> Path:
+    folder = workspace.workspace / "submissions"
+    folder.mkdir(exist_ok=True)
+    file_path = folder / f"{record['submission_id']}.json"
+    file_path.write_text(json.dumps(record, indent=2, ensure_ascii=False), encoding="utf-8")
+    return file_path
+
+
+def _update_record(file_path: Path, updates: dict[str, Any]) -> None:
+    temp_path: str | None = None
+    with _RECORD_UPDATE_LOCK:
+        if not file_path.is_file():
+            return
+        record = json.loads(file_path.read_text(encoding="utf-8"))
+        for key, value in updates.items():
+            if isinstance(value, dict) and isinstance(record.get(key), dict):
+                record[key].update(value)
+            else:
+                record[key] = value
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=file_path.parent,
+                prefix=f".{file_path.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as output:
+                json.dump(record, output, indent=2, ensure_ascii=False)
+                output.flush()
+                os.fsync(output.fileno())
+                temp_path = output.name
+            os.replace(temp_path, file_path)
+        finally:
+            if temp_path and os.path.exists(temp_path):
+                os.unlink(temp_path)
+
+
+def _background_sheets_upload(record: dict[str, Any], result: dict[str, Any], file_path: Path) -> None:
+    if not os.getenv("GOOGLE_SHEET_ID"):
+        return
+    try:
+        from google_sheets_logger import log_to_google_sheets
+        success = log_to_google_sheets(
+            student_name=record["student"]["name"],
+            repo_url=record["challenge"]["repo_url"],
+            hints_used=record["submission"]["hints_used"],
+            score=result["total_score"],
+            total_tests=result["total_tests"],
+            passed_tests=result["passed"],
+            all_passed=result["all_passed"],
+            chat_history=record["submission"]["chat_history"],
+            submission_record=record,
+        )
+        _update_record(file_path, {"cloud": {"google_sheets": {"status": "success" if success else "failed", "error": ""}}})
+    except Exception as exc:
+        logger.warning("Google Sheets upload failed: %s", type(exc).__name__)
+        _update_record(file_path, {"cloud": {"google_sheets": {"status": "failed", "error": type(exc).__name__}}})
+
+
+def _write_score_review_sidecar(path: Path, review: dict[str, Any]) -> None:
+    temporary_path: str | None = None
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with _RECORD_UPDATE_LOCK:
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=path.parent,
+                prefix=f".{path.name}.", suffix=".tmp", delete=False,
+            ) as output:
+                json.dump(review, output, ensure_ascii=False)
+                output.flush()
+                os.fsync(output.fileno())
+                temporary_path = output.name
+            os.replace(temporary_path, path)
+        finally:
+            if temporary_path and os.path.exists(temporary_path):
+                os.unlink(temporary_path)
+
+
+def _run_score_review_job(
+    job_id: str,
+    session_id: str,
+    submission_id: str,
+    record_path: Path,
+    review_path: Path,
+    identity: dict[str, str],
+    round_id: str | None,
+    captured_api_key: str | None,
+) -> None:
+    job: ChallengeJob | None = app.state.jobs.get(job_id)
+    session: UserSession | None = app.state.sessions.get(session_id)
+    if job is None or session is None:
+        return
+    job.status = "running"
+    try:
+        record = json.loads(record_path.read_text(encoding="utf-8"))
+        with llm_api_key_context(captured_api_key):
+            result = review_submission_record(record)
+        if result.get("score") is None:
+            raise RuntimeError("advisory_provider_error")
+        review = {
+            "submission_id": submission_id,
+            "status": "completed",
+            "llm_score": int(result["score"]),
+            "explanation": str(result.get("explanation", ""))[:12000],
+        }
+        if round_id:
+            completed = complete_submission_score_review(
+                submission_id, identity, review["llm_score"], review["explanation"]
+            )
+            if not completed.get("completed"):
+                raise LLMQuotaStoreError("Could not persist the score review")
+        else:
+            _write_score_review_sidecar(review_path, review)
+        with session.thread_lock:
+            if session.last_submission_id == submission_id and session.last_submission_result is not None:
+                session.last_submission_result.update({
+                    "llm_score": review["llm_score"],
+                    "explanation": review["explanation"],
+                    "llm_review_status": "completed",
+                })
+        job.result = review
+        job.status = "completed"
+    except Exception as exc:
+        error_code = type(exc).__name__
+        if round_id:
+            try:
+                fail_submission_score_review(submission_id, identity, error_code)
+            except LLMQuotaStoreError as store_exc:
+                logger.warning("Score review failure state could not be saved: %s", type(store_exc).__name__)
+        else:
+            _write_score_review_sidecar(review_path, {
+                "submission_id": submission_id,
+                "status": "failed",
+                "error_code": error_code,
+            })
+        with session.thread_lock:
+            if session.last_submission_id == submission_id and session.last_submission_result is not None:
+                session.last_submission_result["llm_review_status"] = "failed"
+        job.error = "Advisory review failed after quota was reserved. It will not be retried or charged again."
+        job.status = "failed"
+    finally:
+        with session.thread_lock:
+            if session.active_job_id == job_id:
+                session.active_job_id = None
+
+
+def _run_submission_job(
+    job_id: str,
+    session_id: str,
+    workspace_path: str,
+    file_path: str,
+    submitted_code: str,
+    hints_used: int,
+    chat_history: list[dict[str, Any]],
+    hint_history: list[dict[str, Any]],
+    self_assessment: dict[str, Any],
+    captured_api_key: str | None = None,
+) -> None:
+    job: ChallengeJob | None = app.state.jobs.get(job_id)
+    session: UserSession | None = app.state.sessions.get(session_id)
+    if job is None or session is None:
+        return
+    job.status = "running"
+    try:
+        workspace = ChallengeWorkspace(workspace_path)
+        def evaluate() -> dict[str, Any]:
+            with llm_api_key_context(captured_api_key):
+                return evaluate_submission(
+                    workspace_path=str(workspace.workspace),
+                    student_code=submitted_code,
+                    original_code=workspace.original_code,
+                    bug_func_name=workspace.bug_func_name,
+                    hints_used=hints_used,
+                    sabotaged_code=workspace.sabotaged_code,
+                    target_file=str(workspace.target_path),
+                    bug_func_names=workspace.bug_func_names,
+                    include_llm_review=False,
+                )
+
+        result = evaluate()
+        with session.thread_lock:
+            attempt = session.submission_count + 1
+        record = build_submission_record(
+            workspace=workspace,
+            identity=dict(session.identity),
+            submitted_code=submitted_code,
+            result=result,
+            hints_used=hints_used,
+            chat_history=chat_history,
+            hint_history=hint_history,
+            attempt_number=attempt,
+            self_assessment=self_assessment,
+            round_id=session.challenge_round_id,
+            course_id=_course_id(),
+        )
+        local_path = _save_local_record(workspace, record)
+        _append_workspace_event_best_effort(
+            workspace.workspace,
+            "submission_completed",
+            submission_id=record["submission_id"],
+            attempt_number=attempt,
+        )
+        supabase_ok, supabase_error = upload_submission_to_supabase(record)
+        record["cloud"]["supabase"] = {
+            "status": "success" if supabase_ok else "failed",
+            "error": supabase_error,
+        }
+        _update_record(local_path, {"cloud": record["cloud"]})
+        expected_diff = _focused_expected_diff(workspace, submitted_code)
+        with session.thread_lock:
+            session.submission_count = attempt
+        app.state.executor.submit(_background_sheets_upload, record, result, local_path)
+        job.result = {
+            "submission_id": record["submission_id"],
+            "score": result["total_score"],
+            "test_score": result.get("test_score", result["total_score"]),
+            "llm_score": result["llm_score"],
+            "llm_review_status": "not_requested",
+            "hint_penalty": result["hint_penalty"],
+            "hint_history": hint_history,
+            "passed": result["passed"],
+            "total_tests": result["total_tests"],
+            "public_passed": result["public_passed"],
+            "public_total": result["public_total"],
+            "secret_passed": result["secret_passed"],
+            "secret_total": result["secret_total"],
+            "all_passed": result["all_passed"],
+            "tests": [test for test in result["per_test_after"] if test["num"] <= result["public_total"]],
+            "public_output": result["public_output"],
+            "explanation": result["llm_explanation"],
+            "submission_outcome": record["scoring"]["submission_outcome"],
+            "expected_diff": expected_diff,
+            "supabase_saved": supabase_ok,
+            "storage_warning": "" if supabase_ok else "Submission is saved locally, but Supabase upload failed.",
+            "submission_count": attempt,
+        }
+        with session.thread_lock:
+            session.submitted_at = record["submission"]["submitted_at"]
+            session.submission_locked = True
+            session.last_submission_id = record["submission_id"]
+            session.last_submission_result = job.result
+            session.reflection_saved = False
+        _persist_challenge_progress(session)
+        if session.progress_storage_warning:
+            job.result["storage_warning"] = " ".join(filter(None, (
+                job.result["storage_warning"], session.progress_storage_warning,
+            )))
+        job.status = "completed"
+    except Exception as exc:
+        logger.exception("Submission job %s failed", job_id)
+        job.error = f"Submission failed ({type(exc).__name__}). Check the server logs and try again."
+        job.status = "failed"
+    finally:
+        with session.thread_lock:
+            if session.active_job_id == job_id:
+                session.active_job_id = None
+
+
+@app.post("/api/submissions/{submission_id}/score-review", response_model=None)
+def request_submission_score_review(
+    submission_id: str,
+    request: Request,
+    session: UserSession = Depends(require_session),
+) -> Response | dict[str, Any]:
+    _verify_origin(request)
+    _require_model_key(session)
+    with session.thread_lock:
+        if not session.submission_locked or session.last_submission_id != submission_id:
+            raise HTTPException(status_code=404, detail="Submission not found")
+        if session.active_job_id:
+            raise HTTPException(status_code=409, detail="A challenge operation is already running")
+        job_id = str(uuid4())
+        session.active_job_id = job_id
+        captured_api_key = session.api_key or _configured_llm_key() or None
+
+    workspace = _workspace(session)
+    record_path = workspace.workspace / "submissions" / f"{submission_id}.json"
+    review_path = record_path.with_name(f"{submission_id}.advisory.json")
+    try:
+        if not record_path.is_file():
+            raise HTTPException(status_code=404, detail="Submission record not found")
+        record = json.loads(record_path.read_text(encoding="utf-8"))
+        submitted = record.get("submission", {})
+        bug_names = submitted.get("bug_function_names") or []
+        changed_names = set(submitted.get("changed_function_names") or [])
+        if bug_names and not changed_names.intersection(bug_names):
+            result = {
+                "status": "not_applicable",
+                "llm_score": 0,
+                "explanation": "No injected bug function was changed, so no LLM review is needed.",
+            }
+            with session.thread_lock:
+                if session.last_submission_result is not None:
+                    session.last_submission_result.update({
+                        "llm_score": result["llm_score"],
+                        "explanation": result["explanation"],
+                        "llm_review_status": result["status"],
+                    })
+            _clear_active_job(session, job_id)
+            return result
+
+        round_id = session.challenge_round_id
+        if round_id:
+            try:
+                claim = claim_submission_score_review(submission_id, dict(session.identity), str(uuid4()))
+            except LLMQuotaStoreError as exc:
+                logger.warning("Score review quota claim failed: %s", type(exc).__name__)
+                raise HTTPException(status_code=503, detail="Round usage limit is temporarily unavailable; no review was started") from exc
+            if not claim.get("claimed"):
+                status = claim.get("status")
+                if status == "completed":
+                    result = {
+                        "status": "completed",
+                        "llm_score": claim.get("llm_score"),
+                        "explanation": claim.get("explanation", ""),
+                    }
+                    with session.thread_lock:
+                        if session.last_submission_result is not None:
+                            session.last_submission_result.update({
+                                "llm_score": result["llm_score"],
+                                "explanation": result["explanation"],
+                                "llm_review_status": "completed",
+                            })
+                    _clear_active_job(session, job_id)
+                    return result
+                if status == "failed":
+                    _clear_active_job(session, job_id)
+                    return {"status": "failed", "error": "This advisory review already failed and will not be charged again."}
+                if status == "processing":
+                    _clear_active_job(session, job_id)
+                    return {"status": "processing"}
+                reason = claim.get("reason")
+                if reason == "quota_exhausted":
+                    raise HTTPException(status_code=429, detail=f"Round LLM usage limit reached ({claim.get('units_used', 0)}/{claim.get('units_limit', 0)} units).")
+                if reason == "round_unavailable":
+                    raise HTTPException(status_code=410, detail="This challenge round is closed or unavailable for LLM reviews")
+                if reason == "submission_not_found":
+                    raise HTTPException(status_code=404, detail="Submission not found")
+                raise HTTPException(status_code=409, detail="This score review was already claimed")
+        else:
+            with _RECORD_UPDATE_LOCK:
+                if review_path.is_file():
+                    prior = json.loads(review_path.read_text(encoding="utf-8"))
+                    if prior.get("status") == "completed":
+                        _clear_active_job(session, job_id)
+                        return prior
+                    if prior.get("status") == "failed":
+                        _clear_active_job(session, job_id)
+                        return {"status": "failed", "error": "This advisory review already failed and will not be retried."}
+                    if prior.get("status") == "processing":
+                        _clear_active_job(session, job_id)
+                        return {"status": "processing"}
+                _write_score_review_sidecar(review_path, {
+                    "submission_id": submission_id, "status": "processing", "units": 0,
+                })
+
+        job = ChallengeJob(job_id=job_id, owner_session_id=session.session_id, kind="score_review")
+        request.app.state.jobs[job_id] = job
+        request.app.state.executor.submit(
+            _run_score_review_job,
+            job_id,
+            session.session_id,
+            submission_id,
+            record_path,
+            review_path,
+            dict(session.identity),
+            round_id,
+            captured_api_key,
+        )
+        return JSONResponse({"job_id": job_id, "kind": "score_review", "status": "queued"}, status_code=202)
+    except HTTPException:
+        with session.thread_lock:
+            if session.active_job_id == job_id:
+                session.active_job_id = None
+        raise
+    except (OSError, ValueError, TypeError) as exc:
+        with session.thread_lock:
+            if session.active_job_id == job_id:
+                session.active_job_id = None
+        raise HTTPException(status_code=500, detail="Could not start the advisory review") from exc
+
+
+@app.post("/api/challenge/submit", status_code=202)
+def submit_challenge(
+    payload: SubmitRequest,
+    request: Request,
+    session: UserSession = Depends(require_session),
+) -> dict[str, str]:
+    _verify_origin(request)
+    _ensure_challenge_time_remaining(session)
+    _ensure_submission_open(session)
+    workspace = _workspace(session)
+    if payload.file_path != workspace.target_file:
+        raise HTTPException(status_code=422, detail="Submit the challenge target file")
+    with session.thread_lock:
+        if session.active_job_id:
+            raise HTTPException(status_code=409, detail="A challenge operation is already running")
+        job_id = str(uuid4())
+        session.active_job_id = job_id
+        captured_api_key = session.api_key or _configured_llm_key() or None
+    try:
+        workspace.write_file(payload.file_path, payload.code)
+        submitted_code = workspace.read_file(workspace.target_file)
+    except ValueError as exc:
+        _release_session_operation(session, job_id)
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except FileNotFoundError as exc:
+        _release_session_operation(session, job_id)
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    with session.thread_lock:
+        job = ChallengeJob(job_id=job_id, owner_session_id=session.session_id, kind="submission")
+        request.app.state.jobs[job_id] = job
+        snapshot = (
+            list(session.chat_log),
+            list(session.hint_log),
+            session.hints_used,
+        )
+        self_assessment = payload.self_assessment.model_dump()
+    _log_session_event(session, "submission_received", hints_used=snapshot[2])
+    _persist_challenge_progress(session, payload.file_path)
+    try:
+        request.app.state.executor.submit(
+            _run_submission_job,
+            job_id,
+            session.session_id,
+            session.workspace_path,
+            payload.file_path,
+            submitted_code,
+            snapshot[2],
+            snapshot[0],
+            snapshot[1],
+            self_assessment,
+            captured_api_key,
+        )
+    except Exception:
+        _release_session_operation(session, job_id)
+        request.app.state.jobs.pop(job_id, None)
+        raise
+    return {"job_id": job_id, "status": job.status}
+
+
+@app.post("/api/submissions/{submission_id}/reflection")
+def save_submission_reflection(
+    submission_id: str,
+    payload: ReflectionRequest,
+    request: Request,
+    session: UserSession = Depends(require_session),
+) -> dict[str, str]:
+    _verify_origin(request)
+    with session.thread_lock:
+        if not session.submission_locked or submission_id != session.last_submission_id:
+            raise HTTPException(status_code=404, detail="Submission not found")
+        workspace = _workspace(session)
+        record_path = workspace.workspace / "submissions" / f"{submission_id}.json"
+        try:
+            record = json.loads(record_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise HTTPException(status_code=404, detail="Submission not found") from exc
+        if record.get("student", {}).get("provider_user_id") != session.identity.get("user_id"):
+            raise HTTPException(status_code=404, detail="Submission not found")
+        if record.get("submission", {}).get("post_submit_reflection") is not None:
+            raise HTTPException(status_code=409, detail="Reflection has already been submitted")
+
+        submitted_at = datetime.now().astimezone().isoformat()
+        _update_record(record_path, {"submission": {
+            "post_submit_reflection": payload.model_dump(),
+            "reflection_submitted_at": submitted_at,
+        }})
+        session.reflection_saved = True
+        record.setdefault("submission", {}).update({
+            "post_submit_reflection": payload.model_dump(),
+            "reflection_submitted_at": submitted_at,
+        })
+    supabase_ok, supabase_error = upload_submission_to_supabase(record)
+    _update_record(record_path, {"cloud": {"supabase": {
+        "status": "success" if supabase_ok else "failed",
+        "error": supabase_error,
+    }}})
+    _log_session_event(session, "reflection_saved", submission_id=submission_id)
+    _persist_challenge_progress(session)
+    return {"status": "saved"}
+
+
+if _FRONTEND_DIST.is_dir():
+    @app.get("/", include_in_schema=False)
+    def index() -> Response:
+        return FileResponse(_FRONTEND_DIST / "index.html")
+
+    @app.get("/{path:path}", include_in_schema=False)
+    def spa_fallback(path: str) -> Response:
+        if path.startswith(("api/", "auth/")):
+            raise HTTPException(status_code=404, detail="Not found")
+        return FileResponse(_FRONTEND_DIST / "index.html")
+else:
+    @app.get("/", include_in_schema=False)
+    def index_placeholder() -> dict[str, str]:
+        return {"status": "api-ready", "frontend": "Build frontend with npm run build"}

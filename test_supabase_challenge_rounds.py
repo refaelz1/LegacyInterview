@@ -1,0 +1,143 @@
+import json
+import os
+import unittest
+from unittest.mock import patch
+from urllib.request import Request
+from uuid import uuid4
+
+import supabase_challenge_rounds as rounds
+
+
+class FakeResponse:
+    def __init__(self, body=b""):
+        self.body = body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        return None
+
+    def read(self):
+        return self.body
+
+
+class SupabaseChallengeRoundTests(unittest.TestCase):
+    def setUp(self):
+        self.env = patch.dict(os.environ, {
+            "SUPABASE_URL": "https://project.example.supabase.co",
+            "SUPABASE_SECRET_KEY": "sb_secret_test-only",
+        }, clear=False)
+        self.env.start()
+        self.addCleanup(self.env.stop)
+
+    def test_publish_uploads_private_bundle_and_metadata(self):
+        round_id = str(uuid4())
+        manifest = {
+            "round_id": round_id,
+            "github_url": "https://github.com/acme/demo",
+            "target_file": "src/main.py",
+            "artifact_hash": "a" * 64,
+            "tests_hash": "b" * 64,
+            "timer_minutes": 30,
+            "quota_units_per_student": 35,
+        }
+        with patch.object(rounds, "urlopen", side_effect=[FakeResponse(), FakeResponse()]) as open_url:
+            rounds.save_challenge_round(manifest, b"zip-bundle", "huggingface:teacher-1")
+
+        self.assertEqual(open_url.call_count, 2)
+        upload_request = open_url.call_args_list[0].args[0]
+        metadata_request = open_url.call_args_list[1].args[0]
+        self.assertIsInstance(upload_request, Request)
+        self.assertIn(f"{round_id}.zip", upload_request.full_url)
+        self.assertEqual(upload_request.data, b"zip-bundle")
+        row = json.loads(metadata_request.data)
+        self.assertEqual(row["round_id"], round_id)
+        self.assertEqual(row["artifact_hash"], "a" * 64)
+        self.assertEqual(row["storage_path"], f"rounds/{round_id}.zip")
+        self.assertEqual(row["status"], "prepared")
+        self.assertEqual(row["published_by"], "huggingface:teacher-1")
+        self.assertEqual(row["course_id"], "local")
+        self.assertEqual(row["quota_units_per_student"], 35)
+        self.assertNotIn("secret_tests", row)
+
+    def test_publish_rejects_invalid_quota_before_network_access(self):
+        manifest = {
+            "round_id": str(uuid4()),
+            "github_url": "https://github.com/acme/demo",
+            "target_file": "main.py",
+            "artifact_hash": "a" * 64,
+            "tests_hash": "b" * 64,
+            "quota_units_per_student": 101,
+        }
+        with patch.object(rounds, "urlopen") as send:
+            with self.assertRaises(rounds.ChallengeRoundStoreError):
+                rounds.save_challenge_round(manifest, b"zip-bundle")
+        send.assert_not_called()
+
+    def test_round_transitions_and_admission_use_server_only_rpcs(self):
+        round_id = str(uuid4())
+        responses = [
+            FakeResponse(b'{"updated":true,"status":"open"}'),
+            FakeResponse(b'{"updated":true,"status":"closed"}'),
+            FakeResponse(b'{"admitted":false,"reason":"round_not_open","status":"closed"}'),
+        ]
+        with patch.object(rounds, "urlopen", side_effect=responses) as send:
+            opened = rounds.transition_challenge_round(round_id, "huggingface:teacher-1", "open", "course-1")
+            closed = rounds.transition_challenge_round(round_id, "huggingface:teacher-1", "close", "course-1")
+            admission = rounds.admit_challenge_round(round_id, "course-1")
+
+        self.assertEqual(opened["status"], "open")
+        self.assertEqual(closed["status"], "closed")
+        self.assertFalse(admission["admitted"])
+        self.assertIn("/rpc/transition_challenge_round", send.call_args_list[1].args[0].full_url)
+        self.assertIn("/rpc/admit_challenge_round", send.call_args_list[2].args[0].full_url)
+        self.assertEqual(json.loads(send.call_args_list[0].args[0].data)["p_actor"], "huggingface:teacher-1")
+        self.assertEqual(json.loads(send.call_args_list[0].args[0].data)["p_course_id"], "course-1")
+        self.assertEqual(json.loads(send.call_args_list[2].args[0].data)["p_course_id"], "course-1")
+
+    def test_round_transition_preserves_non_publisher_denial(self):
+        round_id = str(uuid4())
+        with patch.object(rounds, "urlopen", return_value=FakeResponse(
+            b'{"updated":false,"reason":"not_publisher"}'
+        )):
+            result = rounds.transition_challenge_round(round_id, "google:other-teacher", "open", "course-1")
+
+        self.assertEqual(result, {"updated": False, "reason": "not_publisher"})
+
+    def test_load_fetches_metadata_then_private_bundle(self):
+        round_id = str(uuid4())
+        row = [{
+            "round_id": round_id,
+            "repo_url": "https://github.com/acme/demo",
+            "target_file": "src/main.py",
+            "artifact_hash": "a" * 64,
+            "tests_hash": "b" * 64,
+            "timer_minutes": 15,
+            "storage_path": f"rounds/{round_id}.zip",
+        }]
+        with patch.object(rounds, "urlopen", side_effect=[
+            FakeResponse(json.dumps(row).encode("utf-8")),
+            FakeResponse(b"zip-bundle"),
+        ]) as open_url:
+            loaded = rounds.load_challenge_round(round_id)
+
+        manifest, archive = loaded
+        self.assertEqual(archive, b"zip-bundle")
+        self.assertEqual(manifest["round_id"], round_id)
+        self.assertEqual(manifest["github_url"], row[0]["repo_url"])
+        self.assertEqual(open_url.call_count, 2)
+
+    def test_missing_database_row_returns_none(self):
+        with patch.object(rounds, "urlopen", return_value=FakeResponse(b"[]")):
+            self.assertIsNone(rounds.load_challenge_round(str(uuid4())))
+
+    def test_invalid_round_id_is_rejected_before_network_access(self):
+        with patch.object(rounds, "urlopen") as open_url:
+            with self.assertRaises(rounds.ChallengeRoundStoreError):
+                rounds.load_challenge_round("not-a-uuid")
+        open_url.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

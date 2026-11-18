@@ -1,0 +1,368 @@
+import ast
+import json
+import pytest
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+from architect.challenge_deployer import _format_test_args
+from llm_config import LLMQuotaExceededError, llm_quota_error_message
+@pytest.mark.parametrize("code", ["insufficient_quota", "credit_balance_exhausted"])
+def test_candidate_picker_stops_on_exhausted_credits_without_exposing_provider_details(code):
+    class ProviderError(Exception):
+        body = {"error": {"code": code, "type": "insufficient_quota"}}
+
+    model = Mock()
+    model.invoke.side_effect = ProviderError("private-provider-details")
+    source = "def total(values):\n    result = 0\n    for value in values:\n        if value > 0:\n            result += value\n    return result\n"
+    with pytest.raises(LLMQuotaExceededError, match="credit balance is exhausted") as caught:
+        _pick_simple_functions(source, 1, model)
+    assert "private-provider-details" not in str(caught.value)
+    model.invoke.assert_called_once()
+
+
+def test_temporary_rate_limit_is_not_reported_as_empty_credit_balance():
+    class ProviderError(Exception):
+        body = {"code": "rate_limit_exceeded", "type": "requests"}
+
+    assert llm_quota_error_message(ProviderError("HTTP 429: too many requests")) is None
+from architect.saboteur import (
+    _has_only_case_changes,
+    _has_only_return_value_changes,
+    _has_revealing_comment,
+    _generate_tests_for_function,
+    _inject_bug_into_function,
+    _is_supported_test_args,
+    _pick_simple_functions,
+    _meets_bug_detection_threshold,
+    _sabotage_one_helper,
+    _stable_result_repr,
+    _try_exec,
+    inflate_hierarchy,
+    saboteur_init,
+    verify_sabotage,
+)
+
+
+def test_candidate_with_too_few_runnable_tests_is_skipped_before_injection():
+    test_cases = [{"args": f"({index}, {index + 1})"} for index in range(5)]
+    test_cases.append({"args": "(1,)"})
+    results = {case["args"]: (True, "3") for case in test_cases[:5]}
+    results[test_cases[-1]["args"]] = (False, "ERROR:TypeError: missing argument")
+
+    with patch("architect.saboteur._generate_tests_for_function", return_value={"test_cases": test_cases}), patch(
+        "architect.saboteur._execute_tests_on_source", return_value=results
+    ), patch("architect.saboteur._inject_bug_into_function") as inject_bug:
+        result = _sabotage_one_helper(
+            bug_func_name="add",
+            current_source="def add(left, right):\n    return left + right\n",
+            surface_func_name="add",
+            surface_source="",
+            instructions="",
+            llm=object(),
+            indirect_mode=False,
+        )
+
+    assert result == (None, None)
+    inject_bug.assert_not_called()
+
+
+def test_hierarchy_inflation_skips_function_with_default_parameters():
+    source = "def clamp(value, minimum=0):\n    return max(value, minimum)\n"
+    tests = {"clamp": [{"args": "(-1,)"}]}
+    state = {
+        "sabotaged_code": source,
+        "target_file": "sample.py",
+        "nesting_level": 2,
+        "sabotaged_functions": ["clamp"],
+        "bug_specific_tests": tests,
+        "all_bug_data": [{"function_name": "clamp"}],
+        "bug_func_names": ["clamp"],
+        "bug_func_sources_list": [source],
+        "original_bug_func_sources_list": [source],
+        "original_code": source,
+    }
+
+    result = inflate_hierarchy(state)
+
+    assert result["sabotaged_code"] == source
+    assert result["function_name"] == "clamp"
+    assert result["bug_specific_tests"] == tests
+
+
+def test_function_execution_does_not_run_repository_main_block():
+    source = (
+        "def target():\n    return 42\n\n"
+        "if __name__ == '__main__':\n"
+        "    raise RuntimeError('interactive entry point must not run')\n"
+    )
+
+    succeeded, result = _try_exec(source, "target", "()")
+
+    assert succeeded
+    assert result == "42"
+
+
+def test_function_execution_survives_exception_with_broken_string_method():
+    source = (
+        "class BrokenMessageError(Exception):\n"
+        "    def __str__(self):\n"
+        "        raise RuntimeError('cannot format exception')\n\n"
+        "def target():\n"
+        "    raise BrokenMessageError()\n"
+    )
+
+    succeeded, result = _try_exec(source, "target", "()")
+
+    assert not succeeded
+    assert result == "ERROR:BrokenMessageError: <exception message unavailable>"
+
+
+def test_function_execution_normalizes_process_specific_object_addresses():
+    source = "def target():\n    return object()\n"
+
+    first_success, first_result = _try_exec(source, "target", "()")
+    second_success, second_result = _try_exec(source, "target", "()")
+
+    assert first_success and second_success
+    assert first_result == second_result == "<object object at 0x<address>>"
+
+
+def test_function_execution_uses_package_relative_sentinel_imports():
+    import tempfile
+    from pathlib import Path
+
+    with tempfile.TemporaryDirectory() as root:
+        package = Path(root) / "samplepkg"
+        package.mkdir()
+        (package / "__init__.py").write_text("", encoding="utf-8")
+        (package / "typeutils.py").write_text(
+            "def make_sentinel(name):\n"
+            "    class Sentinel:\n"
+            "        def __repr__(self): return name\n"
+            "    return Sentinel()\n",
+            encoding="utf-8",
+        )
+        source = (
+            "try:\n"
+            "    from .typeutils import make_sentinel\n"
+            "    _MARK = make_sentinel('_KWARG_MARK')\n"
+            "except ImportError:\n"
+            "    _MARK = object()\n"
+            "def target(): return _MARK\n"
+        )
+        module_path = package / "cacheutils.py"
+
+        succeeded, result = _try_exec(source, "target", "()", str(module_path))
+
+    assert succeeded
+    assert result == "_KWARG_MARK"
+
+
+def test_candidate_picker_skips_zero_argument_entry_points():
+    source = (
+        "def main():\n"
+        "    value = 0\n"
+        "    if value == 0:\n"
+        "        value = 1\n"
+        "    value += 2\n"
+        "    return value\n"
+    )
+
+    assert _pick_simple_functions(source, 1, llm=object()) == []
+
+
+def test_sabotage_validator_rejects_case_only_ast_changes():
+    original = 'def normalize(value):\n    return value == "ready"\n'
+    case_only = 'def normalize(Value):\n    return Value == "READY"\n'
+    meaningful = 'def normalize(value):\n    return value != "ready"\n'
+
+    assert _has_only_case_changes(original, case_only)
+    assert not _has_only_case_changes(original, meaningful)
+
+
+def test_sabotage_validator_distinguishes_return_only_from_intermediate_changes():
+    original = "def normalize(value):\n    cleaned = value.strip()\n    return cleaned\n"
+    return_only = "def normalize(value):\n    cleaned = value.strip()\n    return cleaned.lower()\n"
+    intermediate = "def normalize(value):\n    cleaned = value.strip().lower()\n    return cleaned\n"
+
+    assert _has_only_return_value_changes(original, return_only)
+    assert not _has_only_return_value_changes(original, intermediate)
+
+
+def test_sabotage_validator_rejects_revealing_inline_comment_on_bug_line():
+    original = "def configure(gs):\n    gs['port'] = 8000\n    return gs\n"
+    injected = "def configure(gs):\n    gs['port'] = None  # Bug injected: Always set port to None\n    return gs\n"
+
+    assert _has_revealing_comment(original, injected)
+
+
+def test_sabotage_validator_rejects_any_new_inline_comment_on_changed_line():
+    original = "def configure(gs):\n    gs['port'] = 8000\n    return gs\n"
+    injected = "def configure(gs):\n    gs['port'] = None  # Preserve the expected default\n    return gs\n"
+
+    assert _has_revealing_comment(original, injected)
+
+
+def test_sabotage_validator_allows_unrevealing_standalone_comment_elsewhere():
+    original = "def configure(gs):\n    value = 8000\n    gs['port'] = value\n    return gs\n"
+    injected = (
+        "def configure(gs):\n"
+        "    # Keep configuration values easy to inspect.\n"
+        "    value = 8000\n"
+        "    gs['port'] = None\n"
+        "    return gs\n"
+    )
+
+    assert not _has_revealing_comment(original, injected)
+
+
+def test_injector_retries_return_only_candidate_when_internal_change_is_preferred():
+    original = "def normalize(value):\n    cleaned = value.strip()\n    return cleaned\n"
+    return_only = "def normalize(value):\n    cleaned = value.strip()\n    return cleaned.lower()\n"
+    intermediate = "def normalize(value):\n    cleaned = value.strip().lower()\n    return cleaned\n"
+    responses = [
+        SimpleNamespace(content=json.dumps({"sabotaged_function_code": return_only, "bug_description": "Changes returned casing."})),
+        SimpleNamespace(content=json.dumps({"sabotaged_function_code": intermediate, "bug_description": "Normalizes too aggressively."})),
+    ]
+    llm = SimpleNamespace(invoke=Mock(side_effect=responses))
+
+    with patch("architect.saboteur.SystemMessage"), patch("architect.saboteur.HumanMessage"):
+        result = _inject_bug_into_function(
+            func_source=original,
+            func_name="normalize",
+            llm=llm,
+            require_internal_change=True,
+        )
+
+    assert result["sabotaged_function_code"] == intermediate
+    assert llm.invoke.call_count == 2
+
+
+def test_test_argument_parser_rejects_executable_expressions():
+    import tempfile
+    from pathlib import Path
+
+    with tempfile.TemporaryDirectory() as root:
+        marker = Path(root) / "should-not-exist"
+        expression = f"__import__('pathlib').Path({str(marker)!r}).touch()"
+
+        try:
+            _format_test_args(expression)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Non-literal test arguments should be rejected")
+
+        assert not marker.exists()
+
+        success, _ = _try_exec(
+            "def target():\n    return 42\n",
+            "target",
+            expression,
+        )
+        assert not success
+        assert not marker.exists()
+
+
+def test_test_argument_parser_wraps_scalar_literals_as_one_argument():
+    assert _format_test_args("42") == "(42,)"
+    assert _format_test_args("(1, 2)") == "(1, 2)"
+
+
+def test_test_generation_only_keeps_supported_literal_args():
+    assert _is_supported_test_args("([1, 2], {'key': True})")
+    assert not _is_supported_test_args("__import__('os').system('whoami')")
+    assert not _is_supported_test_args("object()")
+
+
+def test_test_generation_filters_unsupported_model_arguments():
+    test_cases = [{"args": f"({index},)", "correct_output": str(index)} for index in range(20)]
+    test_cases.append({"args": "__import__('os').system('whoami')", "correct_output": "0"})
+    response = SimpleNamespace(content=json.dumps({"test_cases": test_cases}))
+    llm = SimpleNamespace(invoke=Mock(return_value=response))
+
+    with patch(
+        "architect.saboteur._test_case_diversity_signature",
+        side_effect=lambda args: f"pattern-{ast.literal_eval(args)[0] % 4}",
+    ):
+        result = _generate_tests_for_function(
+            func_source="def target(value):\n    return value\n",
+            func_name="target",
+            surface_func_name="target",
+            surface_source="",
+            llm=llm,
+            indirect_mode=False,
+        )
+
+    assert result is not None
+    assert len(result["test_cases"]) == 20
+    assert all(_is_supported_test_args(case["args"]) for case in result["test_cases"])
+
+
+def test_bug_detection_requires_at_least_half_of_valid_tests():
+    assert _meets_bug_detection_threshold(6, 3)
+    assert not _meets_bug_detection_threshold(6, 2)
+    assert _meets_bug_detection_threshold(5, 3)
+    assert not _meets_bug_detection_threshold(5, 2)
+    assert not _meets_bug_detection_threshold(0, 0)
+
+
+def test_saboteur_preserves_repr_mode_in_deployed_test_cases(tmp_path):
+    source_path = tmp_path / "sample.py"
+    original = "def target(value):\n    return value\n"
+    sabotaged = "def target(value):\n    return None\n"
+    source_path.write_text(original, encoding="utf-8")
+    generated_tests = [{"args": f"({index},)"} for index in range(6)]
+    injected_data = {
+        "test_cases": generated_tests,
+        "bug_description": "Returns None.",
+        "_debug_func_name": "target",
+        "_debug_sabot_func": sabotaged,
+        "_debug_func_source": original,
+    }
+
+    with patch("architect.saboteur.get_llm", return_value=object()), patch(
+        "architect.saboteur._pick_simple_functions", return_value=["target"]
+    ), patch("architect.saboteur._sabotage_one_helper", return_value=(sabotaged, injected_data)), patch(
+        "architect.saboteur._try_exec",
+        side_effect=lambda code, *_args, **_kwargs: (True, "expected" if code == original else "actual"),
+    ):
+        result = saboteur_init({
+            "nesting_level": 1,
+            "candidate_files": [str(source_path)],
+            "target_file": str(source_path),
+            "num_bugs": 1,
+        })
+
+    assert result["bug_specific_tests"]["target"][0]["expected_is_repr"] is True
+
+
+def test_sabotage_verification_requires_every_bug_to_remain_detectable():
+    state = {
+        "sabotaged_code": "combined",
+        "target_file": "sample.py",
+        "bug_specific_tests": {
+            "still_broken": [{"args": "()", "expected": "1"}],
+            "fixed_by_transform": [{"args": "()", "expected": "2"}],
+        },
+    }
+    with patch("architect.saboteur._try_exec", side_effect=[(True, "0"), (True, "2")]):
+        with pytest.raises(RuntimeError, match="fixed_by_transform is no longer detected"):
+            verify_sabotage(state)
+
+
+def test_sabotage_verification_discards_cases_that_no_longer_detect_the_bug():
+    state = {
+        "sabotaged_code": "combined",
+        "target_file": "sample.py",
+        "bug_specific_tests": {
+            "target": [
+                {"args": "(1,)", "expected": "1"},
+                {"args": "(2,)", "expected": "2"},
+            ],
+        },
+    }
+    with patch("architect.saboteur._try_exec", side_effect=[(True, "0"), (True, "2")]):
+        verified = verify_sabotage(state)
+
+    assert verified["bug_specific_tests"]["target"] == [{"args": "(1,)", "expected": "1"}]

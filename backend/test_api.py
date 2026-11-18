@@ -1,0 +1,1774 @@
+import json
+import os
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+import re
+from unittest.mock import MagicMock, patch
+from urllib.parse import parse_qs, urlsplit
+from uuid import uuid4
+
+from fastapi.testclient import TestClient
+
+import backend.app as api
+from architect import repo_cloner
+from architect.private_artifacts import ensure_private_workspace_dir, private_workspace_dir
+from challenge_runtime import ChallengeWorkspace
+
+
+class BackendApiTests(unittest.TestCase):
+    def setUp(self):
+        self.progress_upload = self.enterContext(patch.object(api, "upload_challenge_progress_to_supabase", return_value=(True, "")))
+        self.client_context = TestClient(api.app, base_url="https://testserver")
+        self.client = self.client_context.__enter__()
+
+    def tearDown(self):
+        self.client_context.__exit__(None, None, None)
+
+    def add_session(self, *, api_key="test-key", workspace_path=None):
+        session_id = str(uuid4())
+        session = api.UserSession(
+            session_id=session_id,
+            identity={
+                "provider": "development",
+                "user_id": "test-user",
+                "username": "test-user",
+                "display_name": "Test User",
+                "profile_url": "",
+                "email": "",
+            },
+            expires_at=api.time.time() + api.SESSION_TTL_SECONDS,
+            api_key=api_key,
+            identity_verified=True,
+            workspace_path=workspace_path,
+            workspace_id=Path(workspace_path).name if workspace_path else None,
+        )
+        api.app.state.sessions[session_id] = session
+        self.client.cookies.set(api.SESSION_COOKIE, session_id)
+        return session
+
+    class ImmediateExecutor:
+        def submit(self, function, *args):
+            function(*args)
+
+        def shutdown(self, wait=False, cancel_futures=False):
+            return None
+
+    class QueuedExecutor:
+        def __init__(self):
+            self.pending = []
+
+        def submit(self, function, *args):
+            self.pending.append((function, args))
+
+        def shutdown(self, wait=False, cancel_futures=False):
+            return None
+
+    def test_health_and_unauthenticated_session(self):
+        self.assertEqual(self.client.get("/health").status_code, 200)
+        self.assertEqual(self.client.get("/api/session").json(), {"authenticated": False})
+        self.assertEqual(self.client.get("/api/challenge").status_code, 401)
+
+    def test_expired_session_is_rejected(self):
+        session = self.add_session()
+        session.expires_at = 0
+        self.assertEqual(self.client.get("/api/challenge").status_code, 401)
+        self.assertFalse(self.client.get("/api/session").json()["authenticated"])
+
+    def test_runtime_cleanup_removes_expired_state_but_keeps_active_sessions(self):
+        now = api.time.time()
+        expired_session = self.add_session()
+        expired_session.expires_at = now - 1
+        active_session_id = str(uuid4())
+        active_session = api.UserSession(
+            session_id=active_session_id,
+            identity={"provider": "development", "user_id": "active"},
+            expires_at=now - 1,
+            active_job_id="job-running",
+        )
+        api.app.state.sessions[active_session_id] = active_session
+        api.app.state.oauth_states.update({
+            "expired": {"expires_at": now - 1},
+            "valid": {"expires_at": now + 60},
+        })
+        old_job = api.ChallengeJob(job_id="old", owner_session_id="expired", status="completed", created_at=now - api.JOB_RETENTION_SECONDS - 1)
+        running_job = api.ChallengeJob(job_id="running", owner_session_id="active", status="running", created_at=now - api.JOB_RETENTION_SECONDS - 1)
+        api.app.state.jobs.update({"old": old_job, "running": running_job})
+
+        removed = api._cleanup_runtime_state_once(api.app, now)
+
+        self.assertEqual(removed, {"oauth_states": 1, "sessions": 1, "jobs": 1})
+        self.assertNotIn(expired_session.session_id, api.app.state.sessions)
+        self.assertIn(active_session_id, api.app.state.sessions)
+        self.assertNotIn("expired", api.app.state.oauth_states)
+        self.assertIn("valid", api.app.state.oauth_states)
+        self.assertNotIn("old", api.app.state.jobs)
+        self.assertIn("running", api.app.state.jobs)
+
+    def test_unverified_identity_session_is_rejected_in_space(self):
+        session = self.add_session()
+        session.identity_verified = False
+        with patch.dict(os.environ, {"SPACE_ID": "owner/course-space"}):
+            response = self.client.get("/api/challenge")
+        self.assertEqual(response.status_code, 403)
+        self.assertEqual(response.json()["detail"], "A verified sign-in is required")
+
+    def test_mutation_rejects_foreign_origin(self):
+        self.add_session()
+        with patch.dict(os.environ, {"SPACE_ID": "owner/space", "SPACE_HOST": "owner-space.hf.space"}):
+            response = self.client.post("/api/logout", headers={"Origin": "https://evil.example"})
+        self.assertEqual(response.status_code, 403)
+        self.assertTrue(self.client.get("/api/session").json()["authenticated"])
+
+    def test_invalid_repo_url_is_rejected_before_enqueue(self):
+        self.add_session()
+        response = self.client.post("/api/challenges", json={"github_url": "http://example.com/a/b"})
+        self.assertEqual(response.status_code, 422)
+        self.assertEqual(api.app.state.jobs, {})
+
+    def test_github_repository_urls_are_canonicalized_and_spoofing_is_rejected(self):
+        self.assertEqual(api._check_github_url("https://github.com/acme/demo.git/"), "https://github.com/acme/demo")
+        for value in (
+            "https://github.com@evil.example/acme/demo",
+            "https://github.com.evil.example/acme/demo",
+            "https://github.com/acme/demo/tree/main",
+            "https://github.com/acme/demo?redirect=evil",
+            "https://github.com:bad/acme/demo",
+        ):
+            with self.subTest(value=value), self.assertRaises(api.HTTPException):
+                api._check_github_url(value)
+
+    def test_course_instructor_cannot_author_from_unapproved_repository(self):
+        self.add_session()
+        api.app.state.executor = MagicMock()
+        with patch.dict(os.environ, {
+            "SPACE_ID": "owner/course-space",
+            "COURSE_INSTRUCTOR_IDENTITIES": "development:test-user",
+            "COURSE_APPROVED_REPOSITORIES": "https://github.com/acme/approved",
+        }, clear=False):
+            response = self.client.post("/api/challenges", json={"github_url": "https://github.com/acme/unapproved"})
+        self.assertEqual(response.status_code, 403)
+        api.app.state.executor.submit.assert_not_called()
+
+    def test_fastapi_serves_built_react_page_and_bundle(self):
+        page = self.client.get("/")
+        self.assertEqual(page.status_code, 200)
+        self.assertIn('<div id="root"></div>', page.text)
+        match = re.search(r'<script[^>]+src="([^"]+\.js)"', page.text)
+        self.assertIsNotNone(match)
+        asset = self.client.get(match.group(1))
+        self.assertEqual(asset.status_code, 200)
+        content_type = asset.headers.get("content-type", "")
+        self.assertTrue(content_type.startswith(("text/javascript", "application/javascript")))
+
+    def test_development_login_is_disabled_in_spaces(self):
+        with patch.dict(os.environ, {"SPACE_ID": "owner/space", "DEV_AUTH_ENABLED": "1"}):
+            response = self.client.post("/api/dev/login", json={"name": "Alice", "api_key": "fake"})
+        self.assertEqual(response.status_code, 404)
+
+    def test_google_login_is_enabled_only_with_both_credentials(self):
+        with patch.dict(os.environ, {
+            "SPACE_ID": "owner/space",
+            "OAUTH_CLIENT_ID": "hf-client-id",
+            "GOOGLE_OAUTH_CLIENT_ID": "google-client-id",
+        }, clear=True):
+            incomplete = self.client.get("/api/config").json()
+            self.assertTrue(incomplete["hf_oauth"])
+        self.assertFalse(incomplete["google_oauth"])
+
+        with patch.dict(os.environ, {
+            "SPACE_ID": "owner/space",
+            "GOOGLE_OAUTH_CLIENT_ID": "google-client-id",
+            "GOOGLE_OAUTH_CLIENT_SECRET": "google-client-secret",
+        }, clear=True):
+            without_email_allowlist = self.client.get("/api/config").json()
+        self.assertTrue(without_email_allowlist["google_oauth"])
+
+        with patch.dict(os.environ, {
+            "SPACE_ID": "owner/space",
+            "OAUTH_CLIENT_ID": "hf-client-id",
+            "GOOGLE_OAUTH_CLIENT_ID": "google-client-id",
+            "GOOGLE_OAUTH_CLIENT_SECRET": "google-client-secret",
+        }, clear=True):
+            configured = self.client.get("/api/config").json()
+        self.assertTrue(configured["google_oauth"])
+
+        with patch.dict(os.environ, {
+            "GOOGLE_OAUTH_CLIENT_ID": "google-client-id",
+            "GOOGLE_OAUTH_CLIENT_SECRET": "google-client-secret",
+        }, clear=True):
+            local = self.client.get("/api/config").json()
+        self.assertTrue(local["google_oauth"])
+
+    def test_google_signin_does_not_require_course_email_allowlist(self):
+        with patch.dict(os.environ, {
+            "SPACE_ID": "owner/space",
+            "GOOGLE_OAUTH_CLIENT_ID": "google-client-id",
+            "GOOGLE_OAUTH_CLIENT_SECRET": "google-client-secret",
+        }, clear=True):
+            self.assertTrue(api._google_signin_enabled())
+
+    def test_huggingface_oauth_state_and_secure_session_cookie(self):
+        metadata = {
+            "authorization_endpoint": "https://huggingface.co/oauth/authorize",
+            "token_endpoint": "https://huggingface.co/oauth/token",
+            "userinfo_endpoint": "https://huggingface.co/oauth/userinfo",
+        }
+
+        class FakeResponse:
+            def __init__(self, value):
+                self.value = value
+
+            def raise_for_status(self):
+                return None
+
+            def json(self):
+                return self.value
+
+        class FakeAsyncClient:
+            def __init__(self, **_kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_args):
+                return None
+
+            async def post(self, *_args, **_kwargs):
+                return FakeResponse({"access_token": "mock-access-token"})
+
+            async def get(self, *_args, **_kwargs):
+                return FakeResponse({
+                    "sub": "hf-user-id-123",
+                    "preferred_username": "alice",
+                    "name": "Alice Example",
+                    "profile": "https://huggingface.co/alice",
+                })
+
+        with patch.dict(os.environ, {
+            "SPACE_ID": "owner/space",
+            "SPACE_HOST": "owner-space.hf.space",
+            "OAUTH_CLIENT_ID": "mock-client-id",
+            "OAUTH_CLIENT_SECRET": "mock-client-secret",
+        }), patch.object(api, "_oidc_configuration", return_value=metadata), patch.object(
+            api.httpx, "AsyncClient", FakeAsyncClient
+        ):
+            login = self.client.get("/auth/login", follow_redirects=False)
+            self.assertEqual(login.status_code, 302)
+            state = self.client.cookies.get(api.OAUTH_STATE_COOKIE)
+            self.assertTrue(state)
+            self.assertIn("state=", login.headers["location"])
+
+            rejected = self.client.get("/auth/callback?code=mock&state=wrong", follow_redirects=False)
+            self.assertEqual(rejected.status_code, 303)
+            self.assertEqual(rejected.headers["location"], "/?auth_error=invalid_state")
+
+            callback = self.client.get(
+                f"/auth/callback?code=mock&state={state}",
+                follow_redirects=False,
+            )
+
+        self.assertEqual(callback.status_code, 303)
+        session_cookie = callback.headers["set-cookie"].lower()
+        self.assertIn("httponly", session_cookie)
+        self.assertIn("secure", session_cookie)
+        self.assertIn("samesite=lax", session_cookie)
+        current = self.client.get("/api/session").json()
+        self.assertTrue(current["authenticated"])
+        self.assertEqual(current["identity"]["user_id"], "hf-user-id-123")
+
+    def test_local_oauth_uses_callback_origin_before_setting_state_cookie(self):
+        with patch.dict(os.environ, {
+            "OAUTH_CLIENT_ID": "mock-client-id",
+            "OAUTH_CLIENT_SECRET": "mock-client-secret",
+            "OAUTH_REDIRECT_BASE_URL": "http://localhost:7860",
+        }, clear=True), patch.object(api, "_oidc_configuration", return_value={
+            "authorization_endpoint": "https://huggingface.co/oauth/authorize",
+        }) as metadata:
+            for origin in ("http://127.0.0.1:5173", "http://localhost:5173"):
+                with self.subTest(origin=origin):
+                    login = self.client.get(f"{origin}/auth/login", follow_redirects=False)
+                    self.assertEqual(login.status_code, 302)
+                    self.assertEqual(login.headers["location"], "http://localhost:7860/auth/login")
+                    self.assertNotIn("set-cookie", login.headers)
+            metadata.assert_not_called()
+            self.assertFalse(api.app.state.oauth_states)
+
+            login = self.client.get("http://localhost:7860/auth/login", follow_redirects=False)
+            authorization = parse_qs(urlsplit(login.headers["location"]).query)
+            self.assertEqual(authorization["redirect_uri"], ["http://localhost:7860/auth/callback"])
+            callback = self.client.get(
+                f"http://localhost:7860/auth/callback?code=mock&state={authorization['state'][0]}",
+                follow_redirects=False,
+            )
+            self.assertEqual(callback.headers["location"], "/?auth_error=oauth_failed")
+
+    def test_huggingface_space_oauth_accepts_verified_identity_without_org_membership(self):
+        metadata = {
+            "authorization_endpoint": "https://huggingface.co/oauth/authorize",
+            "token_endpoint": "https://huggingface.co/oauth/token",
+            "userinfo_endpoint": "https://huggingface.co/oauth/userinfo",
+        }
+        profiles = [{"sub": "hf-student-id", "preferred_username": "student"}]
+
+        class FakeResponse:
+            def __init__(self, value):
+                self.value = value
+
+            def raise_for_status(self):
+                return None
+
+            def json(self):
+                return self.value
+
+        class FakeAsyncClient:
+            def __init__(self, **_kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_args):
+                return None
+
+            async def post(self, *_args, **_kwargs):
+                return FakeResponse({"access_token": "mock-access-token"})
+
+            async def get(self, *_args, **_kwargs):
+                return FakeResponse(profiles.pop(0))
+
+        with patch.dict(os.environ, {
+            "SPACE_ID": "owner/course-space",
+            "SPACE_HOST": "owner-course-space.hf.space",
+            "OAUTH_CLIENT_ID": "mock-client-id",
+            "OAUTH_CLIENT_SECRET": "mock-client-secret",
+        }, clear=True), patch.object(api, "_oidc_configuration", return_value=metadata), patch.object(
+            api.httpx, "AsyncClient", FakeAsyncClient
+        ):
+            self.assertTrue(self.client.get("/api/config").json()["hf_oauth"])
+
+            login = self.client.get("/auth/login", follow_redirects=False)
+            authorization = parse_qs(urlsplit(login.headers["location"]).query)
+            self.assertEqual(authorization["redirect_uri"], ["https://owner-course-space.hf.space/auth/callback"])
+            self.assertEqual(authorization["scope"], ["openid profile"])
+            state = self.client.cookies.get(api.OAUTH_STATE_COOKIE)
+            accepted = self.client.get(
+                f"/auth/callback?code=mock&state={state}", follow_redirects=False
+            )
+
+        self.assertEqual(accepted.status_code, 303)
+        current = self.client.get("/api/session").json()
+        self.assertTrue(current["authenticated"])
+        self.assertEqual(current["identity"]["user_id"], "hf-student-id")
+        self.assertEqual(current["role"], "student")
+
+    def test_local_huggingface_oauth_requires_client_secret(self):
+        with patch.dict(os.environ, {"OAUTH_CLIENT_ID": "mock-client-id"}, clear=True):
+            self.assertFalse(self.client.get("/api/config").json()["hf_oauth"])
+            self.assertEqual(self.client.get("/auth/login").status_code, 404)
+
+        with patch.dict(os.environ, {
+            "OAUTH_CLIENT_ID": "mock-client-id",
+            "OAUTH_CLIENT_SECRET": "mock-client-secret",
+        }, clear=True):
+            self.assertTrue(self.client.get("/api/config").json()["hf_oauth"])
+
+    def test_google_oauth_state_and_session_cookie(self):
+        metadata = {
+            "authorization_endpoint": "https://accounts.google.com/o/oauth2/v2/auth",
+            "token_endpoint": "https://oauth2.googleapis.com/token",
+            "userinfo_endpoint": "https://openidconnect.googleapis.com/v1/userinfo",
+        }
+
+        class FakeResponse:
+            def __init__(self, value):
+                self.value = value
+
+            def raise_for_status(self):
+                return None
+
+            def json(self):
+                return self.value
+
+        class FakeAsyncClient:
+            def __init__(self, **_kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_args):
+                return None
+
+            async def post(self, *_args, **_kwargs):
+                return FakeResponse({"access_token": "mock-google-access-token"})
+
+            async def get(self, *_args, **_kwargs):
+                return FakeResponse({
+                    "sub": "google-user-id-456",
+                    "email": "student@example.com",
+                    "email_verified": True,
+                    "name": "Student Example",
+                    "picture": "https://example.com/avatar.png",
+                })
+
+        with patch.dict(os.environ, {
+            "SPACE_ID": "owner/staging",
+            "SPACE_HOST": "owner-staging.hf.space",
+            "GOOGLE_OAUTH_CLIENT_ID": "mock-google-client-id",
+            "GOOGLE_OAUTH_CLIENT_SECRET": "mock-google-client-secret",
+        }), patch.object(api, "_oidc_configuration", return_value=metadata), patch.object(
+            api.httpx, "AsyncClient", FakeAsyncClient
+        ):
+            login = self.client.get("/auth/google/login", follow_redirects=False)
+            self.assertEqual(login.status_code, 302)
+            authorization = parse_qs(urlsplit(login.headers["location"]).query)
+            self.assertEqual(authorization["scope"], ["openid profile email"])
+            self.assertEqual(authorization["redirect_uri"], ["https://owner-staging.hf.space/auth/google/callback"])
+            state = self.client.cookies.get(api.GOOGLE_OAUTH_STATE_COOKIE)
+            self.assertTrue(state)
+
+            rejected = self.client.get("/auth/google/callback?code=mock&state=wrong", follow_redirects=False)
+            self.assertEqual(rejected.headers["location"], "/?auth_error=invalid_state")
+
+            callback = self.client.get(
+                f"/auth/google/callback?code=mock&state={state}",
+                follow_redirects=False,
+            )
+
+        self.assertEqual(callback.status_code, 303)
+        session_cookie = callback.headers["set-cookie"].lower()
+        self.assertIn("httponly", session_cookie)
+        self.assertIn("secure", session_cookie)
+        self.assertIn("samesite=lax", session_cookie)
+        current = self.client.get("/api/session").json()
+        self.assertTrue(current["authenticated"])
+        self.assertEqual(current["identity"]["provider"], "google")
+        self.assertEqual(current["identity"]["user_id"], "google-user-id-456")
+        self.assertEqual(current["identity"]["email"], "student@example.com")
+
+    def test_google_oauth_accepts_authenticated_user_without_course_email(self):
+        metadata = {
+            "authorization_endpoint": "https://accounts.google.com/o/oauth2/v2/auth",
+            "token_endpoint": "https://oauth2.googleapis.com/token",
+            "userinfo_endpoint": "https://openidconnect.googleapis.com/v1/userinfo",
+        }
+
+        class FakeResponse:
+            def __init__(self, value):
+                self.value = value
+
+            def raise_for_status(self):
+                return None
+
+            def json(self):
+                return self.value
+
+        class FakeAsyncClient:
+            def __init__(self, **_kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_args):
+                return None
+
+            async def post(self, *_args, **_kwargs):
+                return FakeResponse({"access_token": "mock-google-access-token"})
+
+            async def get(self, *_args, **_kwargs):
+                return FakeResponse({
+                    "sub": "outside-user-id",
+                    "name": "Outside User",
+                })
+
+        state = "valid-google-state"
+        api.app.state.oauth_states[state] = {
+            "provider": "google",
+            "expires_at": api.time.time() + api.OAUTH_STATE_TTL_SECONDS,
+        }
+        self.client.cookies.set(api.GOOGLE_OAUTH_STATE_COOKIE, state)
+
+        with patch.dict(os.environ, {
+            "SPACE_ID": "owner/staging",
+            "SPACE_HOST": "owner-staging.hf.space",
+            "GOOGLE_OAUTH_CLIENT_ID": "mock-google-client-id",
+            "GOOGLE_OAUTH_CLIENT_SECRET": "mock-google-client-secret",
+        }), patch.object(api, "_oidc_configuration", return_value=metadata), patch.object(
+            api.httpx, "AsyncClient", FakeAsyncClient
+        ):
+            response = self.client.get(
+                f"/auth/google/callback?code=mock&state={state}",
+                follow_redirects=False,
+            )
+
+        self.assertEqual(response.status_code, 303)
+        current = self.client.get("/api/session").json()
+        self.assertTrue(current["authenticated"])
+        self.assertEqual(current["identity"]["provider"], "google")
+        self.assertEqual(current["identity"]["user_id"], "outside-user-id")
+        self.assertEqual(current["role"], "student")
+
+    def test_development_login_sets_http_only_session_cookie(self):
+        with patch.dict(os.environ, {"DEV_AUTH_ENABLED": "1"}, clear=False), patch.object(
+            api, "validate_api_key", return_value=(True, "valid")
+        ):
+            response = self.client.post("/api/dev/login", json={"name": "Alice", "api_key": "fake-key"})
+        self.assertEqual(response.status_code, 204)
+        self.assertIn("httponly", response.headers["set-cookie"].lower())
+        session = self.client.get("/api/session").json()
+        self.assertTrue(session["authenticated"])
+        self.assertEqual(session["identity"]["username"], "Alice")
+        self.assertNotIn("api_key", session)
+        self.assertEqual(self.client.post("/api/logout").status_code, 204)
+        self.assertFalse(self.client.get("/api/session").json()["authenticated"])
+
+    def test_workspace_file_api_blocks_traversal_and_secret_files(self):
+        with tempfile.TemporaryDirectory() as root:
+            workspace = Path(root) / "user" / "challenge"
+            workspace.mkdir(parents=True)
+            (workspace / "main.py").write_text("value = 1\n", encoding="utf-8")
+            (workspace / "challenge_run.py").write_text("print('Test 1: [PASS]')\n", encoding="utf-8")
+            (workspace / "challenge_run_secret.py").write_text("secret", encoding="utf-8")
+            (workspace / ".metadata").mkdir()
+            (workspace / ".metadata" / "challenge_run_secret.py").write_text("secret", encoding="utf-8")
+            (workspace / "challenge_state.json").write_text(json.dumps({
+                "target_file": "main.py", "sabotaged_code": "value = 0\n"
+            }), encoding="utf-8")
+            with patch.object(repo_cloner, "WORKSPACES_DIR", root):
+                self.add_session(workspace_path=str(workspace))
+                self.assertEqual(self.client.get("/api/challenge/files").json(), {"files": ["main.py"]})
+                self.assertEqual(self.client.put("/api/challenge/files/main.py", json={"content": "value = 2\n"}).status_code, 200)
+                self.assertEqual(self.client.get("/api/challenge/files/main.py").json()["content"], "value = 2\n")
+                for blocked_path in ("../outside.py", ".metadata/challenge_run_secret.py", "challenge_run.py", "challenge_run_secret.py"):
+                    response = self.client.get(f"/api/challenge/files/{blocked_path}")
+                    self.assertIn(response.status_code, (403, 404))
+
+    def test_challenge_start_uses_unique_workspace_and_job_polling(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(repo_cloner, "WORKSPACES_DIR", root):
+            session = self.add_session()
+            captured = {}
+
+            def fake_create_challenge(**kwargs):
+                captured.update(kwargs)
+                workspace = Path(root) / kwargs["workspace_id"]
+                workspace.mkdir(parents=True)
+                (workspace / "main.py").write_text("value = 0\n", encoding="utf-8")
+                (workspace / ".metadata").mkdir()
+                (workspace / ".metadata" / "main.py").write_text("value = 0\n", encoding="utf-8")
+                (workspace / "STUDENT_README.md").write_text("Fix the function.", encoding="utf-8")
+                (workspace / "challenge_state.json").write_text(json.dumps({
+                    "github_url": kwargs["github_url"],
+                    "target_file": "main.py",
+                    "original_code": "value = 1\n",
+                    "sabotaged_code": "value = 0\n",
+                    "sabotaged_files": {"main.py": "value = 0\n"},
+                    "challenge_summary": "Sample challenge",
+                }), encoding="utf-8")
+                kwargs["timer_minutes"] = 15
+                return str(workspace)
+
+            api.app.state.executor = self.ImmediateExecutor()
+            with patch.object(api, "create_challenge", side_effect=fake_create_challenge):
+                response = self.client.post("/api/challenges", json={
+                    "github_url": "https://github.com/acme/demo",
+                    "nesting_level": 2,
+                    "num_bugs": 1,
+                    "timer_minutes": 15,
+                })
+                self.assertEqual(response.status_code, 202)
+                job = self.client.get(f"/api/jobs/{response.json()['job_id']}").json()
+
+            self.assertEqual(job["status"], "completed")
+            self.assertNotIn("expected_fixed_code", job["result"])
+            self.assertEqual(captured["workspace_id"], job["result"]["workspace_id"])
+            self.assertEqual(job["result"]["timer_remaining"], 900)
+            self.assertIsNotNone(session.timer_deadline)
+            self.assertTrue(Path(session.workspace_path, "challenge_state.json").is_file())
+            progress = json.loads((private_workspace_dir(session.workspace_path) / "progress.json").read_text(encoding="utf-8"))
+            self.assertEqual(progress["status"], "in_progress")
+            self.assertEqual(progress["files"]["main.py"], "value = 0\n")
+            self.assertEqual(progress["chat_history"], [])
+            self.assertEqual(progress["student"]["user_id"], "test-user")
+            self.assertEqual(progress["hints_used"], 0)
+            self.assertIsNone(progress["last_submission_result"])
+
+    def test_queued_challenge_uses_key_snapshot_when_session_key_changes(self):
+        from llm_config import _LLM_CREDENTIALS
+
+        with tempfile.TemporaryDirectory() as root, patch.object(repo_cloner, "WORKSPACES_DIR", root):
+            session = self.add_session(api_key="key-at-enqueue")
+            queue = self.QueuedExecutor()
+            api.app.state.executor = queue
+            captured = []
+
+            def fake_create_challenge(**kwargs):
+                credentials = _LLM_CREDENTIALS.get()
+                captured.append(credentials[1] if credentials else None)
+                workspace = Path(root) / kwargs["workspace_id"]
+                workspace.mkdir(parents=True)
+                (workspace / "main.py").write_text("def result(): return 0\n", encoding="utf-8")
+                (workspace / "STUDENT_README.md").write_text("Fix result().", encoding="utf-8")
+                (workspace / "challenge_state.json").write_text(json.dumps({
+                    "github_url": kwargs["github_url"],
+                    "target_file": "main.py",
+                    "original_code": "def result(): return 1\n",
+                    "sabotaged_code": "def result(): return 0\n",
+                    "sabotaged_files": {"main.py": "def result(): return 0\n"},
+                }), encoding="utf-8")
+                return str(workspace)
+
+            with patch.object(api, "create_challenge", side_effect=fake_create_challenge):
+                response = self.client.post("/api/challenges", json={
+                    "github_url": "https://github.com/acme/demo",
+                    "nesting_level": 2,
+                    "num_bugs": 1,
+                })
+                self.assertEqual(response.status_code, 202)
+                session.api_key = "key-after-enqueue"
+                function, arguments = queue.pending.pop(0)
+                function(*arguments)
+
+            job = self.client.get(f"/api/jobs/{response.json()['job_id']}").json()
+            self.assertEqual(job["status"], "completed")
+            self.assertEqual(captured, ["key-at-enqueue"])
+
+    def test_model_key_cannot_change_while_llm_job_is_active(self):
+        session = self.add_session(api_key="current-key")
+        session.active_job_id = "job-in-progress"
+        with patch.object(api, "validate_api_key") as validate:
+            response = self.client.post("/api/session/model-key", json={"api_key": "replacement-key"})
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(session.api_key, "current-key")
+        validate.assert_not_called()
+
+    def test_queued_submission_scores_with_key_captured_at_enqueue(self):
+        from llm_config import _LLM_CREDENTIALS
+
+        with tempfile.TemporaryDirectory() as root, patch.object(repo_cloner, "WORKSPACES_DIR", root):
+            workspace = Path(root) / "attempt"
+            workspace.mkdir()
+            (workspace / "main.py").write_text("def result(): return 0\n", encoding="utf-8")
+            (workspace / "challenge_state.json").write_text(json.dumps({
+                "target_file": "main.py",
+                "original_code": "def result(): return 1\n",
+                "sabotaged_code": "def result(): return 0\n",
+                "sabotaged_files": {"main.py": "def result(): return 0\n"},
+            }), encoding="utf-8")
+            session = self.add_session(api_key="key-at-enqueue", workspace_path=str(workspace))
+            queue = self.QueuedExecutor()
+            api.app.state.executor = queue
+            captured = []
+            evaluation = {
+                "llm_score": 80, "llm_explanation": "Advisory", "test_score": 100,
+                "hint_penalty": 0, "total_score": 100, "passed": 1, "total_tests": 1,
+                "all_passed": True, "public_passed": 1, "public_total": 1,
+                "secret_passed": 0, "secret_total": 0, "per_test_after": [{"num": 1, "status": "PASS"}],
+                "public_output": "Public test passed", "submission_outcome": "full_fix",
+            }
+            record = {
+                "submission_id": "submission-key-snapshot",
+                "scoring": {"submission_outcome": "full_fix"},
+                "submission": {"submitted_at": "now"},
+                "cloud": {},
+            }
+
+            def fake_evaluation(**_kwargs):
+                credentials = _LLM_CREDENTIALS.get()
+                captured.append(credentials[1] if credentials else None)
+                return evaluation
+
+            with patch.object(api, "evaluate_submission", side_effect=fake_evaluation), patch.object(
+                api, "build_submission_record", return_value=record
+            ), patch.object(api, "_save_local_record", return_value=workspace / "submission.json"), patch.object(
+                api, "upload_submission_to_supabase", return_value=(True, "")
+            ), patch.object(api, "_focused_expected_diff", return_value=""), patch.object(
+                api, "_persist_challenge_progress"
+            ), patch.object(api, "_background_sheets_upload"):
+                response = self.client.post("/api/challenge/submit", json={
+                    "file_path": "main.py",
+                    "code": "def result(): return 1\n",
+                    "self_assessment": {"confidence": 4, "known_limitations": ""},
+                })
+                self.assertEqual(response.status_code, 202)
+                session.api_key = "key-after-enqueue"
+                function, arguments = queue.pending.pop(0)
+                function(*arguments)
+
+            job = self.client.get(f"/api/jobs/{response.json()['job_id']}").json()
+        self.assertEqual(job["status"], "completed")
+        self.assertEqual(captured, ["key-at-enqueue"])
+
+    def test_challenge_quota_failure_returns_safe_actionable_job_error(self):
+        from llm_config import LLMQuotaExceededError
+
+        session = self.add_session()
+        api.app.state.executor = self.ImmediateExecutor()
+        with patch.object(api, "create_challenge", side_effect=LLMQuotaExceededError("private-provider-details")) as create:
+            response = self.client.post("/api/challenges", json={
+                "github_url": "https://github.com/acme/demo",
+                "nesting_level": 2, "num_bugs": 1,
+            })
+            self.assertEqual(response.status_code, 202)
+            job = self.client.get(f"/api/jobs/{response.json()['job_id']}").json()
+        self.assertEqual(job["status"], "failed")
+        self.assertIn("credit balance is exhausted", job["error"])
+        self.assertIn("Add API credits", job["error"])
+        self.assertNotIn("private-provider-details", job["error"])
+        self.assertIsNone(session.active_job_id)
+        create.assert_called_once()
+
+    def test_progress_survives_cloud_failure_and_syncs_on_next_update(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(repo_cloner, "WORKSPACES_DIR", root):
+            workspace = Path(root) / "challenge"
+            workspace.mkdir()
+            (workspace / "main.py").write_text("value = 0\n", encoding="utf-8")
+            (workspace / "challenge_state.json").write_text(json.dumps({"target_file": "main.py"}), encoding="utf-8")
+            self.add_session(workspace_path=str(workspace))
+            self.progress_upload.side_effect = [(False, "cloud unavailable"), (True, "")]
+            saved = self.client.put("/api/challenge/files/main.py", json={"content": "value = 2\n"})
+            self.assertEqual(saved.status_code, 200)
+            self.assertIn("saved locally", saved.json()["storage_warning"])
+            progress_path = private_workspace_dir(workspace) / "progress.json"
+            failed = json.loads(progress_path.read_text(encoding="utf-8"))
+            self.assertEqual(failed["files"]["main.py"], "value = 2\n")
+            self.assertEqual(failed["cloud"]["supabase"]["status"], "failed")
+
+            replied = self.client.post("/api/challenge/hints", json={"message": "Thanks"})
+            self.assertEqual(replied.status_code, 200)
+            self.assertEqual(replied.json()["storage_warning"], "")
+            recovered = json.loads(progress_path.read_text(encoding="utf-8"))
+            self.assertEqual(recovered["files"]["main.py"], "value = 2\n")
+            self.assertEqual(recovered["chat_log"][0]["question"], "Thanks")
+            self.assertEqual(recovered["cloud"]["supabase"]["status"], "success")
+            self.assertEqual(self.progress_upload.call_args.args[0]["chat_log"], recovered["chat_log"])
+            self.assertEqual(self.client.get("/api/challenge/files").json()["files"], ["main.py"])
+
+    def test_local_challenge_round_can_be_published_and_joined_without_model_key(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(repo_cloner, "WORKSPACES_DIR", root):
+            source = Path(root) / str(uuid4())
+            source.mkdir()
+            (source / "main.py").write_text("def broken(): return None\n", encoding="utf-8")
+            (source / "challenge_state.json").write_text(json.dumps({
+                "github_url": "https://github.com/acme/demo",
+                "workspace_path": str(source),
+                "target_file": "main.py",
+                "sabotaged_code": "def broken(): return None\n",
+            }), encoding="utf-8")
+            private_dir = ensure_private_workspace_dir(source)
+            (private_dir / "challenge_run_public.py").write_text("public runner\n", encoding="utf-8")
+            (private_dir / "challenge_run_secret.py").write_text("secret runner\n", encoding="utf-8")
+            (private_dir / "secret_tests.json").write_text('{"secret_tests": []}', encoding="utf-8")
+
+            instructor = self.add_session(workspace_path=str(source))
+            instructor.challenge_timer_minutes = 25
+            with patch.dict(os.environ, {"COURSE_INSTRUCTOR_IDENTITIES": "development:test-user"}), patch.object(
+                api, "create_challenge_round", wraps=api.create_challenge_round
+            ) as create_round, patch.object(
+                api, "create_challenge_round_archive", return_value=b"zip-bundle"
+            ), patch.object(api, "save_challenge_round") as save_round:
+                published = self.client.post("/api/challenge-rounds", json={"quota_units_per_student": 35})
+                repeated = self.client.post("/api/challenge-rounds", json={"quota_units_per_student": 80})
+            self.assertEqual(published.status_code, 200)
+            self.assertEqual(repeated.status_code, 200)
+            round_info = published.json()
+            self.assertEqual(round_info["persistence"], "supabase")
+            self.assertEqual(round_info["quota_units_per_student"], 35)
+            self.assertEqual(repeated.json()["round_id"], round_info["round_id"])
+            self.assertEqual(repeated.json()["artifact_hash"], round_info["artifact_hash"])
+            self.assertEqual(repeated.json()["quota_units_per_student"], 35)
+            create_round.assert_called_once_with(str(source), 25, 35)
+            save_round.assert_called_once()
+
+            def verify_round_saved(manifest, archive, published_by, course_id):
+                self.assertEqual(manifest["round_id"], round_info["round_id"])
+                self.assertEqual(archive, b"zip-bundle")
+                self.assertEqual(published_by, "development:test-user")
+                self.assertEqual(course_id, "local")
+                self.assertEqual(manifest["quota_units_per_student"], 35)
+
+            save_round.assert_called_once_with(
+                save_round.call_args.args[0], b"zip-bundle", "development:test-user", "local"
+            )
+            verify_round_saved(*save_round.call_args.args)
+
+            with patch.dict(os.environ, {"COURSE_INSTRUCTOR_IDENTITIES": "development:test-user"}), patch.object(
+                api, "transition_challenge_round", return_value={"updated": True, "status": "open"}
+            ):
+                opened = self.client.post(f"/api/challenge-rounds/{round_info['round_id']}/open")
+            self.assertEqual(opened.status_code, 200)
+            self.assertEqual(opened.json()["status"], "open")
+            saved_progress = json.loads((private_dir / "progress.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved_progress["published_round"]["status"], "open")
+
+            self.add_session(api_key="")
+            api.app.state.executor = self.ImmediateExecutor()
+            with patch.object(api, "admit_challenge_round", return_value={"admitted": True}):
+                joined = self.client.post("/api/challenges", json={"round_id": round_info["round_id"]})
+            self.assertEqual(joined.status_code, 202)
+            job = self.client.get(f"/api/jobs/{joined.json()['job_id']}").json()
+
+            self.assertEqual(job["status"], "completed")
+            self.assertEqual(job["result"]["challenge_round_id"], round_info["round_id"])
+            self.assertEqual(job["result"]["timer_remaining"], 1500)
+            self.assertNotEqual(job["result"]["workspace_id"], instructor.workspace_id)
+            self.assertEqual(job["result"]["code"], "def broken(): return None\n")
+            self.assertEqual(job["result"]["files"], ["main.py"])
+
+    def test_instructor_role_uses_exact_provider_and_subject_grant(self):
+        session = self.add_session()
+        with patch.dict(os.environ, {"COURSE_INSTRUCTOR_IDENTITIES": "huggingface:teacher-42"}):
+            self.assertEqual(self.client.get("/api/session").json()["role"], "student")
+            session.identity.update({"provider": "huggingface", "user_id": "teacher-42"})
+            self.assertEqual(self.client.get("/api/session").json()["role"], "instructor")
+            session.identity["provider"] = "google"
+            self.assertEqual(self.client.get("/api/session").json()["role"], "student")
+
+    def test_students_cannot_transition_shared_rounds(self):
+        self.add_session()
+        with patch.object(api, "transition_challenge_round") as transition:
+            opened = self.client.post(f"/api/challenge-rounds/{uuid4()}/open")
+            closed = self.client.post(f"/api/challenge-rounds/{uuid4()}/close")
+            publish = self.client.post("/api/challenge-rounds", json={"quota_units_per_student": 100})
+        self.assertEqual(opened.status_code, 403)
+        self.assertEqual(closed.status_code, 403)
+        self.assertEqual(publish.status_code, 403)
+        transition.assert_not_called()
+
+    def test_round_publish_rejects_out_of_range_instructor_quota(self):
+        session = self.add_session(workspace_path="unused-workspace")
+        with patch.dict(os.environ, {"COURSE_INSTRUCTOR_IDENTITIES": "development:test-user"}), patch.object(
+            api, "create_challenge_round"
+        ) as create_round:
+            response = self.client.post("/api/challenge-rounds", json={"quota_units_per_student": 101})
+        self.assertEqual(response.status_code, 422)
+        create_round.assert_not_called()
+        self.assertEqual(session.active_job_id, None)
+
+    def test_instructor_dashboard_requires_grant_and_redacts_storage_payloads(self):
+        session = self.add_session()
+        dashboard = {"rounds": [{
+            "round_id": str(uuid4()), "repo_url": "https://github.com/acme/demo",
+            "target_file": "main.py", "status": "open", "created_at": "now",
+            "participants": [{
+                "student_name": "Learner", "status": "in_progress", "hints_used": 1,
+                "submission_count": 0, "reflection_saved": False,
+                "raw_payload": "secret payload", "email": "private@example.com",
+            }],
+            "raw_payload": "secret payload",
+        }]}
+        with patch.object(api, "get_instructor_dashboard", return_value=dashboard) as load_dashboard:
+            denied = self.client.get("/api/instructor/dashboard")
+            self.assertEqual(denied.status_code, 403)
+            load_dashboard.assert_not_called()
+            with patch.dict(os.environ, {"COURSE_INSTRUCTOR_IDENTITIES": "development:test-user"}):
+                allowed = self.client.get("/api/instructor/dashboard")
+
+        self.assertEqual(allowed.status_code, 200)
+        load_dashboard.assert_called_once_with(session.identity, 100, "local")
+        encoded = json.dumps(allowed.json())
+        self.assertNotIn("secret payload", encoded)
+        self.assertNotIn("private@example.com", encoded)
+
+    def test_closed_round_rejects_join_before_job_creation(self):
+        self.add_session(api_key="")
+        queued_executor = MagicMock()
+        api.app.state.executor = queued_executor
+        with patch.object(api, "admit_challenge_round", return_value={
+            "admitted": False, "reason": "round_not_open", "status": "closed",
+        }) as admission:
+            response = self.client.post("/api/challenges", json={"round_id": str(uuid4())})
+        self.assertEqual(response.status_code, 410)
+        admission.assert_called_once()
+        queued_executor.submit.assert_not_called()
+
+    def test_instructor_student_round_lifecycle_simulation(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(repo_cloner, "WORKSPACES_DIR", root), patch.object(
+            api, "WORKSPACES_DIR", Path(root)
+        ), patch.dict(os.environ, {
+            "SPACE_ID": "owner/course-space",
+            "COURSE_ID": "course-7",
+            "COURSE_INSTRUCTOR_IDENTITIES": "huggingface:teacher-1",
+        }, clear=False):
+            instructor_workspace = Path(root) / str(uuid4())
+            instructor_workspace.mkdir()
+            (instructor_workspace / "main.py").write_text("def result(): return 0\n", encoding="utf-8")
+            (instructor_workspace / "STUDENT_README.md").write_text("Fix result().", encoding="utf-8")
+            (instructor_workspace / "challenge_state.json").write_text(json.dumps({
+                "github_url": "https://github.com/acme/demo", "target_file": "main.py",
+                "original_code": "def result(): return 1\n", "sabotaged_code": "def result(): return 0\n",
+            }), encoding="utf-8")
+            ensure_private_workspace_dir(instructor_workspace)
+            instructor = self.add_session(workspace_path=str(instructor_workspace))
+            instructor.identity.update({"provider": "huggingface", "user_id": "teacher-1"})
+            round_id = str(uuid4())
+            manifest = {"round_id": round_id, "github_url": "https://github.com/acme/demo", "target_file": "main.py", "artifact_hash": "a" * 64, "tests_hash": "b" * 64, "timer_minutes": 10}
+            api.app.state.executor = self.ImmediateExecutor()
+            with patch.object(api, "create_challenge_round", return_value=manifest), patch.object(
+                api, "create_challenge_round_archive", return_value=b"bundle"
+            ), patch.object(api, "save_challenge_round"):
+                prepared = self.client.post("/api/challenge-rounds")
+            self.assertEqual(prepared.status_code, 200)
+            self.assertEqual(prepared.json()["status"], "prepared")
+
+            with patch.object(api, "transition_challenge_round", return_value={"updated": True, "status": "open"}):
+                opened = self.client.post(f"/api/challenge-rounds/{round_id}/open")
+            self.assertEqual(opened.json()["status"], "open")
+
+            student_workspace = Path(root) / str(uuid4())
+            student_workspace.mkdir()
+            for name in ("main.py", "STUDENT_README.md"):
+                (student_workspace / name).write_bytes((instructor_workspace / name).read_bytes())
+            student_state = json.loads((instructor_workspace / "challenge_state.json").read_text(encoding="utf-8"))
+            student_state["workspace_path"] = str(student_workspace)
+            student_state["challenge_round_id"] = round_id
+            (student_workspace / "challenge_state.json").write_text(json.dumps(student_state), encoding="utf-8")
+            student = self.add_session(api_key="")
+            student.identity.update({"provider": "google", "user_id": "google-student-1"})
+            with patch.object(api, "admit_challenge_round", side_effect=[
+                {"admitted": True, "status": "open"},
+                {"admitted": False, "reason": "round_not_open", "status": "closed"},
+            ]) as admit, patch.object(api, "create_challenge_from_round", return_value=(str(student_workspace), manifest)):
+                joined = self.client.post("/api/challenges", json={"round_id": round_id})
+                self.assertEqual(joined.status_code, 202)
+                job = self.client.get(f"/api/jobs/{joined.json()['job_id']}").json()
+                self.assertEqual(job["status"], "completed")
+                self.assertEqual(job["result"]["challenge_round_id"], round_id)
+
+                self.client.cookies.set(api.SESSION_COOKIE, instructor.session_id)
+                with patch.object(api, "transition_challenge_round", return_value={"updated": True, "status": "closed"}):
+                    closed = self.client.post(f"/api/challenge-rounds/{round_id}/close")
+                self.assertEqual(closed.json()["status"], "closed")
+
+                self.client.cookies.set(api.SESSION_COOKIE, student.session_id)
+                blocked = self.client.post("/api/challenges", json={"round_id": round_id})
+            self.assertEqual(blocked.status_code, 410)
+            self.assertEqual(admit.call_count, 2)
+
+    def test_course_students_cannot_generate_unmetered_challenges(self):
+        self.add_session()
+        queued_executor = MagicMock()
+        api.app.state.executor = queued_executor
+        with patch.dict(os.environ, {"SPACE_ID": "owner/course-space"}):
+            response = self.client.post("/api/challenges", json={"github_url": "https://github.com/acme/demo"})
+        self.assertEqual(response.status_code, 403)
+        queued_executor.submit.assert_not_called()
+
+    def test_round_publish_does_not_issue_share_code_when_persistence_fails(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(repo_cloner, "WORKSPACES_DIR", root):
+            workspace = Path(root) / str(uuid4())
+            workspace.mkdir()
+            (workspace / "main.py").write_text("value = 0\n", encoding="utf-8")
+            (workspace / "challenge_state.json").write_text(json.dumps({
+                "target_file": "main.py", "sabotaged_code": "value = 0\n"
+            }), encoding="utf-8")
+            private_dir = ensure_private_workspace_dir(workspace)
+            for name in ("challenge_run_public.py", "challenge_run_secret.py", "secret_tests.json"):
+                (private_dir / name).write_text(name, encoding="utf-8")
+            self.add_session(workspace_path=str(workspace))
+
+            with patch.dict(os.environ, {"COURSE_INSTRUCTOR_IDENTITIES": "development:test-user"}), patch.object(
+                api, "create_challenge_round_archive", return_value=b"zip-bundle"
+            ), patch.object(api, "save_challenge_round", side_effect=api.ChallengeRoundStoreError("Supabase unavailable")):
+                response = self.client.post("/api/challenge-rounds")
+
+            self.assertEqual(response.status_code, 503)
+            self.assertFalse(any((Path(root) / ".rounds").glob("*/round.json")))
+
+    def test_challenge_round_publishing_is_blocked_in_space(self):
+        self.add_session()
+        with patch.dict(os.environ, {"SPACE_ID": "owner/course-space"}):
+            response = self.client.post("/api/challenge-rounds")
+        self.assertEqual(response.status_code, 403)
+
+    def test_challenge_start_rejects_second_active_job(self):
+        session = self.add_session()
+        session.active_job_id = "already-running"
+        jobs_before = set(api.app.state.jobs)
+
+        response = self.client.post("/api/challenges", json={
+            "github_url": "https://github.com/acme/demo",
+            "nesting_level": 2,
+            "num_bugs": 1,
+            "timer_minutes": 15,
+        })
+
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(set(api.app.state.jobs), jobs_before)
+
+    def test_hint_confirmation_and_penalty_are_preserved(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(repo_cloner, "WORKSPACES_DIR", root):
+            workspace = Path(root) / "challenge"
+            workspace.mkdir()
+            (workspace / "main.py").write_text("value = 0\n", encoding="utf-8")
+            (workspace / "challenge_state.json").write_text(json.dumps({"target_file": "main.py"}), encoding="utf-8")
+            self.add_session(workspace_path=str(workspace))
+            responses = [
+                {"response": "Would you like me to proceed with a hint?", "gave_hint": False, "hint_summary": ""},
+                {"response": "Check the loop boundary.", "gave_hint": False, "hint_summary": "Loop boundary"},
+            ]
+            with patch.object(api, "get_hint", side_effect=responses):
+                first = self.client.post("/api/challenge/hints", json={"message": "Can you help?"}).json()
+                progress_path = private_workspace_dir(workspace) / "progress.json"
+                first_checkpoint = json.loads(progress_path.read_text(encoding="utf-8"))
+                self.assertEqual(len(first_checkpoint["chat_log"]), 1)
+                self.assertTrue(first_checkpoint["confirmation_pending"])
+                self.assertEqual(first_checkpoint["status"], "in_progress")
+                second = self.client.post("/api/challenge/hints", json={"message": "yes"}).json()
+                checkpoint = json.loads(progress_path.read_text(encoding="utf-8"))
+                self.assertEqual(len(checkpoint["chat_log"]), 2)
+                self.assertEqual(len(checkpoint["hint_log"]), 1)
+                self.assertEqual(checkpoint["hints_used"], 1)
+                self.assertNotIn("api_key", checkpoint)
+                self.assertEqual(checkpoint["started_at"], first_checkpoint["started_at"])
+                self.assertEqual(self.progress_upload.call_count, 2)
+            self.assertEqual(first["hints_used"], 0)
+            self.assertTrue(second["gave_hint"])
+            self.assertEqual(second["hints_used"], 1)
+            self.assertEqual(second["penalty"], 2)
+
+    def test_hint_quota_denial_and_store_failure_never_call_model(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(repo_cloner, "WORKSPACES_DIR", root):
+            workspace = Path(root) / "challenge"
+            workspace.mkdir()
+            (workspace / "main.py").write_text("value = 0\n", encoding="utf-8")
+            (workspace / "challenge_state.json").write_text(json.dumps({"target_file": "main.py"}), encoding="utf-8")
+            session = self.add_session(workspace_path=str(workspace))
+            session.challenge_round_id = str(uuid4())
+            with patch.object(api, "reserve_round_llm_quota", return_value={
+                "reserved": False, "reason": "quota_exhausted", "units_limit": 2, "units_used": 2,
+            }), patch.object(api, "get_hint") as get_hint:
+                exhausted = self.client.post("/api/challenge/hints", json={"message": "Help me debug"})
+            self.assertEqual(exhausted.status_code, 429)
+            get_hint.assert_not_called()
+
+            with patch.object(api, "reserve_round_llm_quota", side_effect=api.LLMQuotaStoreError("unavailable")), patch.object(
+                api, "get_hint"
+            ) as get_hint:
+                unavailable = self.client.post("/api/challenge/hints", json={"message": "Explain this behavior"})
+            self.assertEqual(unavailable.status_code, 503)
+            get_hint.assert_not_called()
+
+    def test_completed_score_review_is_returned_without_second_claim(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(repo_cloner, "WORKSPACES_DIR", root):
+            workspace = Path(root) / "challenge"
+            workspace.mkdir()
+            (workspace / "main.py").write_text("def result(): return 1\n", encoding="utf-8")
+            (workspace / "challenge_state.json").write_text(json.dumps({
+                "target_file": "main.py", "sabotaged_code": "def result(): return 0\n",
+            }), encoding="utf-8")
+            session = self.add_session(workspace_path=str(workspace))
+            session.challenge_round_id = str(uuid4())
+            session.submission_locked = True
+            session.last_submission_id = "submission-1"
+            session.last_submission_result = {
+                "submission_id": "submission-1", "score": 75, "llm_score": None,
+                "explanation": "Deterministic result.", "llm_review_status": "not_requested",
+            }
+            records = workspace / "submissions"
+            records.mkdir()
+            (records / "submission-1.json").write_text(json.dumps({
+                "submission": {"bug_function_names": ["result"], "changed_function_names": ["result"]},
+            }), encoding="utf-8")
+            with patch.object(api, "claim_submission_score_review", return_value={
+                "claimed": False, "status": "completed", "llm_score": 91,
+                "explanation": "Focused review.",
+            }) as claim, patch.object(api, "review_submission_record") as review:
+                response = self.client.post("/api/submissions/submission-1/score-review")
+
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json()["llm_score"], 91)
+            self.assertEqual(session.last_submission_result["score"], 75)
+            self.assertEqual(session.last_submission_result["llm_review_status"], "completed")
+            claim.assert_called_once()
+            review.assert_not_called()
+
+    def test_student_history_returns_owner_scoped_summary_without_payloads(self):
+        session = self.add_session()
+        history = {
+            "attempts": [{
+                "workspace_id": "attempt-1", "started_at": "2026-01-01T10:00:00Z",
+                "updated_at": "2026-01-01T11:00:00Z", "status": "submitted",
+                "hints_used": 1, "repo_url": "https://github.com/acme/demo",
+                "target_file": "main.py", "round_id": None,
+                "submission_count": 1, "reflection_saved": True,
+                "payload": {"secret_tests": "private canary"},
+            }],
+            "submissions": [{
+                "submission_id": "submission-1", "submitted_at": "2026-01-01T11:00:00Z",
+                "workspace_id": "attempt-1", "total_score": 90,
+                "passed_tests": 3, "total_tests": 3,
+                "secret_output": "private canary", "payload": {"student_code": "private"},
+            }],
+        }
+        with patch.object(api, "get_student_history", return_value=history) as load_history:
+            response = self.client.get("/api/me/history?limit=7")
+
+        self.assertEqual(response.status_code, 200)
+        load_history.assert_called_once_with(session.identity, 7, "local")
+        body = response.json()
+        self.assertEqual(body["attempts"][0]["submissions"][0]["submission_id"], "submission-1")
+        encoded = json.dumps(body)
+        self.assertNotIn("private canary", encoded)
+        self.assertNotIn("student_code", encoded)
+        self.assertNotIn("payload", encoded)
+
+    def test_resume_restores_only_the_same_owners_unfinished_workspace(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(api, "WORKSPACES_DIR", Path(root)), patch.object(
+            repo_cloner, "WORKSPACES_DIR", Path(root)
+        ):
+            workspace_id = str(uuid4())
+            workspace = Path(root) / workspace_id
+            workspace.mkdir()
+            (workspace / "main.py").write_text("value = 0\n", encoding="utf-8")
+            (workspace / "STUDENT_README.md").write_text("Fix the value.", encoding="utf-8")
+            (workspace / "challenge_state.json").write_text(json.dumps({
+                "workspace_path": str(workspace),
+                "github_url": "https://github.com/acme/demo",
+                "target_file": "main.py",
+                "original_code": "value = 1\n",
+                "sabotaged_code": "value = 0\n",
+            }), encoding="utf-8")
+            private_workspace_dir(workspace).mkdir(parents=True, exist_ok=True)
+            progress_path = private_workspace_dir(workspace) / "progress.json"
+            progress = {
+                "workspace_id": workspace_id,
+                "course_id": "local",
+                "status": "in_progress",
+                "student": {"provider": "development", "user_id": "test-user"},
+                "challenge": {"repo_url": "https://github.com/acme/demo", "target_file": "main.py"},
+                "files": {"main.py": "value = 2\n"},
+                "hints_used": 2,
+                "submission_count": 0,
+                "challenge_timer_minutes": 20,
+                "timer_deadline": None,
+                "chat_history": [{"role": "user", "content": "Why?"}],
+                "chat_log": [{"question": "Why?", "response": "Check the branch.", "gave_hint": False}],
+                "hint_log": [],
+                "confirmation_pending": False,
+            }
+            progress_path.write_text(json.dumps(progress), encoding="utf-8")
+            session = self.add_session()
+            session.identity["user_id"] = "someone-else"
+
+            denied = self.client.post(f"/api/challenges/{workspace_id}/resume")
+            self.assertEqual(denied.status_code, 404)
+            session.identity["user_id"] = "test-user"
+            with patch.dict(os.environ, {"COURSE_ID": "different-course"}):
+                cross_course = self.client.post(f"/api/challenges/{workspace_id}/resume")
+            self.assertEqual(cross_course.status_code, 404)
+            resumed = self.client.post(f"/api/challenges/{workspace_id}/resume")
+
+            self.assertEqual(resumed.status_code, 200)
+            self.assertEqual(resumed.json()["workspace_id"], workspace_id)
+            self.assertEqual(resumed.json()["code"], "value = 2\n")
+            self.assertEqual(session.hints_used, 2)
+            self.assertEqual(session.challenge_timer_minutes, 20)
+            self.assertEqual(session.chat_log[0]["question"], "Why?")
+            self.assertEqual((workspace / "main.py").read_text(encoding="utf-8"), "value = 2\n")
+
+            progress["status"] = "submitted"
+            progress_path.write_text(json.dumps(progress), encoding="utf-8")
+            closed = self.client.post(f"/api/challenges/{workspace_id}/resume")
+            self.assertEqual(closed.status_code, 409)
+
+    def test_thanking_after_a_hint_never_consumes_another_hint(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(repo_cloner, "WORKSPACES_DIR", root):
+            workspace = Path(root) / "challenge"
+            workspace.mkdir()
+            (workspace / "main.py").write_text("value = 0\n", encoding="utf-8")
+            (workspace / "challenge_state.json").write_text(json.dumps({"target_file": "main.py"}), encoding="utf-8")
+            session = self.add_session(workspace_path=str(workspace))
+            with patch.object(api, "get_hint", side_effect=[
+                {"response": "אפשר לתת רמז. האם תרצה שאמשיך?", "gave_hint": False},
+                {"response": "Check the order of the format fields.", "gave_hint": True, "hint_summary": "Field order"},
+            ]):
+                offered = self.client.post("/api/challenge/hints", json={"message": "אפשר עזרה?"}).json()
+                self.assertTrue(offered["confirmation_pending"])
+                accepted = self.client.post("/api/challenge/hints", json={"message": "מצויין"}).json()
+                self.assertEqual(accepted["hints_used"], 1)
+
+            with patch("orchestrator.hint_graph.get_llm") as model:
+                for message in ("תודה!", "תודה רבה", "Thanks!"):
+                    result = self.client.post("/api/challenge/hints", json={"message": message}).json()
+                    self.assertFalse(result["gave_hint"])
+                    self.assertEqual(result["hints_used"], 1)
+                    self.assertEqual(result["penalty"], 2)
+                model.assert_not_called()
+            self.assertEqual(len(session.hint_log), 1)
+            self.assertEqual(len(session.chat_log), 5)
+
+    def test_declined_hint_confirmation_does_not_count(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(repo_cloner, "WORKSPACES_DIR", root):
+            workspace = Path(root) / "challenge"
+            workspace.mkdir()
+            (workspace / "main.py").write_text("value = 0\n", encoding="utf-8")
+            (workspace / "challenge_state.json").write_text(json.dumps({"target_file": "main.py"}), encoding="utf-8")
+            session = self.add_session(workspace_path=str(workspace))
+            responses = [
+                {"response": "Would you like me to proceed with a hint?", "gave_hint": False, "hint_summary": ""},
+                {"response": "Okay, ask me about the UI instead.", "gave_hint": False, "hint_summary": ""},
+            ]
+            with patch.object(api, "get_hint", side_effect=responses):
+                self.client.post("/api/challenge/hints", json={"message": "Can you help?"})
+                result = self.client.post("/api/challenge/hints", json={"message": "No"}).json()
+            self.assertEqual(result["hints_used"], 0)
+            self.assertEqual(session.hint_log, [])
+
+    def test_unrecognized_confirmation_cannot_reveal_or_skip_charging_hint(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(repo_cloner, "WORKSPACES_DIR", root):
+            workspace = Path(root) / "challenge"
+            workspace.mkdir()
+            (workspace / "main.py").write_text("value = 0\n", encoding="utf-8")
+            (workspace / "challenge_state.json").write_text(json.dumps({"target_file": "main.py"}), encoding="utf-8")
+            session = self.add_session(workspace_path=str(workspace))
+            responses = [
+                {"response": "Would you like me to proceed with a hint?", "gave_hint": False, "hint_summary": ""},
+                {"response": "Check the loop boundary.", "gave_hint": False, "hint_summary": "Loop boundary"},
+            ]
+            with patch.object(api, "get_hint", side_effect=responses) as get_hint:
+                self.client.post("/api/challenge/hints", json={"message": "Can you help?"})
+                invalid = self.client.post("/api/challenge/hints", json={"message": "סבא"}).json()
+                self.assertEqual(get_hint.call_count, 1)
+                self.assertFalse(invalid["gave_hint"])
+                self.assertEqual(invalid["hints_used"], 0)
+                self.assertTrue(session.confirmation_pending)
+
+                accepted = self.client.post("/api/challenge/hints", json={"message": "סבבה"}).json()
+
+            self.assertTrue(accepted["gave_hint"])
+            self.assertEqual(accepted["hints_used"], 1)
+            self.assertEqual(accepted["penalty"], 2)
+
+    def test_every_hint_requires_fresh_confirmation_even_if_model_skips_it(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(repo_cloner, "WORKSPACES_DIR", root):
+            workspace = Path(root) / "challenge"
+            workspace.mkdir()
+            (workspace / "main.py").write_text("value = 0\n", encoding="utf-8")
+            (workspace / "challenge_state.json").write_text(json.dumps({"target_file": "main.py"}), encoding="utf-8")
+            session = self.add_session(workspace_path=str(workspace))
+            with patch.object(api, "get_hint", side_effect=[
+                {"response": "First private clue.", "gave_hint": True, "hint_summary": "First clue"},
+                {"response": "Second private clue.", "gave_hint": False, "hint_summary": "Second clue"},
+            ]) as model:
+                offer = self.client.post("/api/challenge/hints", json={"message": "Help me"}).json()
+                self.assertNotIn("First private clue", offer["response"])
+                self.assertTrue(offer["confirmation_pending"])
+                self.assertEqual(offer["hints_used"], 0)
+                accepted = self.client.post("/api/challenge/hints", json={"message": "yes"}).json()
+                self.assertEqual(accepted["response"], "First private clue.")
+                self.assertEqual(accepted["hints_used"], 1)
+                self.assertFalse(accepted["confirmation_pending"])
+                self.assertEqual(model.call_count, 1)
+                offer = self.client.post("/api/challenge/hints", json={"message": "Another hint"}).json()
+                self.assertNotIn("Second private clue", offer["response"])
+                self.assertEqual(offer["hints_used"], 1)
+                self.assertTrue(offer["confirmation_pending"])
+                accepted = self.client.post("/api/challenge/hints", json={"message": "סבבה"}).json()
+                self.assertEqual(accepted["response"], "Second private clue.")
+                self.assertEqual(accepted["hints_used"], 2)
+                self.assertEqual(accepted["penalty"], 6)
+                self.assertEqual(model.call_count, 2)
+            self.assertEqual(len(session.hint_log), 2)
+
+    def test_free_followup_question_is_not_paid_hint_consent(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(repo_cloner, "WORKSPACES_DIR", root):
+            workspace = Path(root) / "challenge"
+            workspace.mkdir()
+            (workspace / "main.py").write_text("value = 0\n", encoding="utf-8")
+            (workspace / "challenge_state.json").write_text(json.dumps({"target_file": "main.py"}), encoding="utf-8")
+            self.add_session(workspace_path=str(workspace))
+            with patch.object(api, "get_hint", side_effect=[
+                {"response": "Would you like me to explain the test interface?", "gave_hint": False},
+                {"response": "A private debugging clue.", "gave_hint": True, "hint_summary": "Private clue"},
+            ]):
+                free = self.client.post("/api/challenge/hints", json={"message": "How do I run tests?"}).json()
+                self.assertFalse(free["confirmation_pending"])
+                next_response = self.client.post("/api/challenge/hints", json={"message": "yes"}).json()
+                self.assertFalse(next_response["gave_hint"])
+                self.assertEqual(next_response["hints_used"], 0)
+                self.assertNotIn("A private debugging clue", next_response["response"])
+
+    def test_model_failure_never_charges_or_discloses_exception_details(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(repo_cloner, "WORKSPACES_DIR", root):
+            workspace = Path(root) / "challenge"
+            workspace.mkdir()
+            (workspace / "main.py").write_text("value = 0\n", encoding="utf-8")
+            (workspace / "challenge_state.json").write_text(json.dumps({"target_file": "main.py"}), encoding="utf-8")
+            session = self.add_session(workspace_path=str(workspace))
+            session.confirmation_pending = True
+            session.chat_history = [{"role": "assistant", "content": "Would you like a hint?", "gave_hint": False}]
+            model = MagicMock()
+            model.invoke.side_effect = RuntimeError("provider-private-details-do-not-display")
+            with patch("orchestrator.hint_graph.get_llm", return_value=model):
+                response = self.client.post("/api/challenge/hints", json={"message": "yes"})
+            self.assertEqual(response.status_code, 200)
+            self.assertFalse(response.json()["gave_hint"])
+            self.assertEqual(response.json()["hints_used"], 0)
+            self.assertNotIn("provider-private-details-do-not-display", response.text)
+            self.assertIsNone(session.active_job_id)
+            self.assertEqual(session.hint_log, [])
+
+    def test_hint_confirmation_requires_explicit_affirmation(self):
+        self.assertTrue(api._is_affirmation(" סבבה! "))
+        self.assertFalse(api._is_affirmation("סבא"))
+        self.assertFalse(api._is_affirmation("כן לא"))
+
+    def test_hint_cap_stays_at_five_and_penalty_at_thirty(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(repo_cloner, "WORKSPACES_DIR", root):
+            workspace = Path(root) / "challenge"
+            workspace.mkdir()
+            (workspace / "main.py").write_text("value = 0\n", encoding="utf-8")
+            (workspace / "challenge_state.json").write_text(json.dumps({"target_file": "main.py"}), encoding="utf-8")
+            session = self.add_session(workspace_path=str(workspace))
+            session.hints_used = 5
+            with patch.object(api, "get_hint", return_value={
+                "response": "Hint cap reached.", "gave_hint": False, "hint_summary": ""
+            }):
+                result = self.client.post("/api/challenge/hints", json={"message": "one more hint"}).json()
+            self.assertEqual(result["hints_used"], 5)
+            self.assertEqual(result["penalty"], 30)
+
+    def test_diff_endpoint_compares_current_code_to_received_snapshot(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(repo_cloner, "WORKSPACES_DIR", root):
+            workspace = Path(root) / "challenge"
+            workspace.mkdir()
+            (workspace / "main.py").write_text("value = 2\n", encoding="utf-8")
+            (workspace / "other.py").write_text("other = 1\n", encoding="utf-8")
+            (workspace / ".metadata").mkdir()
+            (workspace / ".metadata" / "main.py").write_text("value = 0\n", encoding="utf-8")
+            (workspace / "challenge_state.json").write_text(json.dumps({
+                "target_file": "main.py",
+                "sabotaged_code": "value = 0\n",
+                "sabotaged_files": {"main.py": "value = 0\n"},
+            }), encoding="utf-8")
+            self.add_session(workspace_path=str(workspace))
+            diff = self.client.post("/api/challenge/diff", json={
+                "file_path": "main.py", "code": "value = 2\n"
+            })
+            blocked = self.client.post("/api/challenge/diff", json={
+                "file_path": "challenge_run_secret.py", "code": "secret"
+            })
+            unavailable = self.client.post("/api/challenge/diff", json={
+                "file_path": "other.py", "code": "other = 2\n"
+            })
+
+        self.assertEqual(diff.status_code, 200)
+        self.assertTrue(diff.json()["has_changes"])
+        self.assertIn("+value = 2", diff.json()["diff"])
+        self.assertIn("-value = 0", diff.json()["diff"])
+        self.assertEqual(blocked.status_code, 404)
+        self.assertEqual(unavailable.status_code, 404)
+
+    def test_expected_solution_fallback_never_returns_full_file_diff(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(repo_cloner, "WORKSPACES_DIR", root):
+            workspace = Path(root) / "challenge"
+            workspace.mkdir()
+            code = "def result():\n    return value\n\n" + "# filler\n" * 80
+            (workspace / "main.py").write_text(code, encoding="utf-8")
+            (workspace / "challenge_state.json").write_text(json.dumps({
+                "target_file": "main.py",
+                "original_code": code,
+                "sabotaged_code": code,
+            }), encoding="utf-8")
+            challenge = ChallengeWorkspace(workspace)
+            with patch.object(api, "expected_fixed_code", return_value=None):
+                diff = api._focused_expected_diff(challenge, code)
+
+        self.assertEqual(diff, "")
+
+    def test_public_test_preview_is_read_only_public_only_and_redacts_local_paths(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(repo_cloner, "WORKSPACES_DIR", root):
+            workspace = Path(root) / "challenge"
+            workspace.mkdir()
+            (workspace / "main.py").write_text("def expand(path): return path\n", encoding="utf-8")
+            (workspace / "challenge_state.json").write_text(json.dumps({
+                "target_file": "main.py",
+                "bug_func_names": ["expand"],
+                "public_tests": [{
+                    "function_name": "expand",
+                    "args": repr((str(workspace / "source"),)),
+                    "expected": repr(json.dumps({
+                        "_eco_version": "1.1.0",
+                        "cwd": str(workspace),
+                        "guid": "generated-guid",
+                        "python": {"argv": "generated-command"},
+                    }, sort_keys=True)),
+                    "expected_is_repr": True,
+                }],
+            }), encoding="utf-8")
+            private = private_workspace_dir(workspace)
+            private.mkdir(parents=True, exist_ok=True)
+            (private / "secret_tests.json").write_text(json.dumps({"secret_tests": [{"function_name": "secret_only"}]}), encoding="utf-8")
+            self.add_session(workspace_path=str(workspace))
+
+            response = self.client.get("/api/challenge/public-tests")
+            blocked_secret_file = self.client.get("/api/challenge/files/challenge_run_secret.py")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["functions"], ["expand"])
+        self.assertEqual(response.json()["total"], 1)
+        self.assertIn("Test 1: expand", response.json()["source"])
+        self.assertIn("<runtime>", response.json()["source"])
+        self.assertNotIn(str(workspace), response.json()["source"])
+        self.assertNotIn("secret_only", response.text)
+        self.assertEqual(blocked_secret_file.status_code, 403)
+
+    def test_local_diagnosis_shows_file_function_and_expected_diff(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(repo_cloner, "WORKSPACES_DIR", root), patch.dict(
+            os.environ, {"COURSE_INSTRUCTOR_IDENTITIES": "development:test-user"}, clear=True
+        ):
+            workspace = Path(root) / "challenge"
+            workspace.mkdir()
+            buggy_code = "def result(): return 0\n"
+            (workspace / "main.py").write_text(buggy_code, encoding="utf-8")
+            (workspace / "challenge_state.json").write_text(json.dumps({
+                "target_file": "main.py",
+                "sabotaged_code": buggy_code,
+                "sabotaged_files": {"main.py": buggy_code},
+                "bug_func_names": ["result"],
+                "bug_description": "The function should return the original value.",
+            }), encoding="utf-8")
+            self.add_session(workspace_path=str(workspace))
+            with patch.object(api, "expected_fixed_code", return_value="def result(): return 42\n"):
+                response = self.client.get("/api/challenge/dev-diagnosis")
+            saved_code = (workspace / "main.py").read_text(encoding="utf-8")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["file_path"], "main.py")
+        self.assertEqual(response.json()["functions"], ["result"])
+        self.assertEqual(response.json()["bug_description"], "The function should return the original value.")
+        self.assertIn("+def result(): return 42", response.json()["diff"])
+        self.assertEqual(saved_code, buggy_code)
+
+    def test_local_diagnosis_restores_reordered_blocks_in_refactored_challenge(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(repo_cloner, "WORKSPACES_DIR", root), patch.dict(
+            os.environ, {"COURSE_INSTRUCTOR_IDENTITIES": "development:test-user"}, clear=True
+        ):
+            workspace = Path(root) / "challenge"
+            workspace.mkdir()
+            prefix = "def refactored_helper():\n    return 'unchanged'\n\n"
+            original = (
+                "def result(fspec, conv):\n"
+                "    ret = '{'\n"
+                "    if conv:\n        ret += '!' + conv\n"
+                "    if fspec:\n        ret += ':' + fspec\n"
+                "    return ret + '}'\n"
+            )
+            buggy = (
+                "def result(fspec, conv):\n"
+                "    ret = '{'\n"
+                "    if fspec:\n        ret += ':' + fspec\n"
+                "    if conv:\n        ret += '!' + conv\n"
+                "    return ret + '}'\n"
+            )
+            (workspace / "main.py").write_text(prefix + buggy, encoding="utf-8")
+            (workspace / "challenge_state.json").write_text(json.dumps({
+                "target_file": "main.py",
+                "sabotaged_code": prefix + buggy,
+                "sabotaged_files": {"main.py": prefix + buggy},
+                "bug_func_names": ["result"],
+                "bug_func_sources_list": [buggy],
+                "original_bug_func_sources_list": [original],
+                "refactoring_enabled": True,
+            }), encoding="utf-8")
+            self.add_session(workspace_path=str(workspace))
+            self.assertEqual(api.expected_fixed_code(ChallengeWorkspace(workspace)), prefix + original)
+            response = self.client.get("/api/challenge/dev-diagnosis")
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json()["functions"], ["result"])
+            self.assertIn("+    if conv:", response.json()["diff"])
+            self.assertEqual((workspace / "main.py").read_text(encoding="utf-8"), prefix + buggy)
+
+    def test_local_diagnosis_is_blocked_in_spaces(self):
+        session = self.add_session()
+        with patch.dict(os.environ, {
+            "SPACE_ID": "owner/space",
+            "DEV_DIAGNOSTICS_ENABLED": "1",
+        }, clear=True):
+            response = self.client.get("/api/challenge/dev-diagnosis")
+            config = self.client.get("/api/config").json()
+
+        self.assertEqual(response.status_code, 403)
+        self.assertFalse(config["dev_diagnostics"])
+
+    def test_public_tests_rerun_against_latest_submitted_editor_code(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(repo_cloner, "WORKSPACES_DIR", root):
+            workspace = Path(root) / "challenge"
+            workspace.mkdir()
+            (workspace / "main.py").write_text("value = 0\n", encoding="utf-8")
+            (workspace / "challenge_state.json").write_text(json.dumps({
+                "target_file": "main.py", "sabotaged_code": "value = 0\n"
+            }), encoding="utf-8")
+            self.add_session(workspace_path=str(workspace))
+            observed_code = []
+
+            def fake_run_tests(workspace_path):
+                observed_code.append(Path(workspace_path, "main.py").read_text(encoding="utf-8"))
+                return {"passed": 0, "total": 1, "score": 0, "output": "fail", "all_passed": False}
+
+            with patch.object(api, "run_tests", side_effect=fake_run_tests):
+                first = self.client.post("/api/challenge/run-tests", json={
+                    "file_path": "main.py", "code": "value = 1\n"
+                })
+                second = self.client.post("/api/challenge/run-tests", json={
+                    "file_path": "main.py", "code": "value = 2\n"
+                })
+
+            self.assertEqual(first.status_code, 200)
+            self.assertEqual(second.status_code, 200)
+            self.assertEqual(observed_code, ["value = 1\n", "value = 2\n"])
+
+    def test_submit_scores_and_persists_supabase_and_local_record(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(repo_cloner, "WORKSPACES_DIR", root):
+            workspace = Path(root) / "challenge"
+            workspace.mkdir()
+            (workspace / "main.py").write_text("def result(): return 2\n", encoding="utf-8")
+            (workspace / "STUDENT_README.md").write_text("Fix result().", encoding="utf-8")
+            (workspace / "challenge_state.json").write_text(json.dumps({
+                "github_url": "https://github.com/acme/demo",
+                "target_file": "main.py",
+                "original_code": "def result(): return 1\n",
+                "sabotaged_code": "def result(): return 0\n",
+                "bug_func_name": "result",
+                "bug_func_names": ["result"],
+                "bug_description": "The function returns zero.",
+                "challenge_summary": "Restore the expected return value.",
+                "public_tests": [],
+                "secret_tests": [],
+            }), encoding="utf-8")
+            self.add_session(workspace_path=str(workspace))
+            evaluation = {
+                "llm_score": 88,
+                "llm_explanation": "The returned value is fixed.",
+                "test_score": 100,
+                "hint_penalty": 0,
+                "total_score": 100,
+                "passed": 2,
+                "total_tests": 2,
+                "all_passed": True,
+                "public_passed": 1,
+                "public_total": 1,
+                "secret_passed": 1,
+                "secret_total": 1,
+                "public_output": "Test 1: PASS",
+                "secret_output": "Test 2: PASS",
+                "test_output": "All pass",
+                "per_test_before": [],
+                "per_test_after": [{"num": 1, "status": "PASS"}, {"num": 2, "status": "PASS"}],
+                "before_passed": 0,
+                "before_total": 2,
+                "changed_function_names": ["result"],
+                "changed_functions": [],
+                "bug_function_names": ["result"],
+                "touched_bug_function": True,
+                "correct_location": True,
+            }
+            with patch.dict(os.environ, {"GOOGLE_SHEET_ID": ""}), patch.object(
+                api, "evaluate_submission", return_value=evaluation
+            ), patch.object(api, "upload_submission_to_supabase", return_value=(True, "")) as upload, patch.object(
+                api, "expected_fixed_code", return_value="def result(): return 1\n"
+            ):
+                api.app.state.executor = self.ImmediateExecutor()
+                response = self.client.post("/api/challenge/submit", json={
+                    "file_path": "main.py",
+                    "code": "def result(): return 2\n",
+                    "self_assessment": {"confidence": 4, "known_limitations": "None known."},
+                })
+                self.assertEqual(response.status_code, 202)
+                job = self.client.get(f"/api/jobs/{response.json()['job_id']}").json()
+
+            self.assertEqual(job["status"], "completed")
+            body = job["result"]
+            self.assertEqual(body["score"], 100)
+            self.assertEqual(body["test_score"], 100)
+            self.assertTrue(body["supabase_saved"])
+            self.assertEqual(body["tests"], [{"num": 1, "status": "PASS"}])
+            self.assertNotIn("secret_output", body)
+            self.assertNotIn("expected_fixed_code", body)
+            self.assertIn("+def result(): return 1", body["expected_diff"])
+            upload_record = upload.call_args.args[0]
+            self.assertEqual(upload_record["student"]["provider_user_id"], "test-user")
+            self.assertEqual(upload_record["scoring"]["total_score"], 100)
+            self.assertEqual(upload_record["submission"]["self_assessment"], {"confidence": 4, "known_limitations": "None known."})
+            self.assertTrue(upload_record["submission"]["submitted_at"])
+            saved_records = list((workspace / "submissions").glob("*.json"))
+            self.assertEqual(len(saved_records), 1)
+            saved = json.loads(saved_records[0].read_text(encoding="utf-8"))
+            self.assertEqual(saved["submission"]["student_code"], "def result(): return 2\n")
+            self.assertEqual(saved["submission"]["self_assessment"]["confidence"], 4)
+            self.assertEqual(saved["cloud"]["supabase"]["status"], "success")
+            self.assertEqual(self.client.post("/api/challenge/submit", json={
+                "file_path": "main.py",
+                "code": "def result(): return 3\n",
+                "self_assessment": {"confidence": 1, "known_limitations": ""},
+            }).status_code, 409)
+            submission_id = body["submission_id"]
+            reflection = {
+                "understanding_rating": 5,
+                "independent_fix_rating": 4,
+                "core_bug_explanation": "The function returned a constant instead of the computed result.",
+            }
+            with patch.object(api, "upload_submission_to_supabase", return_value=(True, "")) as reflection_upload:
+                response = self.client.post(f"/api/submissions/{submission_id}/reflection", json=reflection)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(
+                reflection_upload.call_args.args[0]["submission"]["post_submit_reflection"], reflection
+            )
+            saved_after_reflection = json.loads(saved_records[0].read_text(encoding="utf-8"))
+            self.assertEqual(saved_after_reflection["submission"]["student_code"], "def result(): return 2\n")
+            self.assertEqual(saved_after_reflection["submission"]["post_submit_reflection"], reflection)
+            self.assertEqual(saved_after_reflection["cloud"]["supabase"]["status"], "success")
+            self.assertEqual(self.client.post(f"/api/submissions/{submission_id}/reflection", json=reflection).status_code, 409)
+            events_path = private_workspace_dir(workspace) / "event_log.jsonl"
+            event_types = [json.loads(line)["event_type"] for line in events_path.read_text(encoding="utf-8").splitlines()]
+            self.assertTrue({"submission_received", "submission_completed", "reflection_saved"}.issubset(event_types))
+            self.assertTrue(self.client.get("/api/session").json()["submission_locked"])
+            checkpoint = json.loads((private_workspace_dir(workspace) / "progress.json").read_text(encoding="utf-8"))
+            self.assertEqual(checkpoint["status"], "submitted")
+            self.assertEqual(checkpoint["last_submission_result"]["submission_id"], submission_id)
+            self.assertTrue(checkpoint["reflection_saved"])
+            self.assertEqual(self.client.put("/api/challenge/files/main.py", json={"content": "def result(): return 3\n"}).status_code, 409)
+            self.assertEqual(self.client.post("/api/challenge/run-tests", json={"file_path": "main.py"}).status_code, 409)
+            self.assertEqual(self.client.post("/api/challenge/reset").status_code, 409)
+            self.assertEqual(self.client.post("/api/challenge/hints", json={"message": "one more hint"}).status_code, 409)
+
+    def test_submit_completes_tests_without_a_model_key_or_advisory_call(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(repo_cloner, "WORKSPACES_DIR", root):
+            workspace = Path(root) / "challenge"
+            workspace.mkdir()
+            (workspace / "main.py").write_text("def result(): return 0\n", encoding="utf-8")
+            (workspace / "STUDENT_README.md").write_text("Fix result.", encoding="utf-8")
+            (workspace / "challenge_state.json").write_text(json.dumps({
+                "target_file": "main.py", "original_code": "def result(): return 1\n",
+                "sabotaged_code": "def result(): return 0\n", "bug_func_names": ["result"],
+            }), encoding="utf-8")
+            self.add_session(api_key="", workspace_path=str(workspace))
+            evaluation = {
+                "llm_score": None, "llm_explanation": "Not requested.", "test_score": 100,
+                "hint_penalty": 0, "total_score": 100, "passed": 1, "total_tests": 1,
+                "all_passed": True, "public_passed": 1, "public_total": 1,
+                "secret_passed": 0, "secret_total": 0, "public_output": "PASS",
+                "test_output": "PASS", "per_test_after": [{"num": 1, "status": "PASS"}],
+                "per_test_before": [], "before_passed": 0, "before_total": 1,
+                "changed_function_names": ["result"], "changed_functions": [],
+                "bug_function_names": ["result"], "touched_bug_function": True,
+                "correct_location": True,
+            }
+            with patch.dict(os.environ, {"GOOGLE_SHEET_ID": ""}), patch.object(
+                api, "evaluate_submission", return_value=evaluation
+            ) as evaluate, patch.object(api, "upload_submission_to_supabase", return_value=(False, "offline")), patch.object(
+                api, "expected_fixed_code", return_value="def result(): return 1\n"
+            ):
+                api.app.state.executor = self.ImmediateExecutor()
+                response = self.client.post("/api/challenge/submit", json={
+                    "file_path": "main.py", "code": "def result(): return 1\n",
+                    "self_assessment": {"confidence": 4, "known_limitations": ""},
+                })
+                job = self.client.get(f"/api/jobs/{response.json()['job_id']}").json()
+
+            self.assertEqual(response.status_code, 202)
+            self.assertEqual(job["status"], "completed")
+            self.assertEqual(job["result"]["score"], 100)
+            self.assertIsNone(job["result"]["llm_score"])
+            self.assertEqual(job["result"]["llm_review_status"], "not_requested")
+            self.assertFalse(job["result"]["supabase_saved"])
+            self.assertIs(evaluate.call_args.kwargs["include_llm_review"], False)
+
+    def test_score_review_quota_exhaustion_never_calls_advisory_model(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(repo_cloner, "WORKSPACES_DIR", root):
+            workspace = Path(root) / "challenge"
+            workspace.mkdir()
+            (workspace / "main.py").write_text("def result(): return 1\n", encoding="utf-8")
+            (workspace / "challenge_state.json").write_text(json.dumps({"target_file": "main.py"}), encoding="utf-8")
+            session = self.add_session(workspace_path=str(workspace))
+            session.challenge_round_id = str(uuid4())
+            session.submission_locked = True
+            session.last_submission_id = "submission-1"
+            session.last_submission_result = {"submission_id": "submission-1", "score": 80}
+            records = workspace / "submissions"
+            records.mkdir()
+            (records / "submission-1.json").write_text(json.dumps({
+                "submission": {"bug_function_names": ["result"], "changed_function_names": ["result"]},
+            }), encoding="utf-8")
+            with patch.object(api, "claim_submission_score_review", return_value={
+                "claimed": False, "reason": "quota_exhausted", "units_limit": 2, "units_used": 2,
+            }), patch.object(api, "review_submission_record") as review:
+                response = self.client.post("/api/submissions/submission-1/score-review")
+
+            self.assertEqual(response.status_code, 429)
+            review.assert_not_called()
+            self.assertEqual(session.last_submission_result["score"], 80)
+
+    def test_second_submission_while_first_is_queued_cannot_overwrite_code(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(repo_cloner, "WORKSPACES_DIR", root):
+            workspace = Path(root) / "challenge"
+            workspace.mkdir()
+            (workspace / "main.py").write_text("value = 0\n", encoding="utf-8")
+            (workspace / "challenge_state.json").write_text(json.dumps({"target_file": "main.py"}), encoding="utf-8")
+            session = self.add_session(workspace_path=str(workspace))
+            queued_executor = MagicMock()
+            api.app.state.executor = queued_executor
+            first = self.client.post("/api/challenge/submit", json={
+                "file_path": "main.py", "code": "value = 1\n",
+                "self_assessment": {"confidence": 3, "known_limitations": ""},
+            })
+            self.assertEqual(first.status_code, 202)
+            jobs_before = set(api.app.state.jobs)
+            second = self.client.post("/api/challenge/submit", json={
+                "file_path": "main.py", "code": "value = 2\n",
+                "self_assessment": {"confidence": 3, "known_limitations": ""},
+            })
+            self.assertEqual(second.status_code, 409)
+            self.assertEqual((workspace / "main.py").read_text(encoding="utf-8"), "value = 1\n")
+            self.assertEqual(set(api.app.state.jobs), jobs_before)
+            self.assertEqual(session.active_job_id, first.json()["job_id"])
+            queued_executor.submit.assert_called_once()
+
+    def test_submit_rejects_non_target_file(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(repo_cloner, "WORKSPACES_DIR", root):
+            workspace = Path(root) / "challenge"
+            workspace.mkdir()
+            (workspace / "main.py").write_text("value = 0\n", encoding="utf-8")
+            (workspace / "helper.py").write_text("value = 1\n", encoding="utf-8")
+            (workspace / "challenge_state.json").write_text(json.dumps({
+                "target_file": "main.py", "sabotaged_code": "value = 0\n"
+            }), encoding="utf-8")
+            self.add_session(workspace_path=str(workspace))
+            response = self.client.post("/api/challenge/submit", json={
+                "file_path": "helper.py",
+                "code": "value = 2\n",
+                "self_assessment": {"confidence": 3, "known_limitations": ""},
+            })
+        self.assertEqual(response.status_code, 422)
+
+    def test_submit_rejects_after_server_deadline_without_writing_code(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(repo_cloner, "WORKSPACES_DIR", root):
+            workspace = Path(root) / "challenge"
+            workspace.mkdir()
+            original = "def result(): return 0\n"
+            (workspace / "main.py").write_text(original, encoding="utf-8")
+            (workspace / "challenge_state.json").write_text(json.dumps({
+                "target_file": "main.py", "sabotaged_code": original
+            }), encoding="utf-8")
+            session = self.add_session(workspace_path=str(workspace))
+            session.timer_deadline = api.time.time() - 1
+
+            with patch.object(api, "evaluate_submission") as evaluate:
+                response = self.client.post("/api/challenge/submit", json={
+                    "file_path": "main.py",
+                    "code": "def result(): return 42\n",
+                    "self_assessment": {"confidence": 5, "known_limitations": ""},
+                })
+
+            self.assertEqual(response.status_code, 409)
+            self.assertEqual(response.json()["detail"], "Challenge time limit has expired")
+            self.assertEqual((workspace / "main.py").read_text(encoding="utf-8"), original)
+            evaluate.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

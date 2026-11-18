@@ -45,11 +45,21 @@ def _rmtree_with_retry(path: str, retries: int = 3, delay: float = 1.5) -> None:
 def clone_repo(state: ArchitectState) -> ArchitectState:
     url = state["github_url"].rstrip("/")
     repo_name = url.split("/")[-1].removesuffix(".git")
-    dest = os.path.join(WORKSPACES_DIR, repo_name)
-
     os.makedirs(WORKSPACES_DIR, exist_ok=True)
 
-    if os.path.exists(dest):
+    requested_dest = state.get("clone_path", "")
+    if requested_dest:
+        workspaces_root = os.path.realpath(WORKSPACES_DIR)
+        dest = os.path.realpath(requested_dest)
+        if dest == workspaces_root or os.path.commonpath([workspaces_root, dest]) != workspaces_root:
+            raise ValueError("Requested clone path must be inside the workspaces directory")
+        if os.path.exists(dest):
+            raise FileExistsError(f"Requested workspace already exists: {dest}")
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+    else:
+        dest = os.path.join(WORKSPACES_DIR, repo_name)
+
+    if not requested_dest and os.path.exists(dest):
         print(f"[cloner] Removing existing clone at {dest}")
         _rmtree_with_retry(dest)
 

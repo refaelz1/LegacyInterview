@@ -47,13 +47,6 @@ You can edit the code in two ways:
 To run the tests at any time, either:
 
 - Go to the **🧪 Test Results** tab in the challenge UI and click **▶ Run Tests**.
-- Or To run the tests at any time, by: 
-```bash
-python {repo_name}\challenge_run.py
-```
-
-The test cases are also visible in the **💻 Code Editor** tab — open `{repo_name}\challenge_run.py`
-to read them.
 
 ---
 

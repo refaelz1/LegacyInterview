@@ -11,6 +11,7 @@ The graph:
   START → node_check_hint_policy → node_generate_hint → END
 """
 
+import logging
 from typing import TypedDict
 
 from langgraph.graph import StateGraph, END
@@ -20,6 +21,23 @@ from llm_config import get_llm
 # Cumulative penalty table — index = number of hints used (mirrors scoring.py)
 _HINT_PENALTY = [0, 2, 6, 12, 20, 30]
 MAX_HINTS = 5
+logger = logging.getLogger(__name__)
+
+
+def is_hint_confirmation(message: str) -> bool:
+    text = message.casefold()
+    asks_confirmation = any(phrase in text for phrase in (
+        "would you like", "shall i", "want me to", "proceed", "האם תרצה", "האם תרצי", "האם להמשיך",
+    ))
+    mentions_hint = any(term in text for term in ("hint", "penalty", "רמז", "קנס"))
+    return asks_confirmation and mentions_hint
+
+
+def courtesy_response(message: str) -> str | None:
+    normalized = " ".join(message.casefold().split()).strip(" \t.,!?;:")
+    if normalized not in {"thanks", "thank you", "thanks a lot", "thank you very much", "תודה", "תודה רבה", "תודה רבה לך"}:
+        return None
+    return "בשמחה!" if any("\u0590" <= character <= "\u05ff" for character in normalized) else "You're welcome!"
 
 
 # ── State ─────────────────────────────────────────────────────────────────────
@@ -220,7 +238,7 @@ def node_generate_hint(state: HintState) -> HintState:
     _affirmations = {
         "yes", "y", "yeah", "yep", "sure", "ok", "okay", "proceed", "go ahead", "do it",
         "please do", "continue", "hint", "give me a hint",
-        "כן", "כן בבקשה", "תמשיך", "תן רמז", "תן לי רמז", "יאללה", "סבבה",
+        "כן", "כן בבקשה", "תמשיך", "תן רמז", "תן לי רמז", "יאללה", "סבבה", "מצוין", "מצויין",
     }
     _is_affirmation = (
         last_user_msg in _affirmations
@@ -238,12 +256,7 @@ def node_generate_hint(state: HintState) -> HintState:
     _prev_was_confirmation = False
     for _m in reversed(state["messages"][:-1]):
         if isinstance(_m, dict) and _m.get("role") == "assistant":
-            if "gave_hint" in _m:
-                _prev_was_confirmation = not _m["gave_hint"]
-            else:
-                _cl = _msg_text(_m).lower()
-                _prev_was_confirmation = any(kw in _cl for kw in
-                    ["would you like", "proceed", "penalty to your score"])
+            _prev_was_confirmation = not _m.get("gave_hint", False) and is_hint_confirmation(_msg_text(_m))
             break
 
     # When the previous AI message was a confirmation question, the student's current
@@ -276,13 +289,13 @@ SCORING & PENALTY RULES (share this with the student if they ask):
 
 CHALLENGE INTERFACE — you know how the UI works and can guide the student:
 - **📋 Challenge tab** — shows the challenge README with mission, constraints, and scoring info.
-- **💻 Code Editor tab** — browse and edit any file in the workspace. Use the file dropdown to
-  switch files. Click 💾 Save to save changes. `challenge_run.py` is also visible here.
+- **💻 Code Editor tab** — browse and edit student source files in the workspace. Use the file dropdown to
+    switch files. Click 💾 Save to save changes. Test-runner files are not editable in the challenge UI.
 - **🧪 Test Results tab** — click ▶ Run Tests to execute the public test suite and see pass/fail output.
 - **👁️ My Changes tab** — shows a diff of all edits made since the challenge started.
 - **🚀 Submit Fix button** — submits the current saved code for final AI evaluation.
 - The student can also edit files in their local IDE; changes are picked up automatically on submit.
-- To run tests locally: `python challenge_run.py` from the workspace directory.
+- Run tests through the challenge UI; test runners and secret tests are managed by the server.
 
 You can help the student with any of the above — navigating the UI, running tests, saving files,
 understanding what a tab shows, or how to submit. These answers are free and do not count as hints.
@@ -364,7 +377,8 @@ At the very end of your response, write the following lines (each on its own lin
             gave_hint = True
         return {**state, "response": raw, "gave_hint": gave_hint, "hint_summary": hint_summary}
     except Exception as exc:
-        return {**state, "response": f"Sorry, I had trouble generating a hint: {exc}", "gave_hint": False, "hint_summary": ""}
+        logger.warning("Hint generation failed: %s", type(exc).__name__)
+        return {**state, "response": "Sorry, I had trouble generating a hint. Please try again; no hint was charged.", "gave_hint": False, "hint_summary": ""}
 
 
 # ── Graph builder ─────────────────────────────────────────────────────────────
@@ -401,6 +415,10 @@ def get_hint(
     Returns:
         The assistant's hint as a string.
     """
+    response = courtesy_response(user_message)
+    if response is not None:
+        return {"response": response, "gave_hint": False, "hint_summary": ""}
+
     # Convert Gradio history to our message list.
     # Gradio 6 uses dicts {"role": ..., "content": ...};
     # older versions used [user, assistant] pairs — handle both.

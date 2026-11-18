@@ -4,7 +4,10 @@ create table if not exists public.submissions (
     student_name text not null,
     auth_provider text,
     provider_user_id text,
+    course_id text not null default 'local',
+    workspace_id text,
     challenge_id text,
+    round_id uuid,
     repo_url text,
     target_file text,
     attempt_number integer not null default 1,
@@ -21,13 +24,19 @@ create table if not exists public.submissions (
 
 alter table public.submissions
     add column if not exists review_report text;
+alter table public.submissions
+    add column if not exists round_id uuid;
+alter table public.submissions
+    add column if not exists workspace_id text;
+alter table public.submissions add column if not exists course_id text not null default 'local';
 
 update public.submissions
 set review_report = concat_ws(
         E'\n\n',
         'SUBMISSION REVIEW: ' || submission_id,
         'Student: ' || coalesce(payload #>> '{student,name}', student_name),
-        'Hugging Face: ' || coalesce(payload #>> '{student,provider_user_id}', '(not provided)'),
+        coalesce(payload #>> '{student,auth_provider}', auth_provider, 'Unknown provider') || ': ' ||
+            coalesce(payload #>> '{student,provider_user_id}', '(not provided)'),
         'Challenge: ' || coalesce(payload #>> '{challenge,challenge_id}', challenge_id, '(not provided)'),
         'Repository: ' || coalesce(payload #>> '{challenge,repo_url}', repo_url, '(not provided)'),
         'What was the bug:' || E'\n' || coalesce(payload #>> '{challenge,bug_description}', '(not provided)'),
@@ -48,7 +57,444 @@ create index if not exists submissions_submitted_at_idx
     on public.submissions (submitted_at desc);
 create index if not exists submissions_challenge_id_idx
     on public.submissions (challenge_id);
+create index if not exists submissions_workspace_idx
+    on public.submissions (workspace_id, submitted_at desc);
+create index if not exists submissions_course_round_idx
+    on public.submissions (course_id, round_id, submitted_at desc);
 
 alter table public.submissions enable row level security;
 revoke all on table public.submissions from anon, authenticated;
 grant select, insert, update on table public.submissions to service_role;
+
+create table if not exists public.challenge_attempts (
+    workspace_id text primary key,
+    started_at timestamptz not null,
+    updated_at timestamptz not null,
+    auth_provider text,
+    provider_user_id text,
+    course_id text not null default 'local',
+    student_name text not null,
+    status text not null check (status in ('in_progress', 'submitted')),
+    hints_used integer not null default 0,
+    repo_url text,
+    target_file text,
+    round_id uuid,
+    submission_count integer not null default 0,
+    reflection_saved boolean not null default false,
+    payload jsonb not null
+);
+
+alter table public.challenge_attempts add column if not exists repo_url text;
+alter table public.challenge_attempts add column if not exists target_file text;
+alter table public.challenge_attempts add column if not exists round_id uuid;
+alter table public.challenge_attempts add column if not exists submission_count integer not null default 0;
+alter table public.challenge_attempts add column if not exists reflection_saved boolean not null default false;
+alter table public.challenge_attempts add column if not exists course_id text not null default 'local';
+
+create index if not exists challenge_attempts_student_idx
+    on public.challenge_attempts (auth_provider, provider_user_id, updated_at desc);
+create index if not exists challenge_attempts_course_round_idx
+    on public.challenge_attempts (course_id, round_id, updated_at desc);
+create index if not exists submissions_student_history_idx
+    on public.submissions (auth_provider, provider_user_id, submitted_at desc);
+alter table public.challenge_attempts enable row level security;
+revoke all on table public.challenge_attempts from anon, authenticated;
+grant select, insert, update on table public.challenge_attempts to service_role;
+
+create table if not exists public.challenge_rounds (
+    round_id uuid primary key,
+    course_id text not null default 'local',
+    created_at timestamptz not null default now(),
+    repo_url text not null,
+    target_file text not null,
+    artifact_hash text not null,
+    tests_hash text not null,
+    timer_minutes integer not null default 0 check (timer_minutes between 0 and 120),
+    quota_units_per_student integer not null default 20 check (quota_units_per_student between 0 and 100),
+    status text not null default 'prepared' check (status in ('prepared', 'open', 'closed')),
+    published_by text,
+    opened_by text,
+    closed_by text,
+    opened_at timestamptz,
+    closed_at timestamptz,
+    storage_path text not null unique
+);
+
+alter table public.challenge_rounds
+    add column if not exists quota_units_per_student integer not null default 20 check (quota_units_per_student between 0 and 100);
+alter table public.challenge_rounds drop constraint if exists challenge_rounds_quota_units_per_student_check;
+alter table public.challenge_rounds drop constraint if exists challenge_rounds_quota_units_per_student_cap_check;
+alter table public.challenge_rounds
+    add constraint challenge_rounds_quota_units_per_student_cap_check check (quota_units_per_student between 0 and 100);
+alter table public.challenge_rounds
+    add column if not exists status text not null default 'open' check (status in ('prepared', 'open', 'closed'));
+alter table public.challenge_rounds alter column status set default 'prepared';
+alter table public.challenge_rounds add column if not exists published_by text;
+alter table public.challenge_rounds add column if not exists opened_by text;
+alter table public.challenge_rounds add column if not exists closed_by text;
+alter table public.challenge_rounds add column if not exists opened_at timestamptz;
+alter table public.challenge_rounds add column if not exists closed_at timestamptz;
+alter table public.challenge_rounds add column if not exists course_id text not null default 'local';
+create index if not exists challenge_rounds_course_idx
+    on public.challenge_rounds (course_id, created_at desc);
+
+alter table public.challenge_rounds enable row level security;
+revoke all on table public.challenge_rounds from anon, authenticated;
+grant select, insert, update, delete on table public.challenge_rounds to service_role;
+
+create table if not exists public.round_student_quotas (
+    round_id uuid not null references public.challenge_rounds(round_id) on delete cascade,
+    auth_provider text not null,
+    provider_user_id text not null,
+    units_limit integer not null check (units_limit between 0 and 100),
+    units_used integer not null default 0 check (units_used >= 0),
+    updated_at timestamptz not null default now(),
+    primary key (round_id, auth_provider, provider_user_id),
+    check (units_used <= units_limit)
+);
+create index if not exists round_student_quotas_student_idx
+    on public.round_student_quotas (auth_provider, provider_user_id, updated_at desc);
+alter table public.round_student_quotas drop constraint if exists round_student_quotas_units_limit_check;
+alter table public.round_student_quotas drop constraint if exists round_student_quotas_units_limit_cap_check;
+alter table public.round_student_quotas
+    add constraint round_student_quotas_units_limit_cap_check check (units_limit between 0 and 100);
+alter table public.round_student_quotas enable row level security;
+revoke all on table public.round_student_quotas from anon, authenticated;
+grant select, insert, update on table public.round_student_quotas to service_role;
+
+create table if not exists public.round_quota_operations (
+    operation_id uuid primary key,
+    round_id uuid not null,
+    auth_provider text not null,
+    provider_user_id text not null,
+    operation_type text not null check (operation_type in ('chat', 'hint_generation', 'score_review')),
+    units integer not null check (units > 0),
+    created_at timestamptz not null default now(),
+    foreign key (round_id, auth_provider, provider_user_id)
+        references public.round_student_quotas(round_id, auth_provider, provider_user_id) on delete cascade
+);
+create index if not exists round_quota_operations_usage_idx
+    on public.round_quota_operations (round_id, auth_provider, provider_user_id, created_at desc);
+alter table public.round_quota_operations enable row level security;
+revoke all on table public.round_quota_operations from anon, authenticated;
+grant select, insert on table public.round_quota_operations to service_role;
+
+create table if not exists public.submission_score_reviews (
+    submission_id text primary key references public.submissions(submission_id) on delete cascade,
+    auth_provider text not null,
+    provider_user_id text not null,
+    round_id uuid references public.challenge_rounds(round_id),
+    operation_id uuid not null unique,
+    status text not null check (status in ('processing', 'completed', 'failed')),
+    units integer not null check (units in (0, 2)),
+    llm_score integer check (llm_score between 0 and 100),
+    explanation text,
+    error_code text,
+    created_at timestamptz not null default now(),
+    updated_at timestamptz not null default now()
+);
+alter table public.submission_score_reviews enable row level security;
+alter table public.submission_score_reviews drop constraint if exists submission_score_reviews_status_check;
+alter table public.submission_score_reviews
+    add constraint submission_score_reviews_status_check check (status in ('processing', 'completed', 'failed'));
+alter table public.submission_score_reviews add column if not exists error_code text;
+revoke all on table public.submission_score_reviews from anon, authenticated;
+grant select, insert, update on table public.submission_score_reviews to service_role;
+
+create or replace function public.reserve_round_llm_quota(
+    p_operation_id uuid,
+    p_round_id uuid,
+    p_auth_provider text,
+    p_provider_user_id text,
+    p_operation_type text,
+    p_units integer
+) returns jsonb
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+    v_limit integer;
+    v_used integer;
+begin
+    if p_units <= 0 or p_operation_type not in ('chat', 'hint_generation', 'score_review') then
+        return jsonb_build_object('reserved', false, 'reason', 'invalid_operation');
+    end if;
+
+    select quota_units_per_student into v_limit
+    from public.challenge_rounds
+    where round_id = p_round_id and status = 'open'
+    for update;
+    if not found then
+        return jsonb_build_object('reserved', false, 'reason', 'round_unavailable');
+    end if;
+
+    insert into public.round_student_quotas(round_id, auth_provider, provider_user_id, units_limit)
+    values (p_round_id, p_auth_provider, p_provider_user_id, v_limit)
+    on conflict (round_id, auth_provider, provider_user_id) do nothing;
+
+    select units_limit, units_used into v_limit, v_used
+    from public.round_student_quotas
+    where round_id = p_round_id
+      and auth_provider = p_auth_provider
+      and provider_user_id = p_provider_user_id
+    for update;
+
+        if exists (select 1 from public.round_quota_operations where operation_id = p_operation_id) then
+                return jsonb_build_object('reserved', false, 'reason', 'duplicate_operation', 'units_limit', v_limit, 'units_used', v_used);
+        end if;
+
+    if v_used + p_units > v_limit then
+        return jsonb_build_object('reserved', false, 'reason', 'quota_exhausted', 'units_limit', v_limit, 'units_used', v_used);
+    end if;
+
+    update public.round_student_quotas
+    set units_used = units_used + p_units, updated_at = now()
+    where round_id = p_round_id
+      and auth_provider = p_auth_provider
+      and provider_user_id = p_provider_user_id;
+
+    insert into public.round_quota_operations(operation_id, round_id, auth_provider, provider_user_id, operation_type, units)
+    values (p_operation_id, p_round_id, p_auth_provider, p_provider_user_id, p_operation_type, p_units);
+
+    return jsonb_build_object('reserved', true, 'units_limit', v_limit, 'units_used', v_used + p_units,
+                              'units_remaining', v_limit - v_used - p_units);
+end;
+$$;
+
+revoke all on function public.reserve_round_llm_quota(uuid, uuid, text, text, text, integer) from public, anon, authenticated;
+grant execute on function public.reserve_round_llm_quota(uuid, uuid, text, text, text, integer) to service_role;
+
+create or replace function public.claim_submission_score_review(
+    p_submission_id text,
+    p_auth_provider text,
+    p_provider_user_id text,
+    p_operation_id uuid
+) returns jsonb
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+    v_round_id uuid;
+    v_review public.submission_score_reviews%rowtype;
+    v_limit integer;
+    v_used integer;
+begin
+    perform pg_advisory_xact_lock(hashtextextended(p_submission_id, 0));
+
+    select round_id into v_round_id
+    from public.submissions
+    where submission_id = p_submission_id
+      and auth_provider = p_auth_provider
+      and provider_user_id = p_provider_user_id;
+    if not found then
+        return jsonb_build_object('claimed', false, 'reason', 'submission_not_found');
+    end if;
+
+    select * into v_review
+    from public.submission_score_reviews
+    where submission_id = p_submission_id;
+    if found then
+        return jsonb_build_object(
+            'claimed', false,
+            'status', v_review.status,
+            'llm_score', v_review.llm_score,
+            'explanation', v_review.explanation,
+            'error_code', v_review.error_code,
+            'units', v_review.units
+        );
+    end if;
+
+    if v_round_id is not null then
+        select quota_units_per_student into v_limit
+        from public.challenge_rounds
+        where round_id = v_round_id and status = 'open'
+        for update;
+        if not found then
+            return jsonb_build_object('claimed', false, 'reason', 'round_unavailable');
+        end if;
+
+        insert into public.round_student_quotas(round_id, auth_provider, provider_user_id, units_limit)
+        values (v_round_id, p_auth_provider, p_provider_user_id, v_limit)
+        on conflict (round_id, auth_provider, provider_user_id) do nothing;
+
+        select units_limit, units_used into v_limit, v_used
+        from public.round_student_quotas
+        where round_id = v_round_id
+          and auth_provider = p_auth_provider
+          and provider_user_id = p_provider_user_id
+        for update;
+
+        if exists (select 1 from public.round_quota_operations where operation_id = p_operation_id) then
+            return jsonb_build_object('claimed', false, 'reason', 'duplicate_operation');
+        end if;
+        if v_used + 2 > v_limit then
+            return jsonb_build_object(
+                'claimed', false, 'reason', 'quota_exhausted',
+                'units_limit', v_limit, 'units_used', v_used
+            );
+        end if;
+
+        update public.round_student_quotas
+        set units_used = units_used + 2, updated_at = now()
+        where round_id = v_round_id
+          and auth_provider = p_auth_provider
+          and provider_user_id = p_provider_user_id;
+        insert into public.round_quota_operations(
+            operation_id, round_id, auth_provider, provider_user_id, operation_type, units
+        ) values (p_operation_id, v_round_id, p_auth_provider, p_provider_user_id, 'score_review', 2);
+    end if;
+
+    insert into public.submission_score_reviews(
+        submission_id, auth_provider, provider_user_id, round_id,
+        operation_id, status, units
+    ) values (
+        p_submission_id, p_auth_provider, p_provider_user_id, v_round_id,
+        p_operation_id, 'processing', case when v_round_id is null then 0 else 2 end
+    );
+    return jsonb_build_object('claimed', true, 'status', 'processing', 'units', case when v_round_id is null then 0 else 2 end);
+end;
+$$;
+
+create or replace function public.complete_submission_score_review(
+    p_submission_id text,
+    p_auth_provider text,
+    p_provider_user_id text,
+    p_score integer,
+    p_explanation text
+) returns jsonb
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+    v_review public.submission_score_reviews%rowtype;
+begin
+    update public.submission_score_reviews
+    set status = 'completed',
+        llm_score = greatest(0, least(100, p_score)),
+        explanation = left(coalesce(p_explanation, ''), 12000),
+        updated_at = now()
+    where submission_id = p_submission_id
+      and auth_provider = p_auth_provider
+      and provider_user_id = p_provider_user_id
+      and status = 'processing';
+
+    if found then
+        return jsonb_build_object('completed', true);
+    end if;
+    select * into v_review from public.submission_score_reviews
+    where submission_id = p_submission_id
+      and auth_provider = p_auth_provider
+      and provider_user_id = p_provider_user_id;
+    if found and v_review.status = 'completed' then
+        return jsonb_build_object('completed', true, 'already_completed', true);
+    end if;
+    return jsonb_build_object('completed', false, 'reason', 'review_not_claimed');
+end;
+$$;
+
+revoke all on function public.claim_submission_score_review(text, text, text, uuid) from public, anon, authenticated;
+grant execute on function public.claim_submission_score_review(text, text, text, uuid) to service_role;
+revoke all on function public.complete_submission_score_review(text, text, text, integer, text) from public, anon, authenticated;
+grant execute on function public.complete_submission_score_review(text, text, text, integer, text) to service_role;
+
+create or replace function public.fail_submission_score_review(
+        p_submission_id text,
+        p_auth_provider text,
+        p_provider_user_id text,
+        p_error_code text
+) returns jsonb
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+begin
+        update public.submission_score_reviews
+        set status = 'failed', error_code = left(coalesce(p_error_code, 'provider_error'), 80), updated_at = now()
+        where submission_id = p_submission_id
+            and auth_provider = p_auth_provider
+            and provider_user_id = p_provider_user_id
+            and status = 'processing';
+        return jsonb_build_object('failed', found);
+end;
+$$;
+revoke all on function public.fail_submission_score_review(text, text, text, text) from public, anon, authenticated;
+grant execute on function public.fail_submission_score_review(text, text, text, text) to service_role;
+
+create or replace function public.transition_challenge_round(
+    p_round_id uuid,
+    p_course_id text,
+    p_actor text,
+    p_action text
+) returns jsonb
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+    v_status text;
+    v_published_by text;
+begin
+    select status, published_by into v_status, v_published_by
+    from public.challenge_rounds
+    where round_id = p_round_id and course_id = p_course_id
+    for update;
+    if not found then
+        return jsonb_build_object('updated', false, 'reason', 'round_not_found');
+    end if;
+    if p_actor is null or p_actor = '' then
+        return jsonb_build_object('updated', false, 'reason', 'invalid_actor');
+    end if;
+    if v_published_by is distinct from p_actor then
+        return jsonb_build_object('updated', false, 'reason', 'not_publisher');
+    end if;
+
+    if p_action = 'open' and v_status = 'prepared' then
+        update public.challenge_rounds
+        set status = 'open', opened_at = coalesce(opened_at, now()), opened_by = p_actor
+        where round_id = p_round_id;
+    elsif p_action = 'close' and v_status in ('prepared', 'open') then
+        update public.challenge_rounds
+        set status = 'closed', closed_at = now(), closed_by = p_actor
+        where round_id = p_round_id;
+    else
+        return jsonb_build_object('updated', false, 'reason', 'invalid_transition', 'status', v_status);
+    end if;
+    return jsonb_build_object('updated', true, 'status', case when p_action = 'open' then 'open' else 'closed' end);
+end;
+$$;
+drop function if exists public.transition_challenge_round(uuid, text, text);
+revoke all on function public.transition_challenge_round(uuid, text, text, text) from public, anon, authenticated;
+grant execute on function public.transition_challenge_round(uuid, text, text, text) to service_role;
+
+drop function if exists public.admit_challenge_round(uuid);
+create or replace function public.admit_challenge_round(p_round_id uuid, p_course_id text)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+    v_status text;
+begin
+    select status into v_status
+    from public.challenge_rounds
+    where round_id = p_round_id and course_id = p_course_id
+    for update;
+    if not found then
+        return jsonb_build_object('admitted', false, 'reason', 'round_not_found');
+    end if;
+    if v_status <> 'open' then
+        return jsonb_build_object('admitted', false, 'reason', 'round_not_open', 'status', v_status);
+    end if;
+    return jsonb_build_object('admitted', true, 'status', v_status);
+end;
+$$;
+revoke all on function public.admit_challenge_round(uuid, text) from public, anon, authenticated;
+grant execute on function public.admit_challenge_round(uuid, text) to service_role;
+
+insert into storage.buckets (id, name, public)
+values ('challenge-rounds', 'challenge-rounds', false)
+on conflict (id) do update set public = false;

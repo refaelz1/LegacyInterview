@@ -1,0 +1,603 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+
+const mocks = vi.hoisted(() => ({
+  editor: { trigger: vi.fn(), revealLineInCenter: vi.fn(), setPosition: vi.fn(), focus: vi.fn() },
+  config: vi.fn(),
+  session: vi.fn(),
+  login: vi.fn(),
+  saveModelKey: vi.fn(),
+  logout: vi.fn(),
+  startChallenge: vi.fn(),
+  publishChallengeRound: vi.fn(),
+  pollJob: vi.fn(),
+  challenge: vi.fn(),
+  quota: vi.fn(),
+  history: vi.fn(),
+  resume: vi.fn(),
+  instructorDashboard: vi.fn(),
+  openRound: vi.fn(),
+  closeRound: vi.fn(),
+  publicTests: vi.fn(),
+  readFile: vi.fn(),
+  saveFile: vi.fn(),
+  reset: vi.fn(),
+  runTests: vi.fn(),
+  diff: vi.fn(),
+  hint: vi.fn(),
+  diagnosis: vi.fn(),
+  submit: vi.fn(),
+  requestScoreReview: vi.fn(),
+  saveReflection: vi.fn(),
+  waitForChallenge: vi.fn(),
+  waitForJob: vi.fn(),
+}));
+
+vi.mock("./api", () => ({ api: mocks, waitForChallenge: mocks.waitForChallenge, waitForJob: mocks.waitForJob }));
+vi.mock("@monaco-editor/react", async () => {
+  const React = await import("react");
+  return {
+    default: ({ value, onChange, onMount }: { value: string; onChange: (value: string) => void; onMount?: (editor: typeof mocks.editor) => void }) => {
+      React.useEffect(() => { onMount?.(mocks.editor); }, [onMount]);
+      return React.createElement("textarea", { "aria-label": "Code editor", value, onChange: (event) => onChange((event.target as HTMLTextAreaElement).value) });
+    },
+  };
+});
+
+import App from "./App";
+
+const identity = {
+  provider: "huggingface",
+  user_id: "hf-user-1",
+  username: "alice",
+  display_name: "Alice",
+  profile_url: "https://huggingface.co/alice",
+  email: "",
+};
+
+const challenge = {
+  workspace_id: "workspace-1",
+  repo_url: "https://github.com/acme/demo",
+  target_file: "src/demo.py",
+  file_path: "src/demo.py",
+  code: "def normalize(value):\n    return value\n",
+  readme: "# Mission\nRepair the normalizer.",
+  files: ["src/demo.py"],
+  challenge_summary: "Fix the return value.",
+  hints_used: 0,
+  submission_count: 0,
+  timer_remaining: 900,
+  chat_history: [],
+};
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  mocks.config.mockResolvedValue({ hf_oauth: false, google_oauth: false, dev_login: true, dev_diagnostics: false, model_key_configured: true, course_mode: false, approved_repositories: [] });
+  mocks.session.mockResolvedValue({ authenticated: true, identity, role: "student", has_model_key: true, workspace_id: "workspace-1", hints_used: 0, submission_count: 0 });
+  mocks.challenge.mockResolvedValue(challenge);
+  mocks.quota.mockResolvedValue({ enabled: true, round_id: "round-1", units_limit: 10, units_used: 1, units_remaining: 9 });
+  mocks.history.mockResolvedValue({ attempts: [{ workspace_id: "attempt-1", started_at: "2026-01-01T10:00:00Z", updated_at: "2026-01-01T11:00:00Z", status: "submitted", hints_used: 1, repo_url: "https://github.com/acme/demo", target_file: "src/demo.py", round_id: "round-1", submission_count: 1, reflection_saved: true, submissions: [{ submission_id: "submission-1", submitted_at: "2026-01-01T11:00:00Z", attempt_number: 1, total_score: 90, passed_tests: 3, total_tests: 3, submission_outcome: "full_fix" }] }], limit: 50 });
+  mocks.resume.mockResolvedValue(challenge);
+  mocks.instructorDashboard.mockResolvedValue({ rounds: [] });
+  mocks.openRound.mockResolvedValue({ round_id: "round-prepared", status: "open" });
+  mocks.closeRound.mockResolvedValue({ round_id: "round-open", status: "closed" });
+  mocks.publicTests.mockResolvedValue({ file_path: "src/demo.py", functions: ["normalize"], total: 1, source: "# Test 1: normalize(*('value',))\n# Expected: 'value'" });
+  mocks.runTests.mockResolvedValue({ passed: 1, total: 2, score: 40, output: "Test 1: PASS", all_passed: false, per_test: [{ num: 1, status: "PASS" }, { num: 2, status: "FAIL" }] });
+  mocks.diff.mockResolvedValue({ diff: "-value = 0\n+value = 2", has_changes: true });
+  mocks.hint.mockResolvedValue({ response: "Check the return branch.", gave_hint: true, hints_used: 1, penalty: 2, chat_history: [] });
+  mocks.diagnosis.mockResolvedValue({ file_path: "src/demo.py", functions: ["normalize"], bug_description: "The function returns the input unchanged.", diff: "-    return value\n+    return value.strip()" });
+  mocks.submit.mockResolvedValue({ job_id: "submission-job", kind: "submission", status: "queued" });
+  mocks.requestScoreReview.mockResolvedValue({ job_id: "review-job", kind: "score_review", status: "queued" });
+  mocks.waitForJob.mockResolvedValue({ submission_id: "submission-1", score: 78, test_score: 80, llm_score: null, llm_review_status: "not_requested", hint_penalty: 2, passed: 1, total_tests: 2, public_passed: 1, public_total: 1, secret_passed: 0, secret_total: 1, all_passed: false, tests: [{ num: 1, status: "PASS" }], public_output: "Test 1: PASS", explanation: "A partial fix.", submission_outcome: "partial_fix", expected_diff: "-    return value\n+    return value.strip()", supabase_saved: true, storage_warning: "", submission_count: 1 });
+});
+
+afterEach(() => cleanup());
+
+describe("React challenge experience", () => {
+  it("shows the independent Hugging Face login when OAuth is enabled", async () => {
+    mocks.config.mockResolvedValue({ hf_oauth: true, google_oauth: true, dev_login: false, dev_diagnostics: false, model_key_configured: true, course_mode: false });
+    mocks.session.mockResolvedValue({ authenticated: false });
+    render(<App />);
+    const huggingFaceLink = await screen.findByRole("link", { name: /continue with hugging face/i });
+    const googleLink = await screen.findByRole("link", { name: /continue with google/i });
+    expect(huggingFaceLink.getAttribute("href")).toBe("/auth/login");
+    expect(googleLink.getAttribute("href")).toBe("/auth/google/login");
+  });
+
+  it("shows startup failures instead of an endless loading screen", async () => {
+    mocks.config.mockRejectedValueOnce(new Error("Server unavailable"));
+    render(<App />);
+
+    expect((await screen.findByRole("alert")).textContent).toContain("Server unavailable");
+    expect(screen.getByRole("button", { name: "Retry connection" })).toBeTruthy();
+  });
+
+  it("shows local diagnosis with the target function and suggested diff", async () => {
+    const user = userEvent.setup();
+    mocks.config.mockResolvedValue({ hf_oauth: false, google_oauth: false, dev_login: true, dev_diagnostics: false, model_key_configured: true, course_mode: false, approved_repositories: [] });
+    mocks.session.mockResolvedValue({ authenticated: true, identity, role: "instructor", has_model_key: true, workspace_id: "workspace-1", hints_used: 0, submission_count: 0 });
+    render(<App />);
+
+    expect(await screen.findByRole("heading", { name: "src/demo.py" })).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: /what to fix and where/i }));
+
+    expect(await screen.findByText("The function returns the input unchanged.")).toBeTruthy();
+    expect(screen.getByText("normalize", { exact: true })).toBeTruthy();
+    expect(screen.getByText(/return value\.strip\(\)/)).toBeTruthy();
+    expect(mocks.diagnosis).toHaveBeenCalledOnce();
+  });
+
+  it("limits course students to joining instructor-prepared rounds", async () => {
+    mocks.config.mockResolvedValue({ hf_oauth: false, google_oauth: true, dev_login: false, dev_diagnostics: false, model_key_configured: true, course_mode: true, approved_repositories: [] });
+    mocks.session.mockResolvedValue({ authenticated: true, identity, role: "student", has_model_key: true, workspace_id: null });
+    render(<App />);
+
+    expect(await screen.findByRole("button", { name: /join round/i })).toBeTruthy();
+    expect(screen.queryByLabelText("Public GitHub repository")).toBeNull();
+    expect(screen.queryByRole("button", { name: /start challenge/i })).toBeNull();
+  });
+
+  it("lets instructors manage rounds and choose only approved repositories", async () => {
+    const user = userEvent.setup();
+    mocks.config.mockResolvedValue({ hf_oauth: false, google_oauth: true, dev_login: false, dev_diagnostics: false, model_key_configured: true, course_mode: true, approved_repositories: ["https://github.com/acme/approved"] });
+    mocks.session.mockResolvedValue({ authenticated: true, identity, role: "instructor", has_model_key: true, workspace_id: null });
+    mocks.instructorDashboard.mockResolvedValue({ rounds: [{ round_id: "round-prepared", repo_url: "https://github.com/acme/approved", target_file: "src/demo.py", status: "prepared", created_at: null, opened_at: null, closed_at: null, quota_units_per_student: 20, participants: [{ student_name: "Learner", status: "in_progress", last_activity: null, hints_used: 1, submission_count: 0, reflection_saved: false, latest_score: null, passed_tests: null, total_tests: null, submission_outcome: null }] }] });
+    render(<App />);
+
+    const repositorySelect = await screen.findByRole("combobox", { name: /public github repository/i });
+    expect((repositorySelect as HTMLSelectElement).value).toBe("https://github.com/acme/approved");
+    expect(screen.getByRole("option", { name: "https://github.com/acme/approved" })).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: "Refresh" }));
+    expect(await screen.findByText("Learner")).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: "Open round" }));
+    expect(mocks.openRound).toHaveBeenCalledWith("round-prepared");
+  });
+
+  it("loads a safe summary of the student's challenge history", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    await user.click(await screen.findByRole("button", { name: "Challenge history" }));
+
+    expect(await screen.findByRole("heading", { name: "Challenge history" })).toBeTruthy();
+    expect(screen.getAllByText("demo")).toHaveLength(2);
+    expect(screen.getByText("90/100")).toBeTruthy();
+    expect(mocks.history).toHaveBeenCalledWith();
+  });
+
+  it("resumes an unfinished attempt from history", async () => {
+    const user = userEvent.setup();
+    mocks.history.mockResolvedValueOnce({ attempts: [{ workspace_id: "attempt-open", started_at: null, updated_at: null, status: "in_progress", hints_used: 2, repo_url: "https://github.com/acme/demo", target_file: "src/demo.py", round_id: null, submission_count: 0, reflection_saved: false, resumable: true, submissions: [] }], limit: 50 });
+    render(<App />);
+
+    await user.click(await screen.findByRole("button", { name: "Challenge history" }));
+    await user.click(await screen.findByRole("button", { name: "Resume attempt" }));
+
+    expect(mocks.resume).toHaveBeenCalledWith("attempt-open");
+    expect(await screen.findByRole("heading", { name: "src/demo.py" })).toBeTruthy();
+  });
+
+  it("asks before resuming when editor changes are unsaved", async () => {
+    const user = userEvent.setup();
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+    mocks.history.mockResolvedValueOnce({ attempts: [{ workspace_id: "attempt-open", started_at: null, updated_at: null, status: "in_progress", hints_used: 0, repo_url: "https://github.com/acme/demo", target_file: "src/demo.py", round_id: null, submission_count: 0, reflection_saved: false, resumable: true, submissions: [] }], limit: 50 });
+    render(<App />);
+    await user.type(await screen.findByLabelText("Code editor"), "# unsaved");
+    await user.click(screen.getByRole("button", { name: "Challenge history" }));
+    await user.click(await screen.findByRole("button", { name: "Resume attempt" }));
+
+    expect(confirm).toHaveBeenCalledWith("You have unsaved edits. Resume another attempt and discard them?");
+    expect(mocks.resume).not.toHaveBeenCalled();
+    expect((screen.getByLabelText("Code editor") as HTMLTextAreaElement).value).toContain("# unsaved");
+    confirm.mockRestore();
+  });
+
+  it("disables reset when a non-target file is selected", async () => {
+    const user = userEvent.setup();
+    mocks.challenge.mockResolvedValue({ ...challenge, files: ["src/demo.py", "src/other.py"] });
+    mocks.readFile.mockResolvedValue({ path: "src/other.py", content: "def other(): return 1\n" });
+    render(<App />);
+
+    await user.selectOptions(await screen.findByRole("combobox", { name: "Choose Python file" }), "src/other.py");
+
+    await waitFor(() => expect((screen.getByRole("button", { name: "Reset" }) as HTMLButtonElement).disabled).toBe(true));
+    expect(mocks.reset).not.toHaveBeenCalled();
+  });
+
+  it("clears old test results and viewers when resuming another challenge", async () => {
+    const user = userEvent.setup();
+    const nextChallenge = {
+      ...challenge,
+      workspace_id: "workspace-2",
+      repo_url: "https://github.com/acme/other-demo",
+      target_file: "src/other.py",
+      file_path: "src/other.py",
+      code: "def other(): return 1\n",
+    };
+    mocks.history.mockResolvedValueOnce({ attempts: [{ workspace_id: "attempt-open", started_at: null, updated_at: null, status: "in_progress", hints_used: 0, repo_url: nextChallenge.repo_url, target_file: nextChallenge.target_file, round_id: null, submission_count: 0, reflection_saved: false, resumable: true, submissions: [] }], limit: 50 });
+    mocks.resume.mockResolvedValueOnce(nextChallenge);
+    render(<App />);
+
+    await screen.findByRole("heading", { name: "src/demo.py" });
+    await user.type(screen.getByPlaceholderText(/note anything you could not verify/i), "Old attempt note");
+    await user.click(screen.getByRole("button", { name: /run public tests/i }));
+    expect(await screen.findByText("1 of 2 passed")).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: "Challenge history" }));
+    mocks.challenge.mockResolvedValueOnce(nextChallenge);
+    await user.click(await screen.findByRole("button", { name: "Resume attempt" }));
+
+    expect(await screen.findByRole("heading", { name: "src/other.py" })).toBeTruthy();
+    expect(screen.queryByText("1 of 2 passed")).toBeNull();
+    expect(screen.queryByLabelText("Public tests source")).toBeNull();
+    expect(screen.getByText("Tests not run")).toBeTruthy();
+    expect((screen.getByPlaceholderText(/note anything you could not verify/i) as HTMLTextAreaElement).value).toBe("");
+  });
+
+  it("shows a read-only public test source and jumps to its function", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    expect(await screen.findByRole("heading", { name: "src/demo.py" })).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: /view public tests/i }));
+    expect(await screen.findByText(/Test 1: normalize/)).toBeTruthy();
+    expect(screen.getByText(/Secret tests are not shown/)).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: "Go to normalize" }));
+    expect(mocks.editor.revealLineInCenter).toHaveBeenCalledWith(1);
+    expect(mocks.editor.setPosition).toHaveBeenCalledWith({ lineNumber: 1, column: 1 });
+    expect(mocks.editor.focus).toHaveBeenCalledOnce();
+  });
+
+  it("loads a challenge, runs tests, requests a hint and shows submission results", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    expect(await screen.findByRole("heading", { name: "src/demo.py" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /what to fix and where/i })).toBeNull();
+    expect(screen.getByText("15:00")).toBeTruthy();
+    await user.click(await screen.findByRole("button", { name: "Undo" }));
+    expect(mocks.editor.trigger).toHaveBeenCalledWith("toolbar", "undo", null);
+    await user.click(screen.getByRole("button", { name: "Redo" }));
+    expect(mocks.editor.trigger).toHaveBeenCalledWith("toolbar", "redo", null);
+    await user.click(screen.getByRole("button", { name: /run public tests/i }));
+    expect(await screen.findByText("Test 2")).toBeTruthy();
+    expect(mocks.runTests).toHaveBeenCalledWith("src/demo.py", challenge.code);
+    await user.click(screen.getByRole("button", { name: /view changes/i }));
+    expect(await screen.findByText(/\+value = 2/)).toBeTruthy();
+    expect(mocks.diff).toHaveBeenCalledWith("src/demo.py", challenge.code);
+
+    await user.type(screen.getByPlaceholderText(/ask about an unexpected result/i), "Why does it fail?");
+    await user.click(screen.getByRole("button", { name: /send question/i }));
+    expect(await screen.findByText("Check the return branch.")).toBeTruthy();
+    expect(screen.getByText("1/5 hints")).toBeTruthy();
+
+    await user.click(screen.getByRole("button", { name: /submit fix/i }));
+    const expectedFix = await screen.findByText("Expected changes");
+    expect(screen.getByText("Test score")).toBeTruthy();
+    expect(screen.getByText("LLM review (advisory)")).toBeTruthy();
+    expect(screen.getByText("Not requested")).toBeTruthy();
+    expect(screen.getByText(/9 units remain; this review uses 2/)).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Hints used" })).toBeTruthy();
+    expect(screen.getByText("Hint details are unavailable for this submission.")).toBeTruthy();
+    await user.click(expectedFix);
+    expect(await screen.findAllByText(/return value\.strip/)).toHaveLength(1);
+    expect(screen.getByText("A partial fix.")).toBeTruthy();
+    expect(mocks.submit).toHaveBeenCalledWith("src/demo.py", challenge.code, {
+      confidence: 3,
+      known_limitations: "",
+    });
+  }, 10000);
+
+  it("requires a separate explicit opt-in for the two-unit advisory review", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+    await user.click(await screen.findByRole("button", { name: /submit fix/i }));
+    await screen.findByText("Not requested");
+    mocks.waitForJob.mockResolvedValueOnce({ status: "completed", llm_score: 91, explanation: "The fix is focused and correct." });
+
+    await user.click(screen.getByRole("button", { name: /request ai review.*2 units/i }));
+
+    expect(mocks.requestScoreReview).toHaveBeenCalledWith("submission-1");
+    expect(await screen.findByText("91/100")).toBeTruthy();
+    expect(screen.getByText("The fix is focused and correct.")).toBeTruthy();
+    expect(screen.getByText("78", { exact: true })).toBeTruthy();
+  }, 10000);
+
+  it("sends chat with Enter and inserts a newline with Shift+Enter", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    const input = await screen.findByPlaceholderText(/ask about an unexpected result/i);
+    await user.click(input);
+    await user.keyboard("{Enter}");
+    expect(mocks.hint).not.toHaveBeenCalled();
+
+    await user.type(input, "First line");
+    await user.keyboard("{Shift>}{Enter}{/Shift}");
+    await user.type(input, "Second line");
+    expect((input as HTMLTextAreaElement).value).toBe("First line\nSecond line");
+    expect(mocks.hint).not.toHaveBeenCalled();
+
+    await user.keyboard("{Enter}");
+    await waitFor(() => expect(mocks.hint).toHaveBeenCalledWith("First line\nSecond line"));
+    expect(mocks.hint).toHaveBeenCalledOnce();
+    expect(await screen.findByText("Check the return branch.")).toBeTruthy();
+    expect((input as HTMLTextAreaElement).value).toBe("");
+  }, 10000);
+
+  it("preserves unsaved edits when logout is cancelled", async () => {
+    const user = userEvent.setup();
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+    try {
+      render(<App />);
+
+      const editor = await screen.findByLabelText("Code editor");
+      await user.clear(editor);
+      await user.type(editor, "value = 1");
+      await user.click(screen.getByRole("button", { name: /sign out/i }));
+
+      expect(confirm).toHaveBeenCalledOnce();
+      expect(confirm).toHaveBeenCalledWith("You have unsaved edits. Sign out and discard them?");
+      expect(mocks.logout).not.toHaveBeenCalled();
+      expect(screen.getByRole("heading", { name: "src/demo.py" })).toBeTruthy();
+      expect((screen.getByLabelText("Code editor") as HTMLTextAreaElement).value).toBe("value = 1");
+      expect(screen.getByText("Unsaved changes")).toBeTruthy();
+      expect(screen.queryByRole("heading", { name: "Enter the lab" })).toBeNull();
+    } finally {
+      confirm.mockRestore();
+    }
+  }, 10000);
+
+  it("blocks duplicate hint clicks and Enter while a deferred request is busy", async () => {
+    const user = userEvent.setup();
+    const response = { response: "Check the branch.", gave_hint: true, hints_used: 1, penalty: 2, chat_history: [] };
+    let resolveHint!: (value: typeof response) => void;
+    const pendingHint = new Promise<typeof response>((resolve) => { resolveHint = resolve; });
+    mocks.hint.mockReturnValueOnce(pendingHint);
+    render(<App />);
+
+    const input = await screen.findByPlaceholderText(/ask about an unexpected result/i);
+    const send = screen.getByRole("button", { name: /send question/i });
+    await user.type(input, "Why?");
+    await user.click(send);
+
+    expect(mocks.hint).toHaveBeenCalledOnce();
+    expect(mocks.hint).toHaveBeenCalledWith("Why?");
+    expect((input as HTMLTextAreaElement).disabled).toBe(true);
+    expect((send as HTMLButtonElement).disabled).toBe(true);
+    await user.dblClick(send);
+    await user.click(input);
+    await user.keyboard("{Enter}{Enter}");
+    expect(mocks.hint).toHaveBeenCalledOnce();
+    expect(screen.queryByText(response.response)).toBeNull();
+
+    await act(async () => {
+      resolveHint(response);
+      await pendingHint;
+    });
+
+    expect(await screen.findByText(response.response)).toBeTruthy();
+    expect(screen.getByText("1/5 hints")).toBeTruthy();
+    expect((input as HTMLTextAreaElement).disabled).toBe(false);
+    expect(mocks.hint).toHaveBeenCalledOnce();
+  }, 10000);
+
+  it("clears a save storage warning after editing and a successful retry", async () => {
+    const user = userEvent.setup();
+    const warning = "Backup storage unavailable.";
+    mocks.saveFile
+      .mockResolvedValueOnce({ status: "saved", storage_warning: warning })
+      .mockResolvedValueOnce({ status: "saved" });
+    render(<App />);
+
+    const editor = await screen.findByLabelText("Code editor");
+    await user.clear(editor);
+    await user.type(editor, "value = 1");
+    const save = screen.getByRole("button", { name: "Save" });
+    await user.click(save);
+
+    expect(await screen.findByText(warning)).toBeTruthy();
+    expect(mocks.saveFile).toHaveBeenCalledOnce();
+    expect(mocks.saveFile).toHaveBeenLastCalledWith("src/demo.py", "value = 1");
+    expect((save as HTMLButtonElement).disabled).toBe(true);
+
+    await user.clear(editor);
+    await user.type(editor, "value = 2");
+    expect(screen.getByText(warning)).toBeTruthy();
+    expect(screen.getByText("Unsaved changes")).toBeTruthy();
+    expect((save as HTMLButtonElement).disabled).toBe(false);
+    await user.click(save);
+
+    await waitFor(() => expect(mocks.saveFile).toHaveBeenCalledTimes(2));
+    expect(mocks.saveFile).toHaveBeenLastCalledWith("src/demo.py", "value = 2");
+    await waitFor(() => expect(screen.queryByText(warning)).toBeNull());
+    expect((editor as HTMLTextAreaElement).value).toBe("value = 2");
+    expect(screen.queryByText("Unsaved changes")).toBeNull();
+    expect((save as HTMLButtonElement).disabled).toBe(true);
+  }, 10000);
+
+  it("reruns public tests with each new editor version", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    expect(await screen.findByRole("heading", { name: "src/demo.py" })).toBeTruthy();
+    const editor = screen.getByLabelText("Code editor");
+    await user.clear(editor);
+    await user.type(editor, "value = 1");
+    await user.click(screen.getByRole("button", { name: /run public tests/i }));
+    await waitFor(() => expect(mocks.runTests).toHaveBeenLastCalledWith("src/demo.py", "value = 1"));
+
+    await user.clear(editor);
+    await user.type(editor, "value = 2");
+    await user.click(screen.getByRole("button", { name: /run public tests/i }));
+    await waitFor(() => expect(mocks.runTests).toHaveBeenLastCalledWith("src/demo.py", "value = 2"));
+  }, 10000);
+
+  it("collects a pre-submit self-assessment and saves one post-submit reflection", async () => {
+    const user = userEvent.setup();
+    render(<App />);
+
+    expect(await screen.findByRole("heading", { name: "src/demo.py" })).toBeTruthy();
+    await user.type(screen.getByLabelText("Known limitations"), "I did not test empty input.");
+    await user.click(screen.getByRole("button", { name: /submit fix/i }));
+    expect(await screen.findByRole("heading", { name: "What did you learn?" })).toBeTruthy();
+    expect(mocks.submit).toHaveBeenCalledWith("src/demo.py", challenge.code, {
+      confidence: 3,
+      known_limitations: "I did not test empty input.",
+    });
+
+    await user.type(screen.getByLabelText("What was the core bug?"), "The function returned an unchanged value.");
+    await user.click(screen.getByRole("button", { name: /save reflection/i }));
+    await waitFor(() => expect(mocks.saveReflection).toHaveBeenCalledWith("submission-1", {
+      understanding_rating: 3,
+      independent_fix_rating: 3,
+      core_bug_explanation: "The function returned an unchanged value.",
+    }));
+    expect(await screen.findByRole("heading", { name: "Reflection saved" })).toBeTruthy();
+  }, 10000);
+
+  it("restores the finalized result instead of reopening the challenge after refresh", async () => {
+    mocks.session.mockResolvedValue({
+      authenticated: true,
+      identity,
+      has_model_key: true,
+      workspace_id: "workspace-1",
+      submission_locked: true,
+      reflection_saved: true,
+      last_submission_result: {
+        submission_id: "submission-1",
+        score: 78,
+        test_score: 80,
+        llm_score: 80,
+        hint_penalty: 2,
+        hint_history: [{ question: "Why is it failing?", response: "Check the loop boundary.", hint_summary: "Loop boundary" }],
+        passed: 1,
+        total_tests: 2,
+        public_passed: 1,
+        public_total: 1,
+        secret_passed: 0,
+        secret_total: 1,
+        all_passed: false,
+        tests: [],
+        public_output: "",
+        explanation: "A partial fix.",
+        submission_outcome: "partial_fix",
+        expected_diff: "",
+        supabase_saved: true,
+        storage_warning: "",
+        submission_count: 1,
+      },
+    });
+    render(<App />);
+
+    expect(await screen.findByRole("heading", { name: "Reflection saved" })).toBeTruthy();
+    expect(screen.getByText("78")).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Hints used" })).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Hint 1" })).toBeTruthy();
+    expect(screen.getByText("Check the loop boundary.")).toBeTruthy();
+    expect(mocks.challenge).not.toHaveBeenCalled();
+  });
+
+  it("returns to sign-in with a clear message when the server session expires", async () => {
+    render(<App />);
+    expect(await screen.findByRole("heading", { name: "src/demo.py" })).toBeTruthy();
+
+    act(() => window.dispatchEvent(new Event("app:session-expired")));
+
+    expect(await screen.findByRole("heading", { name: "Enter the lab" })).toBeTruthy();
+    expect(screen.getByText(/your session expired/i)).toBeTruthy();
+  });
+
+  it("shows when a hint confirmation is pending", async () => {
+    mocks.challenge.mockResolvedValue({ ...challenge, confirmation_pending: true });
+    render(<App />);
+
+    expect(await screen.findByText("Confirmation needed: reply yes or no")).toBeTruthy();
+  });
+
+  it("resynchronizes the timer with the server when the tab becomes visible", async () => {
+    const timerChallenge = { ...challenge, timer_remaining: 420 };
+    mocks.challenge.mockResolvedValueOnce(challenge).mockResolvedValue(timerChallenge);
+    render(<App />);
+    expect(await screen.findByRole("heading", { name: "src/demo.py" })).toBeTruthy();
+    await waitFor(() => expect(mocks.challenge).toHaveBeenCalledTimes(1));
+
+    Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
+    act(() => document.dispatchEvent(new Event("visibilitychange")));
+
+    await waitFor(() => expect(mocks.challenge).toHaveBeenCalledTimes(2));
+    await waitFor(() => expect(screen.getByLabelText("7 minutes 0 seconds remaining")).toBeTruthy());
+  });
+
+  it("shows an expired timer when a challenge loads with zero seconds remaining", async () => {
+    mocks.challenge.mockResolvedValue({ ...challenge, timer_remaining: 0 });
+    render(<App />);
+
+    expect(await screen.findByLabelText("0 minutes 0 seconds remaining")).toBeTruthy();
+  });
+
+  it("passes the configured timer into challenge generation", async () => {
+    const user = userEvent.setup();
+    mocks.session
+      .mockResolvedValueOnce({ authenticated: false })
+      .mockResolvedValueOnce({ authenticated: true, identity, has_model_key: true, workspace_id: null });
+    mocks.startChallenge.mockResolvedValue({ job_id: "job-1", status: "queued" });
+    mocks.waitForChallenge.mockResolvedValue(challenge);
+    render(<App />);
+
+    await user.type(await screen.findByLabelText("Display name"), "Alice");
+    await user.click(screen.getByRole("button", { name: /continue/i }));
+    const timerInput = await screen.findByLabelText(/time limit in minutes/i);
+    await user.clear(timerInput);
+    await user.type(timerInput, "15");
+    await user.click(screen.getByRole("button", { name: /start challenge/i }));
+
+    await waitFor(() => expect(mocks.startChallenge).toHaveBeenCalled());
+    expect(mocks.startChallenge).toHaveBeenCalledWith(expect.objectContaining({ timer_minutes: 15 }));
+    expect(await screen.findByRole("heading", { name: "src/demo.py" })).toBeTruthy();
+  });
+
+  it("joins a shared challenge round by code", async () => {
+    const user = userEvent.setup();
+    mocks.session
+      .mockResolvedValueOnce({ authenticated: false })
+      .mockResolvedValueOnce({ authenticated: true, identity, has_model_key: false, workspace_id: null });
+    mocks.startChallenge.mockResolvedValue({ job_id: "round-job", status: "queued" });
+    mocks.waitForChallenge.mockResolvedValue(challenge);
+    render(<App />);
+
+    await user.type(await screen.findByLabelText("Display name"), "Alice");
+    await user.click(screen.getByRole("button", { name: /continue/i }));
+    await user.type(await screen.findByLabelText(/join a shared class challenge/i), "round-123");
+    await user.click(screen.getByRole("button", { name: /join round/i }));
+
+    await waitFor(() => expect(mocks.startChallenge).toHaveBeenCalledWith({ round_id: "round-123" }));
+    expect(await screen.findByRole("heading", { name: "src/demo.py" })).toBeTruthy();
+  });
+
+  it("publishes a local challenge round and displays its integrity hashes", async () => {
+    const user = userEvent.setup();
+    mocks.session.mockResolvedValue({ authenticated: true, identity, role: "instructor", has_model_key: true, workspace_id: "workspace-1" });
+    mocks.publishChallengeRound.mockResolvedValue({
+      round_id: "round-123",
+      artifact_hash: "artifact-hash-123456",
+      tests_hash: "tests-hash-123456",
+      timer_minutes: 15,
+      status: "prepared",
+      quota_units_per_student: 35,
+    });
+    render(<App />);
+
+    const quotaInput = await screen.findByRole("spinbutton", { name: /llm units per student/i });
+    await user.clear(quotaInput);
+    await user.type(quotaInput, "35");
+    await user.click(await screen.findByRole("button", { name: /publish round/i }));
+    expect(await screen.findByText("round-123")).toBeTruthy();
+    expect(screen.getByText(/Artifact artifact-has · Tests tests-hash-1/)).toBeTruthy();
+    expect(screen.getByText(/35 LLM units\/student/)).toBeTruthy();
+    expect(mocks.publishChallengeRound).toHaveBeenCalledWith(35);
+    await user.click(screen.getByRole("button", { name: "Open round" }));
+    expect(mocks.openRound).toHaveBeenCalledWith("round-123");
+    expect(await screen.findByRole("button", { name: "Close round" })).toBeTruthy();
+  });
+});

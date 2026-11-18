@@ -94,6 +94,98 @@ class SupabaseSubmissionLoggerTests(unittest.TestCase):
         self.assertEqual(stored_record.pop("cloud")["supabase"]["status"], "success")
         self.assertEqual(stored_record, self.record)
 
+    def test_review_report_uses_actual_auth_provider(self):
+        self.record["student"]["auth_provider"] = "google"
+
+        report = logger._build_review_report(self.record)
+
+        self.assertIn("google: alice", report)
+        self.assertNotIn("Hugging Face: alice", report)
+
+    def test_progress_is_upserted_before_submission_without_a_score(self):
+        progress = {
+            "workspace_id": "workspace-1",
+            "started_at": "2026-11-16T00:00:00+00:00",
+            "updated_at": "2026-11-16T00:01:00+00:00",
+            "student": {"provider": "huggingface", "user_id": "alice", "display_name": "Alice"},
+            "status": "in_progress",
+            "hints_used": 1,
+            "chat_log": [{"question": "Help", "response": "Check the boundary", "gave_hint": True}],
+        }
+        with patch.dict(os.environ, {
+            "SUPABASE_URL": "https://demo.supabase.co",
+            "SUPABASE_SECRET_KEY": "sb_secret_test",
+        }, clear=True), patch.object(logger, "urlopen", return_value=MagicMock()) as send:
+            self.assertEqual(logger.upload_challenge_progress_to_supabase(progress), (True, ""))
+        request = send.call_args.args[0]
+        row = json.loads(request.data)
+        self.assertIn("/challenge_attempts?on_conflict=workspace_id", request.full_url)
+        self.assertEqual(row["status"], "in_progress")
+        self.assertEqual(row["payload"], progress)
+        self.assertNotIn("total_score", row)
+
+    def test_progress_failure_is_reported_without_exposing_credentials(self):
+        progress = {
+            "workspace_id": "workspace-1", "started_at": "now", "updated_at": "now",
+            "student": {}, "status": "in_progress", "hints_used": 0,
+        }
+        with patch.dict(os.environ, {
+            "SUPABASE_URL": "https://demo.supabase.co",
+            "SUPABASE_SECRET_KEY": "sb_secret_test",
+        }, clear=True), patch.object(logger, "urlopen", side_effect=HTTPError("https://demo.supabase.co", 404, "missing", {}, None)):
+            ok, reason = logger.upload_challenge_progress_to_supabase(progress)
+        self.assertFalse(ok)
+        self.assertIn("challenge_attempts", reason)
+        self.assertNotIn("sb_secret_test", reason)
+
+    def test_progress_json_serialization_failures_are_safe_without_network(self):
+        secret = "sb_secret_serialization_private"
+        progress = {
+            "workspace_id": "workspace-1", "started_at": "now", "updated_at": "now",
+            "student": {}, "status": "in_progress", "hints_used": 0,
+        }
+        for error_type in (TypeError, ValueError):
+            with self.subTest(error_type=error_type.__name__), patch.dict(os.environ, {
+                "SUPABASE_URL": "https://demo.supabase.co",
+                "SUPABASE_SECRET_KEY": secret,
+            }, clear=True), patch.object(
+                logger.json, "dumps", side_effect=error_type(f"Cannot encode {secret}")
+            ), patch.object(logger, "urlopen") as send:
+                try:
+                    result = logger.upload_challenge_progress_to_supabase(progress)
+                except (TypeError, ValueError) as exc:
+                    self.fail(f"Progress JSON serialization escaped as {type(exc).__name__}")
+                finally:
+                    send.assert_not_called()
+                self.assertIsInstance(result, tuple)
+                ok, reason = result
+                self.assertIs(ok, False)
+                self.assertIn("json", reason.lower())
+                self.assertIn(error_type.__name__, reason)
+                self.assertNotIn(secret, reason)
+                self.assertNotIn("Cannot encode", reason)
+
+    def test_progress_timeout_preserves_safe_diagnostic_without_secrets(self):
+        secret = "sb_secret_timeout_private"
+        private_detail = "student-private-timeout-detail"
+        progress = {
+            "workspace_id": "workspace-1", "started_at": "now", "updated_at": "now",
+            "student": {}, "status": "in_progress", "hints_used": 0,
+        }
+        with patch.dict(os.environ, {
+            "SUPABASE_URL": "https://demo.supabase.co",
+            "SUPABASE_SECRET_KEY": secret,
+        }, clear=True), patch.object(
+            logger, "urlopen", side_effect=TimeoutError(f"{secret}: {private_detail}")
+        ) as send:
+            result = logger.upload_challenge_progress_to_supabase(progress)
+
+        self.assertEqual(result, (False, "Challenge progress connection failed: TimeoutError"))
+        self.assertNotIn(secret, result[1])
+        self.assertNotIn(private_detail, result[1])
+        send.assert_called_once()
+        self.assertEqual(send.call_args.kwargs, {"timeout": 8})
+
     def test_legacy_service_role_key_uses_bearer_header(self):
         response = MagicMock()
         response.__enter__.return_value = response

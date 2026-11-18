@@ -4,7 +4,12 @@ Tests _generate_tests_for_function, _inject_bug_into_function, and _sabotage_one
 """
 
 import os
-os.environ["OPENAI_API_KEY"] = "your-api-key-here"  # Replace before running
+import pytest
+
+pytestmark = pytest.mark.skipif(
+    os.getenv("RUN_LIVE_LLM_TESTS") != "1",
+    reason="Set RUN_LIVE_LLM_TESTS=1 to opt into paid live-LLM integration tests",
+)
 
 from langchain_openai import ChatOpenAI
 from architect.saboteur import _generate_tests_for_function, _inject_bug_into_function, _execute_tests_on_source, _sabotage_one_helper

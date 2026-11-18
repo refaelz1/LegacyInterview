@@ -24,6 +24,9 @@ def node_run_bug_generator(state: OrchestratorState) -> OrchestratorState:
     initial_arch_state = {
         "github_url":       state["github_url"],
         "difficulty_level": state["difficulty_level"],
+        "nesting_level":    state.get("nesting_level", state["difficulty_level"]),
+        "refactoring_enabled": state.get("refactoring_enabled", False),
+        "debug_mode":       state.get("debug_mode", False),
         "num_bugs":         state["num_bugs"],
         # remaining fields initialised to empty (architect nodes will populate them)
         "clone_path":       "",

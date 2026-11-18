@@ -119,12 +119,8 @@ def _ensure_sheet_headers(sheet) -> None:
 
 
 def _write_next_row(sheet, row: list) -> None:
-    next_row = len(sheet.col_values(1)) + 1
     end_column = chr(ord("A") + len(row) - 1)
-    sheet.update(
-        range_name=f"A{next_row}:{end_column}{next_row}",
-        values=[row],
-    )
+    sheet.append_row(row, value_input_option="RAW", table_range=f"A:{end_column}")
 
 
 def log_to_google_sheets(

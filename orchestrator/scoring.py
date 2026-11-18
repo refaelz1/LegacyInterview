@@ -2,16 +2,21 @@
 Scoring Engine for the Legacy Code Challenge.
 
 Score breakdown:
-  - LLM score    : 0–100 pts  (LLM evaluates fix quality, minimality, and test results)
+    - Test score   : 0–100 pts, determined only by public and secret test results
+    - LLM review   : separate advisory assessment; it does not change the official score
   - Hint penalty : cumulative deduction per hint used (−2, −6, −12, −20, −30 max)
-  - Total        : max(0, llm_score − hint_penalty)
+    - Total        : max(0, test_score − hint_penalty)
 """
 
 import ast
 import json
 import os
+import re
+import signal
 import subprocess
 import sys
+import tempfile
+import threading
 from pathlib import Path
 
 from llm_config import get_llm
@@ -23,19 +28,373 @@ HINT_PENALTY = [0, 2, 6, 12, 20, 30]
 
 # ── Test runner ───────────────────────────────────────────────────────────────
 
-def _run_test_file(workspace_path: str, filename: str) -> dict:
-    """
-    Execute a test file (challenge_run.py or challenge_run_secret.py) and parse output.
+_TEST_ENV_ALLOWLIST = (
+    "PATH",
+    "HOME",
+    "USERPROFILE",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "SYSTEMROOT",
+    "WINDIR",
+    "TEMP",
+    "TMP",
+    "LANG",
+    "LC_ALL",
+    "TZ",
+)
+_MAX_TEST_OUTPUT_BYTES = 1024 * 1024
 
-    Returns a dict:
-      passed      : int   — number of passing cases
-      total       : int   — total cases executed
-      score       : int   — 0–80 pts
-      output      : str   — full stdout+stderr text
-      all_passed  : bool
-    """
+_TEST_RUNNER_BOOTSTRAP = """
+import runpy
+import sys
+
+try:
+    import resource
+except ImportError:
+    resource = None
+
+if resource is not None:
+    limits = (
+        ("RLIMIT_CPU", (10, 12)),
+        ("RLIMIT_AS", (512 * 1024 * 1024, 512 * 1024 * 1024)),
+        ("RLIMIT_FSIZE", (8 * 1024 * 1024, 8 * 1024 * 1024)),
+        ("RLIMIT_NOFILE", (64, 64)),
+    )
+    for name, limit in limits:
+        if hasattr(resource, name):
+            resource.setrlimit(getattr(resource, name), limit)
+
+runpy.run_path(sys.argv[1], run_name="__main__")
+"""
+
+
+def _student_test_environment() -> dict[str, str]:
+    environment = {
+        name: os.environ[name]
+        for name in _TEST_ENV_ALLOWLIST
+        if os.environ.get(name)
+    }
+    environment.update({
+        "PYTHONUTF8": "1",
+        "PYTHONIOENCODING": "utf-8",
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "PYTHONPYCACHEPREFIX": os.path.join(tempfile.gettempdir(), f"challenge-pycache-{os.urandom(16).hex()}"),
+    })
+    return environment
+
+
+def _terminate_test_process_tree(process: subprocess.Popen) -> None:
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                capture_output=True,
+                timeout=5,
+                check=False,
+            )
+            return
+        except (OSError, subprocess.SubprocessError):
+            process.kill()
+            return
+
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except OSError:
+        process.kill()
+
+
+def _capture_test_output(stream, output: bytearray, truncated: list[bool]) -> None:
+    while True:
+        try:
+            chunk = stream.read(8192)
+        except OSError:
+            break
+        if not chunk:
+            break
+        remaining = _MAX_TEST_OUTPUT_BYTES - len(output)
+        if remaining > 0:
+            output.extend(chunk[:remaining])
+        if len(chunk) > remaining:
+            truncated[0] = True
+
+
+def _upgrade_legacy_result_comparison(test_file: Path) -> None:
+    source = test_file.read_text(encoding="utf-8")
+    migration_marker = "# Legacy result comparison migration v3"
+    if "comparison_mode" in source or migration_marker in source:
+        return
+
+    if "_stable_result_repr" not in source:
+        source = source.replace(
+            "import json\n",
+            "import json\n"
+            "import re\n"
+            "\n",
+            1,
+        )
+        source = source.replace(
+            "import re\n\n",
+            "import re\n\n"
+            "def _stable_result_repr(value):\n"
+            "    text = value if isinstance(value, str) else repr(value)\n"
+            "    return re.sub(r'(?<= at )0x[0-9a-fA-F]+(?=>)', '0x<address>', text)\n"
+            "\n",
+            1,
+        )
+    if "def _stable_result_repr(value):" not in source:
+        return
+
+    if "def _legacy_result_matches(result, expected):" not in source:
+        stable_line = "    return re.sub(r'(?<= at )0x[0-9a-fA-F]+(?=>)', '0x<address>', text)\n"
+        helper = (
+            "\ndef _legacy_result_matches(result, expected):\n"
+            "    actual = _stable_result_repr(result)\n"
+            "    wanted = _stable_result_repr(expected)\n"
+            "    fallback_sentinel = '<object object at 0x<address>>'\n"
+            "    if fallback_sentinel in wanted:\n"
+            "        actual = actual.replace('_KWARG_MARK', fallback_sentinel)\n"
+            "    return actual == wanted\n"
+        )
+        source = source.replace(stable_line, stable_line + helper, 1)
+
+    # Upgrade the intermediate v2 branch, which could nest two competing checks.
+    old_v2_branch = (
+        "            if isinstance(result, str):\n"
+        "                if isinstance(result, str):\n"
+        "                    ok = result == expected\n"
+        "                elif isinstance(expected, str):\n"
+        "                    ok = _legacy_result_matches(result, expected)\n"
+        "                else:\n"
+        "                    ok = result == expected\n"
+        "            elif isinstance(expected, str):\n"
+        "                ok = _stable_result_repr(result) == _stable_result_repr(expected)\n"
+        "            else:\n"
+        "                ok = result == expected\n"
+    )
+    new_branch = (
+        "            if isinstance(result, str):\n"
+        "                ok = result == expected\n"
+        "            elif isinstance(expected, str):\n"
+        "                ok = _legacy_result_matches(result, expected)\n"
+        "            else:\n"
+        "                ok = result == expected\n"
+    )
+    if old_v2_branch in source:
+        source = source.replace(old_v2_branch, new_branch, 1)
+    else:
+        old_v1_branch = (
+            "            if isinstance(result, str):\n"
+            "                ok = result == expected\n"
+            "            elif isinstance(expected, str):\n"
+            "                ok = _stable_result_repr(result) == _stable_result_repr(expected)\n"
+            "            else:\n"
+            "                ok = result == expected\n"
+        )
+        if old_v1_branch in source:
+            source = source.replace(old_v1_branch, new_branch, 1)
+        else:
+            direct_comparison = re.compile(r"(?m)^(?P<indent>[ \t]*)ok = result == expected[ \t]*$")
+            def replace_direct_comparison(match: re.Match[str]) -> str:
+                indent = match.group("indent")
+                nested = indent + "    "
+                return "\n".join((
+                    f"{indent}if isinstance(result, str):",
+                    f"{nested}ok = result == expected",
+                    f"{indent}elif isinstance(expected, str):",
+                    f"{nested}ok = _legacy_result_matches(result, expected)",
+                    f"{indent}else:",
+                    f"{nested}ok = result == expected",
+                ))
+
+            source, replacements = direct_comparison.subn(replace_direct_comparison, source, count=1)
+            if replacements == 0:
+                return
+
+    source = source.replace("import json\n", f"import json\n{migration_marker}\n", 1)
+    compile(source, str(test_file), "exec")
+    test_file.write_text(source, encoding="utf-8")
+
+
+def _upgrade_legacy_workspace_imports(test_file: Path, workspace: Path) -> None:
+    source = test_file.read_text(encoding="utf-8")
+    updated = source
+    for statement in ast.parse(source).body:
+        if not isinstance(statement, ast.Expr) or not isinstance(statement.value, ast.Call):
+            continue
+        call = statement.value
+        if (
+            isinstance(call.func, ast.Attribute)
+            and call.func.attr == "insert"
+            and isinstance(call.func.value, ast.Attribute)
+            and call.func.value.attr == "path"
+            and isinstance(call.func.value.value, ast.Name)
+            and call.func.value.value.id == "sys"
+            and len(call.args) == 2
+            and isinstance(call.args[0], ast.Constant)
+            and call.args[0].value == 0
+            and isinstance(call.args[1], ast.Constant)
+            and isinstance(call.args[1].value, str)
+        ):
+            segment = ast.get_source_segment(source, call)
+            if segment:
+                updated = updated.replace(segment, f"sys.path.insert(0, {str(workspace.resolve())!r})", 1)
+    if updated != source:
+        compile(updated, str(test_file), "exec")
+        test_file.write_text(updated, encoding="utf-8")
+
+
+def _upgrade_legacy_profile_runner(test_file: Path) -> None:
+    source = test_file.read_text(encoding="utf-8")
+    marker = "# Runtime profile comparison and concise diagnostics migration v6"
+    if marker in source:
+        return
+
+    tree = ast.parse(source)
+    normalizer = next((
+        node for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "_normalize_runtime_repr"
+    ), None)
+    if normalizer is None or "comparison_mode" not in source:
+        return
+
+    import inspect
+    from architect.challenge_deployer import (
+        _normalize_runtime_repr,
+        _runtime_profile_diagnostic,
+        _short_test_value,
+    )
+
+    lines = source.splitlines(keepends=True)
+    lines[normalizer.lineno - 1:normalizer.end_lineno] = [inspect.getsource(_normalize_runtime_repr)]
+    source = "".join(lines)
+    if "import ast\n" not in source:
+        source = source.replace("import json\n", "import json\nimport ast\n", 1)
+    if "from typing import Any\n" not in source:
+        source = source.replace("import ast\n", "import ast\nfrom typing import Any\n", 1)
+
+    actual_line = "            actual = _normalize_runtime_repr(repr(result)) if comparison_mode == 'repr' else result\n"
+    normalize_expected_v1 = "            if comparison_mode == 'repr':\n                expected = _normalize_runtime_repr(expected)\n"
+    normalize_profile = (
+        "            profile_comparison = False\n"
+        "            if comparison_mode != 'repr' and isinstance(result, str) and isinstance(expected, str):\n"
+        "                profile_actual = _normalize_runtime_repr(repr(result))\n"
+        "                profile_expected = _normalize_runtime_repr(repr(expected))\n"
+        "                if profile_actual != repr(result) or profile_expected != repr(expected):\n"
+        "                    actual, expected = profile_actual, profile_expected\n"
+        "                    profile_comparison = True\n"
+        "            elif comparison_mode == 'repr':\n"
+        "                expected = _normalize_runtime_repr(expected)\n"
+    )
+    if normalize_expected_v1 in source:
+        source = source.replace(normalize_expected_v1, normalize_profile, 1)
+    elif actual_line in source and "profile_comparison = False" not in source:
+        source = source.replace(actual_line, actual_line + normalize_profile, 1)
+
+    tree = ast.parse(source)
+    short_formatter = next((
+        node for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "_short_test_value"
+    ), None)
+    short_source = inspect.getsource(_short_test_value)
+    if short_formatter:
+        lines = source.splitlines(keepends=True)
+        lines[short_formatter.lineno - 1:short_formatter.end_lineno] = [short_source]
+        source = "".join(lines)
+    else:
+        test_function = re.search(r"(?m)^def test_bug\d+\(", source)
+        if test_function:
+            source = source[:test_function.start()] + short_source + "\n\n" + source[test_function.start():]
+
+    tree = ast.parse(source)
+    profile_formatter = next((
+        node for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "_runtime_profile_diagnostic"
+    ), None)
+    profile_source = inspect.getsource(_runtime_profile_diagnostic)
+    if profile_formatter:
+        lines = source.splitlines(keepends=True)
+        lines[profile_formatter.lineno - 1:profile_formatter.end_lineno] = [profile_source]
+        source = "".join(lines)
+    else:
+        short_formatter = next((
+            node for node in ast.parse(source).body
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "_short_test_value"
+        ), None)
+        if short_formatter:
+            lines = source.splitlines(keepends=True)
+            lines[short_formatter.end_lineno:short_formatter.end_lineno] = ["\n", profile_source, "\n\n"]
+            source = "".join(lines)
+        else:
+            test_function = re.search(r"(?m)^def test_bug\d+\(", source)
+            if test_function:
+                source = source[:test_function.start()] + profile_source + "\n\n" + source[test_function.start():]
+
+    old_diagnostics = (
+        "                print(f'           args     = {args!r}')\n"
+        "                print(f'           expected = {expected}')\n"
+        "                print(f'           got      = {result}')\n"
+    )
+    short_diagnostics = (
+        "                expected_display = expected\n"
+        "                if comparison_mode == 'repr' or profile_comparison:\n"
+        "                    try:\n"
+        "                        expected_display = ast.literal_eval(expected)\n"
+        "                    except (ValueError, SyntaxError, TypeError):\n"
+        "                        pass\n"
+        "                print(f'           expected / got = {_short_test_value(expected_display, result)} / {_short_test_value(result, expected_display)}')\n"
+    )
+    source = source.replace(old_diagnostics, short_diagnostics, 1)
+    source = source.replace(
+        "# Runtime profile comparison and concise diagnostics migration v2",
+        marker,
+        1,
+    )
+    source = source.replace(
+        "# Runtime profile comparison and concise diagnostics migration v5",
+        marker,
+        1,
+    )
+    source = source.replace(
+        "# Runtime profile comparison and concise diagnostics migration v3",
+        marker,
+        1,
+    )
+    if marker not in source:
+        source = source.replace("import json\n", f"import json\n{marker}\n", 1)
+
+    source = source.replace(
+        "            print(f'  Test {j}: {status}')\n",
+        "            print(f'  Test {j}: {status} (args={_short_test_value(args, ())})')\n",
+        1,
+    )
+    old_separate_diagnostics = (
+        "                print(f'           expected = {_short_test_value(expected_display, result)}')\n"
+        "                print(f'           got      = {_short_test_value(result, expected_display)}')\n"
+    )
+    old_combined_diagnostic = "                print(f'           expected / got = {_short_test_value(expected_display, result)} / {_short_test_value(result, expected_display)}')\n"
+    profile_diagnostics = (
+        "                profile_diagnostic = _runtime_profile_diagnostic(expected_display, result)\n"
+        "                if profile_diagnostic:\n"
+        "                    expected_preview, actual_preview = profile_diagnostic\n"
+        "                else:\n"
+        "                    expected_preview = _short_test_value(expected_display, result)\n"
+        "                    actual_preview = _short_test_value(result, expected_display)\n"
+        "                print(f'           expected = {expected_preview}')\n"
+        "                print(f'           got      = {actual_preview}')\n"
+    )
+    source = source.replace(old_separate_diagnostics, profile_diagnostics, 1)
+    source = source.replace(old_combined_diagnostic, profile_diagnostics, 1)
+    compile(source, str(test_file), "exec")
+    test_file.write_text(source, encoding="utf-8")
+
+
+def _run_test_file(workspace_path: str, filename: str) -> dict:
+    """Run a private test runner with process and resource limits."""
     workspace = Path(workspace_path)
-    test_file = workspace / filename
+    requested_test_file = Path(filename)
+    test_file = requested_test_file if requested_test_file.is_absolute() else workspace / requested_test_file
 
     if not test_file.exists():
         return {
@@ -45,25 +404,58 @@ def _run_test_file(workspace_path: str, filename: str) -> dict:
         }
 
     try:
-        child_env = os.environ.copy()
-        child_env.pop("OPENAI_API_KEY", None)
-        child_env.pop("GROQ_API_KEY", None)
-        result = subprocess.run(
-            [sys.executable, str(test_file)],
+        if requested_test_file.name in {"challenge_run_public.py", "challenge_run_secret.py"}:
+            _upgrade_legacy_result_comparison(test_file)
+            _upgrade_legacy_profile_runner(test_file)
+        if requested_test_file.name in {"challenge_run.py", "challenge_run_public.py", "challenge_run_secret.py"}:
+            _upgrade_legacy_workspace_imports(test_file, workspace)
+        child_env = _student_test_environment()
+        process_options = {"start_new_session": True} if os.name != "nt" else {
+            "creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        }
+        process = subprocess.Popen(
+            [sys.executable, "-c", _TEST_RUNNER_BOOTSTRAP, str(test_file)],
             cwd=str(workspace),
             env=child_env,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            timeout=15,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            **process_options,
         )
-        output = (result.stdout or "") + (result.stderr or "")
-    except subprocess.TimeoutExpired:
-        return {
-            "passed": 0, "total": 0, "score": 0,
-            "output": "Error: Tests timed out (possible infinite loop).",
-            "all_passed": False,
-        }
+        captured_output = bytearray()
+        output_truncated = [False]
+        output_reader = threading.Thread(
+            target=_capture_test_output,
+            args=(process.stdout, captured_output, output_truncated),
+            daemon=True,
+        )
+        output_reader.start()
+        try:
+            process.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            _terminate_test_process_tree(process)
+            try:
+                process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                try:
+                    process.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    pass
+            output_reader.join(timeout=2)
+            return {
+                "passed": 0, "total": 0, "score": 0,
+                "output": "Error: Tests timed out (possible infinite loop).",
+                "all_passed": False,
+            }
+        if os.name != "nt":
+            _terminate_test_process_tree(process)
+        output_reader.join(timeout=2)
+        if output_reader.is_alive():
+            process.stdout.close()
+            output_reader.join(timeout=1)
+        output = captured_output.decode("utf-8", errors="replace")
+        if output_truncated[0]:
+            output += "\n[Output truncated after 1 MiB.]"
     except Exception as exc:
         return {
             "passed": 0, "total": 0, "score": 0,
@@ -71,22 +463,77 @@ def _run_test_file(workspace_path: str, filename: str) -> dict:
             "all_passed": False,
         }
 
-    # Parse "Test N: [PASS] / [FAIL] / [CRASH]" lines
-    passed = total = 0
-    per_test: list[dict] = []   # [{num, status}]
-    for line in output.split("\n"):
-        stripped = line.strip()
-        if stripped.startswith("Test") and ("PASS" in stripped or "FAIL" in stripped or "CRASH" in stripped):
-            import re as _re
-            m = _re.match(r"Test\s+(\d+):\s+\[?(PASS|FAIL|CRASH)", stripped)
-            if m:
-                num, status = int(m.group(1)), m.group(2)
-                per_test.append({"num": num, "status": status})
-                total += 1
-                if status == "PASS":
-                    passed += 1
+    marker = "__CHALLENGE_RESULT__"
+    result_lines = [line[len(marker):] for line in output.splitlines() if line.startswith(marker)]
+    if process.returncode != 0 or len(result_lines) != 1:
+        return {
+            "passed": 0, "total": 0, "score": 0,
+            "output": output.strip() or "Error: test runner did not return one structured result.",
+            "all_passed": False,
+            "per_test": [],
+        }
 
-    all_passed = passed > 0 and passed == total
+    try:
+        structured = json.loads(result_lines[0])
+        per_test = structured["per_test"]
+        total = int(structured["total"])
+        passed = int(structured["passed"])
+        statuses = [test["status"] for test in per_test]
+        valid_statuses = {"PASS", "FAIL", "CRASH"}
+        if (
+            not isinstance(per_test, list)
+            or total != len(per_test)
+            or not 0 <= passed <= total
+            or any(status not in valid_statuses for status in statuses)
+            or passed != sum(status == "PASS" for status in statuses)
+        ):
+            raise ValueError("Inconsistent test result counts")
+        if any(not isinstance(test.get("num"), int) for test in per_test):
+            raise ValueError("Invalid test result number")
+    except (json.JSONDecodeError, KeyError, TypeError, ValueError):
+        return {
+            "passed": 0, "total": 0, "score": 0,
+            "output": output.strip() or "Error: test runner returned an invalid structured result.",
+            "all_passed": False,
+            "per_test": [],
+        }
+
+    from architect.private_artifacts import private_workspace_dir
+
+    result_directory = private_workspace_dir(workspace) / "test_results"
+    result_directory.mkdir(parents=True, exist_ok=True)
+    result_name = "secret_test_result.json" if requested_test_file.name == "challenge_run_secret.py" else "public_test_result.json"
+    result_path = result_directory / result_name
+    temp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=result_directory,
+            prefix=".test-result-",
+            suffix=".tmp",
+            delete=False,
+        ) as result_file:
+            json.dump(structured, result_file, ensure_ascii=False, separators=(",", ":"))
+            temp_path = result_file.name
+        os.replace(temp_path, result_path)
+        with result_path.open("r", encoding="utf-8") as result_file:
+            structured = json.load(result_file)
+        per_test = structured["per_test"]
+        total = int(structured["total"])
+        passed = int(structured["passed"])
+    except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError):
+        return {
+            "passed": 0, "total": 0, "score": 0,
+            "output": "Error: could not persist the server-owned test result.",
+            "all_passed": False,
+            "per_test": [],
+        }
+    finally:
+        if temp_path and os.path.exists(temp_path):
+            os.unlink(temp_path)
+
+    all_passed = total > 0 and passed == total
     score = int((passed / total) * 80) if total > 0 else 0
 
     return {
@@ -100,13 +547,19 @@ def _run_test_file(workspace_path: str, filename: str) -> dict:
 
 
 def run_tests(workspace_path: str) -> dict:
-    """Run public tests (challenge_run.py) — shown to student during practice."""
-    return _run_test_file(workspace_path, "challenge_run.py")
+    """Run public tests from the server-private runner and return the safe result."""
+    from architect.private_artifacts import private_workspace_dir
+
+    public_runner = private_workspace_dir(workspace_path) / "challenge_run_public.py"
+    return _run_test_file(workspace_path, str(public_runner))
 
 
 def run_secret_tests(workspace_path: str) -> dict:
-    """Run secret tests (challenge_run_secret.py) — used for final submission scoring."""
-    return _run_test_file(workspace_path, ".metadata/challenge_run_secret.py")
+    """Run server-private secret tests used only for final submission scoring."""
+    from architect.private_artifacts import private_workspace_dir
+
+    secret_runner = private_workspace_dir(workspace_path) / "challenge_run_secret.py"
+    return _run_test_file(workspace_path, str(secret_runner))
 
 
 # ── Function extractor ────────────────────────────────────────────────────────
@@ -203,6 +656,7 @@ def llm_score_submission(
     test_output: str,
     per_test_before: list[dict] | None = None,
     per_test_after: list[dict] | None = None,
+    fallback_to_tests: bool = True,
 ) -> dict:
     """
     Ask the LLM to score the submission 0–100 and return an explanation.
@@ -270,6 +724,12 @@ def llm_score_submission(
         explanation = str(data.get("explanation", ""))
         return {"score": score, "explanation": explanation}
     except Exception as exc:
+        if not fallback_to_tests:
+            return {
+                "score": None,
+                "explanation": f"Advisory review unavailable ({type(exc).__name__}).",
+                "error": type(exc).__name__,
+            }
         # Fallback: derive a simple score from test results so the UI never crashes
         if test_after_total > 0:
             ratio = test_after_passed / test_after_total
@@ -327,15 +787,18 @@ def evaluate_submission(
     sabotaged_code: str = "",
     target_file: str = "",
     bug_func_names: list | None = None,
+    include_llm_review: bool = True,
 ) -> dict:
     """
     Full evaluation of a student submission.
 
-    Runs both public and secret tests, then asks an LLM to score the fix quality.
+    Runs public and secret tests for the official score, then requests a separate
+    advisory LLM review of the fix quality.
 
     Returns a dict with all score components and diagnostic fields:
-      llm_score         : int  (0-100, from LLM)
-      llm_explanation   : str  (LLM's explanation)
+        test_score        : int  (0-100, deterministic pass ratio)
+        llm_score         : int  (0-100, advisory only)
+        llm_explanation   : str  (LLM's advisory explanation)
       hint_penalty      : int  (0-30, subtracted)
       total_score       : int  (0-100, clamped to 0)
       passed            : int  (combined public + secret)
@@ -357,7 +820,6 @@ def evaluate_submission(
         "-- Public Tests --\n" + public_result["output"] + "\n\n"
         "-- Secret Tests --\n" + secret_result["output"]
     ).strip()
-
     # Identify which functions the student changed vs the sabotaged baseline
     ref_code = sabotaged_code if sabotaged_code else original_code
     ref_funcs = _extract_all_funcs(ref_code)
@@ -411,8 +873,10 @@ def evaluate_submission(
     else:
         before_passed, before_total, per_test_before = 0, combined_total, []
 
-    # LLM scores the submission 0-100 unless the student never touched a bugged function.
-    if all_bug_names and not touched_bug_function:
+    # LLM review is advisory and may be requested separately after the official score.
+    if not include_llm_review:
+        llm_result = {"score": None, "explanation": "Not requested."}
+    elif all_bug_names and not touched_bug_function:
         llm_result = {
             "score": 0,
             "explanation": "No injected bug function was changed, so the submission receives no credit.",
@@ -430,10 +894,12 @@ def evaluate_submission(
         )
 
     penalty    = hint_penalty(hints_used)
-    total      = max(0, llm_result["score"] - penalty)
+    test_score = round((combined_passed / combined_total) * 100) if combined_total > 0 else 0
+    total      = max(0, test_score - penalty)
     correct_loc = check_fix_location(original_code, student_code, bug_func_name)
 
     return {
+        "test_score":       test_score,
         "llm_score":        llm_result["score"],
         "llm_explanation":  llm_result["explanation"],
         "hint_penalty":     penalty,
@@ -441,11 +907,79 @@ def evaluate_submission(
         "passed":           combined_passed,
         "total_tests":      combined_total,
         "all_passed":       all_passed,
+        "public_passed":    public_result["passed"],
+        "public_total":     public_result["total"],
+        "secret_passed":    secret_result["passed"],
+        "secret_total":     secret_result["total"],
         "test_output":      combined_output,
         "public_output":    public_result["output"],
         "secret_output":    secret_result["output"],
         "correct_location": correct_loc,
-        # Keep these for backwards compatibility with any display code
-        "test_score":       int((combined_passed / combined_total) * 80) if combined_total > 0 else 0,
-        "diff_score":       0,
+        "per_test_before":  per_test_before,
+        "per_test_after":   per_test_after,
+        "before_passed":    before_passed,
+        "before_total":     before_total,
+        "changed_functions": [
+            {
+                "name": f["name"],
+                "unfixed": bool(f.get("unfixed")),
+            }
+            for f in changed_funcs
+        ],
+        "changed_function_names": sorted(changed_names),
+        "bug_function_names": all_bug_names,
+        "touched_bug_function": touched_bug_function,
     }
+
+
+def review_submission_record(record: dict) -> dict:
+    """Produce an optional advisory review from an immutable submission snapshot."""
+    challenge = record.get("challenge", {})
+    submission = record.get("submission", {})
+    tests = record.get("tests", {})
+    original_code = str(challenge.get("original_code", ""))
+    sabotaged_code = str(challenge.get("buggy_code", ""))
+    student_code = str(submission.get("student_code", ""))
+    ref_funcs = _extract_all_funcs(sabotaged_code or original_code)
+    student_funcs = _extract_all_funcs(student_code)
+    original_funcs = _extract_all_funcs(original_code)
+    changed_names = {
+        name for name in set(ref_funcs) & set(student_funcs)
+        if ref_funcs[name] != student_funcs[name]
+    }
+    changed_funcs = [
+        {
+            "name": name,
+            "buggy": ref_funcs[name],
+            "student": student_funcs[name],
+            "expected": original_funcs.get(name, "(not found in original)"),
+        }
+        for name in sorted(changed_names)
+    ]
+    bug_names = submission.get("bug_function_names") or challenge.get("bug_func_names") or []
+    for name in bug_names:
+        if name and name not in changed_names and name in ref_funcs:
+            changed_funcs.append({
+                "name": name,
+                "buggy": ref_funcs[name],
+                "student": student_funcs.get(name, ref_funcs[name]),
+                "expected": original_funcs.get(name, "(not found in original)"),
+                "unfixed": True,
+            })
+
+    if bug_names and not changed_names.intersection(bug_names):
+        return {
+            "score": 0,
+            "explanation": "No injected bug function was changed, so the submission receives no credit.",
+        }
+    return llm_score_submission(
+        changed_funcs=changed_funcs,
+        test_before_passed=int(tests.get("before_passed", 0)),
+        test_before_total=int(tests.get("before_total", 0)),
+        test_after_passed=int(tests.get("passed_tests", 0)),
+        test_after_total=int(tests.get("total_tests", 0)),
+        test_output=str(tests.get("test_output", "")),
+        per_test_before=tests.get("per_test_before", []),
+        per_test_after=tests.get("per_test_after", []),
+        fallback_to_tests=False,
+    )

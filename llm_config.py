@@ -19,6 +19,35 @@ _LLM_CREDENTIALS: ContextVar[tuple[str, Optional[str]] | None] = ContextVar(
 )
 
 
+class LLMQuotaExceededError(RuntimeError):
+    pass
+
+
+def llm_quota_error_message(error: Exception) -> Optional[str]:
+    body = getattr(error, "body", None)
+    details = body.get("error", body) if isinstance(body, dict) else {}
+    details = details if isinstance(details, dict) else {}
+    codes = (getattr(error, "code", None), details.get("code"), details.get("type"))
+    exhausted = {"insufficient_quota", "credit_balance_exhausted", "billing_hard_limit_reached"}
+    if isinstance(error, LLMQuotaExceededError) or any(code in exhausted for code in codes if isinstance(code, str)) or any(
+        marker in str(error).casefold() for marker in (
+            "insufficient_quota", "credit_balance_exhausted", "you have no credits remaining",
+            "exceeded your current quota",
+        )
+    ):
+        return (
+            "The AI provider's API credit balance is exhausted. Add API credits or use a key "
+            "with available credit, then try again. A ChatGPT subscription does not include API credits."
+        )
+    return None
+
+
+def raise_if_quota_exhausted(error: Exception) -> None:
+    message = llm_quota_error_message(error)
+    if message:
+        raise LLMQuotaExceededError(message) from None
+
+
 @contextmanager
 def llm_api_key_context(api_key: Optional[str] = None, provider: Optional[str] = None):
     """Make an API key available to LLM construction without exposing it in env."""

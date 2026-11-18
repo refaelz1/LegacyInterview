@@ -3,9 +3,8 @@ title: Legacy Code Challenge
 emoji: 🐛
 colorFrom: red
 colorTo: pink
-sdk: gradio
-python_version: 3.11
-app_file: app.py
+sdk: docker
+app_port: 7860
 pinned: false
 hf_oauth: true
 ---
@@ -22,12 +21,28 @@ AI-powered educational tool for debugging legacy code. Students receive buggy co
 - 💾 Complete submission storage in Supabase
 
 ## How to Use
-1. Enter your OpenAI API key
-2. Choose a GitHub repository (or use default: mahmoud/boltons)
-3. Select difficulty level
-4. Debug the injected bugs!
+1. Sign in with Hugging Face or Google.
+2. Join an open shared challenge with its code, or prepare a challenge if you are an authorized instructor.
+3. Debug the injected bugs, run tests, and submit your fix.
+
+## Sign-In
+Hugging Face sign-in is enabled for deployed Spaces with `hf_oauth: true`. For local sign-in, create an OAuth app with `http://localhost:7860/auth/callback` as its redirect URI and set `OAUTH_CLIENT_ID`, `OAUTH_CLIENT_SECRET`, and `OAUTH_REDIRECT_BASE_URL=http://localhost:7860` in `.env`. Google sign-in requires OAuth client credentials and a callback URI. Neither provider requires organization or email membership allowlists to sign in. OAuth establishes identity; it does not grant instructor privileges. Never put OAuth client secrets in frontend code.
+
+## Shared Challenge Rounds
+Configure `SUPABASE_URL` and `SUPABASE_SECRET_KEY`. An authorized instructor selects an approved repository, prepares a challenge, chooses a per-student LLM cap from 0 to 100 units (default 20), and publishes it as a `prepared` round. The cap is frozen for that round. Repeating Publish for the same workspace returns the same round code; opening the round is a separate action. A student with an authenticated HF or Google identity can use that code while the round is open. The code is a bearer invitation scoped to `COURSE_ID`; anyone who receives it can join. Each join receives a fresh isolated workspace. The private snapshot and tests are stored in Supabase and checked by hash.
+
+For course deployments, configure `COURSE_ID`, `COURSE_INSTRUCTOR_IDENTITIES`, and `COURSE_APPROVED_REPOSITORIES` as server-side settings. Instructor identities use exact `provider:OIDC-subject` entries. Keep instructor grants and provider credentials out of the frontend.
+
+## Submission and Reflection
+Before final submission, students record confidence (1–5) and optional known limitations. A successfully scored submission stores an immutable code snapshot and timestamp, then locks edits, resets, tests, and hints for that challenge. The results screen collects two 1–5 understanding ratings and a short explanation of the core bug; each submission accepts one reflection. Typed lifecycle events are appended to a server-private JSONL file and exclude code, chat text, and personal details. Local development uses per-process file locking; this log is not a cross-worker audit service.
+
+## Local Challenge Diagnosis
+Only an authenticated instructor sees **What to fix and where**. The server independently checks the instructor allowlist before returning the target file, affected function, bug description, and focused expected diff; student sessions cannot access the endpoint directly. The diagnosis does not modify the workspace.
 
 ## Submission Storage
 Create a free Supabase project and configure `SUPABASE_URL` and `SUPABASE_SECRET_KEY` in Hugging Face Spaces Settings. Follow [SUPABASE_SETUP.md](SUPABASE_SETUP.md) for the SQL schema and setup steps.
+
+## Scoring
+The official score is calculated from public and secret test results, minus hint penalties. Students may separately request an optional two-unit LLM review after deterministic tests complete; it is advisory and never changes the official score. In shared rounds, each actual chat/hint LLM call consumes one unit, while deterministic tests do not consume quota. The post-submission expected-changes panel shows only the focused diff, not a full reference file.
 
 Google Sheets summaries remain optional. New submissions are no longer uploaded to Git.

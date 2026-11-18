@@ -1,4 +1,3 @@
 #!/bin/bash
-# Render startup script - run Gradio directly
-echo "🚀 Starting Gradio application..."
-exec python app.py
+set -e
+exec uvicorn backend.app:app --host 0.0.0.0 --port "${PORT:-10000}"

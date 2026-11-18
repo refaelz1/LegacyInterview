@@ -1,12 +1,20 @@
 import ast
 import difflib
+import importlib.util
+import io
 import json
 import os
 import random
 import re
+import sys
 import textwrap
+import tokenize
+import types
+import uuid
+from pathlib import Path
+from typing import Any
 
-from llm_config import get_llm, without_llm_credentials
+from llm_config import get_llm, raise_if_quota_exhausted, without_llm_credentials
 from langchain_core.messages import SystemMessage, HumanMessage
 
 from architect.state import ArchitectState
@@ -135,6 +143,14 @@ PRIMARY GOAL:
 - Prefer a subtle logical defect over an obvious breakage.
 - Prefer a bug that looks like a plausible implementation mistake or reasonable but incorrect
     design choice.
+
+LOCATION VARIETY (important):
+- Prefer changing intermediate executable logic: an assignment, normalization step, condition,
+    loop bound, aggregation, fallback choice, or call argument.
+- When the function has meaningful statements before its final return, keep the return expression
+    unchanged and put the defect in that earlier logic.
+- Do not default to changing only the return expression. Use a return-only defect as a fallback
+    when the function has no safe intermediate logic to alter.
 
 🚨 ABSOLUTELY CRITICAL - NO EXCEPTIONS ALLOWED:
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
@@ -726,30 +742,74 @@ def _try_exec(full_source: str, func_name: str, test_args_str: str,
     file_path: absolute path of the source file — its directory is added to sys.path
                so that sibling-module imports (e.g. 'import file2') can resolve.
     """
-    import sys as _sys
-    added_path: str | None = None
+    added_paths: list[str] = []
+    package_modules: list[str] = []
+    namespace: dict[str, Any] = {"__name__": "__challenge_test__", "__file__": file_path or "<exec>"}
     if file_path:
-        dir_to_add = os.path.dirname(os.path.abspath(file_path))
-        if dir_to_add not in _sys.path:
-            _sys.path.insert(0, dir_to_add)
-            added_path = dir_to_add
-    namespace: dict = {"__name__": "__main__", "__file__": file_path or "<exec>"}
+        source_path = Path(file_path).resolve()
+        module_dir = source_path.parent
+        package_dirs = []
+        package_root = module_dir
+        while (package_root / "__init__.py").is_file():
+            package_dirs.insert(0, package_root)
+            package_root = package_root.parent
+
+        for directory in (str(package_root), str(module_dir)):
+            if directory not in sys.path:
+                sys.path.insert(0, directory)
+                added_paths.append(directory)
+
+        if package_dirs:
+            root_name = f"_challenge_test_{uuid.uuid4().hex}"
+            root_package = types.ModuleType(root_name)
+            root_package.__package__ = root_name
+            root_package.__path__ = [str(package_root)]
+            sys.modules[root_name] = root_package
+            package_modules.append(root_name)
+            package_name = root_name
+
+            for directory in package_dirs:
+                package_name = f"{package_name}.{directory.name}"
+                spec = importlib.util.spec_from_file_location(
+                    package_name,
+                    directory / "__init__.py",
+                    submodule_search_locations=[str(directory)],
+                )
+                if spec is None or spec.loader is None:
+                    raise ImportError(f"Could not load package initializer for {directory.name}")
+                package_module = importlib.util.module_from_spec(spec)
+                sys.modules[package_name] = package_module
+                package_modules.append(package_name)
+                spec.loader.exec_module(package_module)
+
+            namespace = {
+                "__name__": f"{package_name}.{source_path.stem}",
+                "__package__": package_name,
+                "__file__": str(source_path),
+            }
     try:
         with without_llm_credentials():
             exec(compile(full_source, file_path or "<exec>", "exec"), namespace)  # runs all imports + defs
             func = namespace.get(func_name)
             if func is None:
                 return False, ""
-            args = eval(test_args_str, {"__builtins__": __builtins__})
+            args = ast.literal_eval(test_args_str)
             if not isinstance(args, tuple):
                 args = (args,)
             result = func(*args)
-        return True, repr(result)
+        return True, _stable_result_repr(result)
     except Exception as e:
-        return False, f"ERROR:{type(e).__name__}: {e}"
+        try:
+            error_message = str(e)
+        except Exception:
+            error_message = "<exception message unavailable>"
+        return False, f"ERROR:{type(e).__name__}: {error_message}"
     finally:
-        if added_path and added_path in _sys.path:
-            _sys.path.remove(added_path)
+        for module_name in reversed(package_modules):
+            sys.modules.pop(module_name, None)
+        for added_path in added_paths:
+            if added_path in sys.path:
+                sys.path.remove(added_path)
 
 
 # Only words that unambiguously signal "this is a bug" — common English words excluded
@@ -758,17 +818,45 @@ _REVEAL_WORDS = {
     "sabotage", "injected", "intentional", "deliberately", "purposely",
     "off-by-one", "off by one",
 }
+_RUNTIME_ADDRESS_RE = re.compile(r"(?<= at )0x[0-9a-fA-F]+(?=>)")
+
+
+def _stable_result_repr(value) -> str:
+    return _RUNTIME_ADDRESS_RE.sub("0x<address>", repr(value))
 
 
 def _has_revealing_comment(original_func: str, sabotaged_func: str) -> bool:
-    """Return True if GPT added a comment that gives away the bug."""
-    orig_stripped = {line.strip() for line in original_func.splitlines()}
-    for line in sabotaged_func.splitlines():
-        stripped = line.strip()
-        if stripped.startswith("#") and stripped not in orig_stripped:
-            lower = stripped.lower()
-            if any(word in lower for word in _REVEAL_WORDS):
-                return True
+    """Reject revealing comments and any new inline comment attached to changed code."""
+    original_lines = original_func.splitlines()
+    candidate_lines = sabotaged_func.splitlines()
+    original_comments = {
+        (token.start[0], token.string)
+        for token in tokenize.generate_tokens(io.StringIO(original_func).readline)
+        if token.type == tokenize.COMMENT
+    }
+    candidate_comments = [
+        token
+        for token in tokenize.generate_tokens(io.StringIO(sabotaged_func).readline)
+        if token.type == tokenize.COMMENT
+    ]
+
+    changed_candidate_lines: set[int] = set()
+    matcher = difflib.SequenceMatcher(None, original_lines, candidate_lines, autojunk=False)
+    for tag, _i1, _i2, j1, j2 in matcher.get_opcodes():
+        if tag != "equal":
+            changed_candidate_lines.update(range(j1 + 1, j2 + 1))
+
+    for token in candidate_comments:
+        line_number = token.start[0]
+        comment_text = token.string.lower()
+        is_existing_comment = any(text == token.string for _line, text in original_comments)
+        if not is_existing_comment and any(word in comment_text for word in _REVEAL_WORDS):
+            return True
+
+        line_text = candidate_lines[line_number - 1] if line_number <= len(candidate_lines) else ""
+        is_inline_comment = line_text[:token.start[1]].strip() != ""
+        if is_inline_comment and line_number in changed_candidate_lines and not is_existing_comment:
+            return True
     return False
 
 
@@ -803,6 +891,29 @@ def _variables_were_renamed(original_func: str, sabotaged_func: str) -> bool:
 
 def _normalize_test_args(args_text: str) -> str:
     return re.sub(r"\s+", "", str(args_text or ""))
+
+
+def _is_supported_test_value(value) -> bool:
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return True
+    if isinstance(value, (list, tuple)):
+        return all(_is_supported_test_value(item) for item in value)
+    if isinstance(value, dict):
+        return all(
+            _is_supported_test_value(key) and _is_supported_test_value(item)
+            for key, item in value.items()
+        )
+    return False
+
+
+def _is_supported_test_args(args_text: str) -> bool:
+    if not isinstance(args_text, str) or not args_text.strip() or len(args_text) > 4096:
+        return False
+    try:
+        value = ast.literal_eval(args_text)
+    except (ValueError, SyntaxError, TypeError, RecursionError):
+        return False
+    return _is_supported_test_value(value)
 
 
 def _value_diversity_bucket(value) -> str:
@@ -956,6 +1067,17 @@ def _generate_tests_for_function(
             data = _parse_response(response.content)
             
             test_cases = data.get("test_cases", [])
+            safe_test_cases = []
+            for test in test_cases:
+                if not isinstance(test, dict):
+                    continue
+                args_text = test.get("args", "") or test.get("test_args", "")
+                if _is_supported_test_args(args_text):
+                    safe_test_cases.append(test)
+                elif debug_mode:
+                    print(f"[test_gen] Rejected non-literal test arguments: {_normalize_test_args(args_text)[:120]}")
+            test_cases = safe_test_cases
+            data["test_cases"] = test_cases
             unique_args = {
                 _normalize_test_args(test.get("args", "") or test.get("test_args", ""))
                 for test in test_cases
@@ -966,7 +1088,7 @@ def _generate_tests_for_function(
                 for test in test_cases
                 if test.get("args", "") or test.get("test_args", "")
             }
-            required_patterns = min(8, len(unique_args))
+            required_patterns = min(3, len(unique_args))
             if _single_string_argument_cases(test_cases):
                 required_patterns = min(4, len(unique_args))
             
@@ -995,6 +1117,7 @@ def _generate_tests_for_function(
                 print(f"[test_gen] Full response: {response.content}")
             continue
         except Exception as e:
+            raise_if_quota_exhausted(e)
             if debug_mode:
                 print(f"[test_gen] Error: {e}")
             continue
@@ -1010,6 +1133,7 @@ def _inject_bug_into_function(
     test_cases: list[dict] | None = None,
     original_results: dict | None = None,
     debug_mode: bool = False,
+    require_internal_change: bool = False,
 ) -> dict | None:
     """
     Inject ONE simple bug into a function.
@@ -1032,6 +1156,12 @@ def _inject_bug_into_function(
                 if success:
                     test_info += f"{i}. Input: {args}\n   Current Output (before bug): {result}\n\n"
         test_info += "\nYour bug must cause AT LEAST HALF of these tests to produce DIFFERENT outputs.\n"
+
+    location_instruction = (
+        "\n\nFor this attempt, modify a meaningful statement before the final return. "
+        "Keep the return expression unchanged; do not make a return-only edit."
+        if require_internal_change else ""
+    )
     
     user_content = f"""
 FUNCTION TO INJECT BUG INTO:
@@ -1040,6 +1170,7 @@ FUNCTION TO INJECT BUG INTO:
 {func_source}
 ```
 {test_info}{forbidden_bugs}
+{location_instruction}
 """
     
     for attempt in range(1, 3):
@@ -1066,6 +1197,10 @@ FUNCTION TO INJECT BUG INTO:
             # Validate syntax
             try:
                 ast.parse(buggy_code)
+                if require_internal_change and _has_only_return_value_changes(func_source, buggy_code):
+                    if debug_mode:
+                        print("[bug_inject] Rejected return-only change; retrying with an intermediate logic change")
+                    continue
                 if debug_mode:
                     print(f"[bug_inject] OK: {data.get('bug_description', 'N/A')}")
                 return data
@@ -1075,6 +1210,7 @@ FUNCTION TO INJECT BUG INTO:
                 continue
         
         except Exception as e:
+            raise_if_quota_exhausted(e)
             if debug_mode:
                 print(f"[bug_inject] Error: {e}")
             continue
@@ -1150,6 +1286,56 @@ def _execute_tests_on_source(
     return results
 
 
+def _case_normalized_ast(source: str) -> str | None:
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return None
+
+    identifier_fields = {"id", "arg", "attr", "name", "asname"}
+    for node in ast.walk(tree):
+        for field in identifier_fields:
+            value = getattr(node, field, None)
+            if isinstance(value, str):
+                setattr(node, field, value.casefold())
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            node.value = node.value.casefold()
+    return ast.dump(tree, include_attributes=False)
+
+
+def _return_value_normalized_ast(source: str) -> str | None:
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return None
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Return):
+            node.value = None
+    return ast.dump(tree, include_attributes=False)
+
+
+def _has_only_return_value_changes(original_source: str, candidate_source: str) -> bool:
+    original_normalized = _return_value_normalized_ast(original_source)
+    candidate_normalized = _return_value_normalized_ast(candidate_source)
+    if original_normalized is None or candidate_normalized is None:
+        return False
+    return (
+        original_normalized == candidate_normalized
+        and ast.dump(ast.parse(original_source), include_attributes=False)
+        != ast.dump(ast.parse(candidate_source), include_attributes=False)
+    )
+
+
+def _has_only_case_changes(original_source: str, candidate_source: str) -> bool:
+    original_ast = _case_normalized_ast(original_source)
+    candidate_ast = _case_normalized_ast(candidate_source)
+    return original_ast is not None and candidate_ast is not None and original_ast == candidate_ast
+
+
+def _meets_bug_detection_threshold(total_tests: int, detecting_tests: int) -> bool:
+    return total_tests > 0 and detecting_tests >= (total_tests + 1) // 2
+
+
 def _sabotage_one_helper(
     bug_func_name: str,
     current_source: str,
@@ -1214,6 +1400,33 @@ def _sabotage_one_helper(
         file_path=file_path,
         debug_mode=debug_mode
     )
+
+    valid_test_cases = []
+    valid_original_results = {}
+    for test in test_cases:
+        test_args = test.get("args", "") or test.get("test_args", "")
+        result = original_results.get(test_args)
+        if test_args and result and result[0]:
+            valid_test_cases.append(test)
+            valid_original_results[test_args] = result
+
+    if len(valid_test_cases) < 6:
+        if debug_mode:
+            print(
+                f"[saboteur] PHASE 1 FAILED: Only {len(valid_test_cases)}/{len(test_cases)} "
+                "generated tests run successfully on the original function; skipping candidate"
+            )
+        return None, None
+
+    if len(valid_test_cases) != len(test_cases):
+        if debug_mode:
+            print(
+                f"[saboteur] Keeping {len(valid_test_cases)}/{len(test_cases)} "
+                "tests that run successfully on the original function"
+            )
+        test_cases = valid_test_cases
+        test_data = {**test_data, "test_cases": test_cases}
+        original_results = valid_original_results
     
     # =====================================================================
     # PHASE 2: INJECT BUG
@@ -1232,7 +1445,8 @@ def _sabotage_one_helper(
             attempted_bugs=attempted_bugs,
             test_cases=test_cases,
             original_results=original_results,
-            debug_mode=debug_mode
+            debug_mode=debug_mode,
+            require_internal_change=attempt <= 3,
         )
         
         if buggy_func_dict is None:
@@ -1242,6 +1456,11 @@ def _sabotage_one_helper(
         
         sabotaged_func = buggy_func_dict["sabotaged_function_code"]
         bug_description = buggy_func_dict.get("bug_description", "")
+
+        if _has_only_case_changes(func_source, sabotaged_func):
+            if debug_mode:
+                print(f"[saboteur] REJECT: '{bug_func_name}' changed only letter casing")
+            continue
         
         if bug_description:
             attempted_bugs.append(bug_description)
@@ -1320,7 +1539,8 @@ def _sabotage_one_helper(
             if orig_success != buggy_success or orig_result != buggy_result:
                 detecting_tests.append({
                     "args": test_args_str, 
-                    "expected": orig_result
+                    "expected": orig_result,
+                    "expected_is_repr": True,
                 })
                 
                 if debug_mode:
@@ -1332,8 +1552,8 @@ def _sabotage_one_helper(
         if debug_mode:
             print(f"[saboteur] Bug detected by {detecting_count}/{total_tests} tests")
         
-        # SIMPLE VALIDATION: At least SOME tests must detect the bug
-        if detecting_count >= 1:
+        # Require the generated bug to fail at least half of the valid tests.
+        if _meets_bug_detection_threshold(total_tests, detecting_count):
             if debug_mode:
                 print(f"[saboteur] SUCCESS! Bug is detectable and we have {total_tests} tests total")
             
@@ -1353,7 +1573,8 @@ def _sabotage_one_helper(
             return candidate_source, result_data
         else:
             if debug_mode:
-                print(f"[saboteur] REJECT: Bug not detected by any tests")
+                required = (total_tests + 1) // 2
+                print(f"[saboteur] REJECT: Bug detected by {detecting_count}/{total_tests} tests; need {required}")
     
     if debug_mode:
         print(f"[saboteur] All 5 attempts exhausted — no suitable bug found")
@@ -1729,6 +1950,7 @@ def _obfuscate_full_file(source: str, surface_func_name: str, llm, level: int = 
         snippet = _strip_markdown_code(response.content)
         snip_tree = ast.parse(snippet)
     except Exception as e:
+        raise_if_quota_exhausted(e)
         print(f"[saboteur] Obfuscation failed (parse/call): {e} — keeping original")
         return source
 
@@ -1863,6 +2085,7 @@ def _spaghettify_file(source: str, surface_func_name: str, llm,
         snippet = _strip_markdown_code(response.content)
         ast.parse(snippet)
     except Exception as e:
+        raise_if_quota_exhausted(e)
         print(f"[saboteur] Spaghettification failed: {e} — keeping original")
         return source, verified_cases
 
@@ -2044,6 +2267,8 @@ def _pick_simple_functions(source: str, n_funcs: int, llm, exclude: set[str] | N
             continue
         if node.end_lineno - node.lineno < 5:  # At least 5 lines
             continue
+        if not (node.args.posonlyargs or node.args.args or node.args.vararg or node.args.kwonlyargs or node.args.kwarg):
+            continue
         
         # SKIP GENERATOR FUNCTIONS - they can't be tested properly
         if node.name.endswith("_iter") or node.name.endswith("_generator"):
@@ -2115,6 +2340,7 @@ Return EXACTLY {requested_funcs} function names if possible. If fewer candidates
                 print(f"[picker] GPT returned only {len(selected)} valid functions, falling back to AST scoring...")
     
     except Exception as e:
+        raise_if_quota_exhausted(e)
         print(f"[picker] GPT selection failed: {e}, falling back to AST scoring...")
     
     # Step 3: Fallback to rule-based scoring if GPT fails
@@ -2268,7 +2494,8 @@ def saboteur_init(state: ArchitectState) -> ArchitectState:
                 if before_ok != after_ok or (before_ok and after_ok and before_result != after_result):
                     detecting_tests.append({
                         "args": args,
-                        "expected": before_result if before_ok else before_result
+                        "expected": before_result,
+                        "expected_is_repr": True,
                     })
             
             num_detecting = len(detecting_tests)
@@ -2301,6 +2528,7 @@ def saboteur_init(state: ArchitectState) -> ArchitectState:
                     test_entry = {
                         "args": args,
                         "expected": before_result,
+                        "expected_is_repr": True,
                         "detects_bug": True  # All saved tests detect the bug
                     }
                     all_tests_with_expected.append(test_entry)
@@ -2638,6 +2866,21 @@ def inflate_hierarchy(state: ArchitectState) -> ArchitectState:
                 func_source, start_line, end_line = _extract_function_source(current_source, func_name)
                 tree = ast.parse(func_source)
                 func_node = tree.body[0]
+
+                function_args = func_node.args
+                if (
+                    function_args.defaults
+                    or function_args.kwonlyargs
+                    or function_args.vararg
+                    or function_args.kwarg
+                    or function_args.posonlyargs
+                ):
+                    if debug_mode:
+                        print(
+                            f"[inflate_hierarchy] Skipping wrappers for '{func_name}': "
+                            "signature uses defaults or non-standard parameters"
+                        )
+                    continue
                 
                 # Get function signature details
                 args_list = []
@@ -2984,6 +3227,7 @@ def inflate_hierarchy(state: ArchitectState) -> ArchitectState:
         state["sabotaged_code"] = spliced
         
     except Exception as e:
+        raise_if_quota_exhausted(e)
         if debug_mode:
             print(f"[inflate_hierarchy] Inflation failed: {e} -- keeping original")
 
@@ -3190,16 +3434,19 @@ def verify_sabotage(state: ArchitectState) -> ArchitectState:
             if not ok:
                 print(f"[verify_sabotage] X {func_name}{tc['args']} crashed: {act}")  # act contains error if ok=False
                 continue
+            if act == tc["expected"]:
+                continue
             new_verified.append(tc)
             if first_fail_args is None and act != tc["expected"]:
                 first_fail_args, first_expected, first_actual = tc["args"], tc["expected"], act
                 first_fail_func = func_name
         
-        if new_verified:
-            new_bug_tests[func_name] = new_verified
-            print(f"[verify_sabotage] OK {func_name}: {len(new_verified)}/{len(tests)} tests survived")
-        else:
-            print(f"[verify_sabotage] X {func_name}: ALL {len(tests)} tests crashed!")
+        if not new_verified:
+            raise RuntimeError(
+                f"[verify_sabotage] Bug in {func_name} is no longer detected after transformations."
+            )
+        new_bug_tests[func_name] = new_verified
+        print(f"[verify_sabotage] OK {func_name}: {len(new_verified)}/{len(tests)} tests still detect the bug")
     
     if not new_bug_tests:
         raise RuntimeError(

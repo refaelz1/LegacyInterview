@@ -1,7 +1,146 @@
+import ast
+import inspect
+import json
 import os
+import re
 import stat
+from typing import Any
 
 from architect.state import ArchitectState
+from architect.private_artifacts import ensure_private_workspace_dir
+
+_RUNTIME_ADDRESS_RE = re.compile(r"(?<= at )0x[0-9a-fA-F]+(?=>)")
+
+
+def _normalize_runtime_repr(value: str) -> str:
+    value = _RUNTIME_ADDRESS_RE.sub("0x<address>", value)
+    try:
+        result = ast.literal_eval(value)
+        if not isinstance(result, str):
+            return value
+        profile = json.loads(result)
+    except (ValueError, SyntaxError, TypeError, json.JSONDecodeError):
+        return value
+    if not isinstance(profile, dict) or "_eco_version" not in profile or not isinstance(profile.get("python"), dict):
+        return value
+
+    def stabilize(item, key=None):
+        if key == "_eco_version":
+            return item
+        if isinstance(item, dict):
+            return {name: stabilize(child, name) for name, child in item.items()}
+        if isinstance(item, list):
+            return [stabilize(child) for child in item]
+        if isinstance(item, bool):
+            return False
+        if isinstance(item, int):
+            return 0
+        if isinstance(item, float):
+            return 0.0
+        if isinstance(item, str):
+            return "<runtime>"
+        return item
+
+    indent_match = re.search(r"\n([ \t]*)\"", result)
+    indent = len(indent_match.group(1).expandtabs()) if indent_match else None
+    normalized = json.dumps(stabilize(profile), sort_keys=True, indent=indent)
+    return repr(normalized)
+
+
+def _short_test_value(value, other, limit: int = 64) -> str:
+    text = value if isinstance(value, str) else repr(value)
+    other_text = other if isinstance(other, str) else repr(other)
+    difference = 0
+    while difference < min(len(text), len(other_text)) and text[difference] == other_text[difference]:
+        difference += 1
+    start = max(0, difference - limit // 2)
+    end = min(len(text), start + limit)
+    excerpt = re.sub(r"\s+", " ", text[start:end])
+    if start:
+        excerpt = "..." + excerpt
+    if end < len(text):
+        excerpt += "..."
+    return f"{type(value).__name__} len={len(text)} diff@{difference}: {excerpt!r}"
+
+
+def _runtime_profile_diagnostic(expected: Any, actual: Any) -> tuple[str, str] | None:
+    if not isinstance(expected, str) or not isinstance(actual, str):
+        return None
+    try:
+        expected_data = json.loads(expected)
+        actual_data = json.loads(actual)
+    except (ValueError, TypeError, json.JSONDecodeError):
+        return None
+    if not all(isinstance(item, dict) and "_eco_version" in item and isinstance(item.get("python"), dict)
+               for item in (expected_data, actual_data)):
+        return None
+
+    volatile = {
+        "cwd", "guid", "time_utc", "time_utc_offset", "hostfqdn", "hostname", "username",
+        "uname", "python", "linux_dist_name", "linux_dist_version", "ulimit_soft", "ulimit_hard",
+        "umask", "cpu_count", "fs_encoding",
+    }
+
+    def stabilize(value, key=None):
+        if key == "_eco_version":
+            return value
+        if key in volatile:
+            return "<runtime>"
+        if isinstance(value, dict):
+            return {name: stabilize(child, name) for name, child in value.items()}
+        if isinstance(value, list):
+            return [stabilize(child) for child in value]
+        return value
+
+    def indent_width(value: str) -> int:
+        content_lines = [line for line in value.splitlines()[1:] if line.strip() not in {"}", "]"}]
+        return len(content_lines[0]) - len(content_lines[0].lstrip(" ")) if content_lines else 0
+
+    expected_stable = stabilize(expected_data)
+    actual_stable = stabilize(actual_data)
+    expected_indent = indent_width(expected)
+    actual_indent = indent_width(actual)
+    if expected_stable == actual_stable:
+        return (
+            f"JSON profile indent={expected_indent}; data matches",
+            f"JSON profile indent={actual_indent}; data matches",
+        )
+
+    changes: list[tuple[str, Any, Any]] = []
+
+    def collect(left, right, path="$", depth=0):
+        if len(changes) >= 2:
+            return
+        if depth > 8:
+            if left != right:
+                changes.append((path, left, right))
+            return
+        if isinstance(left, dict) and isinstance(right, dict):
+            for key in sorted(set(left) | set(right)):
+                if key not in left or key not in right:
+                    changes.append((f"{path}.{key}", left.get(key, "<missing>"), right.get(key, "<missing>")))
+                else:
+                    collect(left[key], right[key], f"{path}.{key}", depth + 1)
+                if len(changes) >= 2:
+                    return
+        elif isinstance(left, list) and isinstance(right, list):
+            for index in range(max(len(left), len(right))):
+                collect(left[index] if index < len(left) else "<missing>",
+                        right[index] if index < len(right) else "<missing>", f"{path}[{index}]", depth + 1)
+                if len(changes) >= 2:
+                    return
+        elif left != right:
+            changes.append((path, left, right))
+
+    collect(expected_stable, actual_stable)
+    if not changes:
+        changes.append(("$", expected_stable, actual_stable))
+    expected_fields = "; ".join(f"{path}={left!r}" for path, left, _right in changes)
+    actual_fields = "; ".join(f"{path}={right!r}" for path, _left, right in changes)
+    return (
+        f"JSON profile indent={expected_indent}; {expected_fields}",
+        f"JSON profile indent={actual_indent}; {actual_fields}",
+    )
 
 
 def _module_import_path(clone_path: str, target_file: str) -> str:
@@ -10,6 +149,17 @@ def _module_import_path(clone_path: str, target_file: str) -> str:
     without_ext = os.path.splitext(rel)[0]                  # e.g. utils/math_utils
     module_path = without_ext.replace(os.sep, ".")          # e.g. utils.math_utils
     return module_path
+
+
+def _format_test_args(args_repr: str) -> str:
+    if not isinstance(args_repr, str) or not args_repr.strip():
+        raise ValueError("Generated test arguments must be a non-empty Python literal")
+    args_str = args_repr.strip()
+    try:
+        evaluated = ast.literal_eval(args_str)
+    except (ValueError, SyntaxError, TypeError) as exc:
+        raise ValueError("Generated test arguments must be a Python literal") from exc
+    return args_str if isinstance(evaluated, tuple) else f"({args_str},)"
 
 
 def deploy_challenge(state: ArchitectState) -> ArchitectState:
@@ -105,29 +255,26 @@ def deploy_challenge(state: ArchitectState) -> ArchitectState:
             for tc in tests:
                 args_repr = tc.get("args", "()")
                 exp_value = tc.get("expected") if "expected" in tc else tc.get("correct_output")
-                if exp_value is None:
+                comparison_mode = "value"
+                if tc.get("expected_is_repr"):
+                    exp_repr = repr(_normalize_runtime_repr(str(exp_value)))
+                    comparison_mode = "repr"
+                elif exp_value is None:
                     exp_repr = "None"
                 elif isinstance(exp_value, str):
                     # Already a string — validate it's a valid Python literal
                     try:
-                        eval(exp_value, {"__builtins__": {}})
+                        ast.literal_eval(exp_value)
                         exp_repr = exp_value
-                    except Exception:
+                    except (ValueError, SyntaxError, TypeError):
                         exp_repr = repr(exp_value)
                 else:
                     # Already a Python object (int, list, tuple, bool…)
                     exp_repr = repr(exp_value)
                 
-                # Handle tuple formatting
-                args_str = args_repr.strip()
-                try:
-                    evaluated = eval(args_str)
-                    if not isinstance(evaluated, tuple):
-                        args_str = f"({args_str},)"
-                except:
-                    pass
+                args_str = _format_test_args(args_repr)
                 
-                case_lines.append(f"    ({args_str}, {exp_repr}),")
+                case_lines.append(f"    ({args_str}, {exp_repr}, {comparison_mode!r}),")
             return "\n".join(case_lines) if case_lines else "    # No tests"
         
         # Build imports section
@@ -160,34 +307,59 @@ def deploy_challenge(state: ArchitectState) -> ArchitectState:
                 f"    \"\"\"Test Bug #{i}: {func}\"\"\"\n"
                 f"    print(f'\\n===== Testing Bug #{i}: {func} =====')\n"
                 f"    passed = crashed = 0\n"
-                f"    for j, (args, expected) in enumerate(_BUG{i}_TESTS, 1):\n"
+                f"    statuses = []\n"
+                f"    for j, (args, expected, comparison_mode) in enumerate(_BUG{i}_TESTS, 1):\n"
                 f"        try:\n"
                 f"            result = {func}(*args)\n"
-                f"            ok = result == expected\n"
+                f"            actual = _normalize_runtime_repr(repr(result)) if comparison_mode == 'repr' else result\n"
+                f"            profile_comparison = False\n"
+                f"            if comparison_mode != 'repr' and isinstance(result, str) and isinstance(expected, str):\n"
+                f"                profile_actual = _normalize_runtime_repr(repr(result))\n"
+                f"                profile_expected = _normalize_runtime_repr(repr(expected))\n"
+                f"                if profile_actual != repr(result) or profile_expected != repr(expected):\n"
+                f"                    actual, expected = profile_actual, profile_expected\n"
+                f"                    profile_comparison = True\n"
+                f"            elif comparison_mode == 'repr':\n"
+                f"                expected = _normalize_runtime_repr(expected)\n"
+                f"            ok = actual == expected\n"
                 f"            status = '[PASS]' if ok else '[FAIL]'\n"
                 f"            passed += ok\n"
-                f"            print(f'  Test {{j}}: {{status}}')\n"
+                f"            statuses.append(status.strip('[]'))\n"
+                f"            print(f'  Test {{j}}: {{status}} (args={{_short_test_value(args, ())}})')\n"
                 f"            if not ok:\n"
-                f"                print(f'           args     = {{args!r}}')\n"
-                f"                print(f'           expected = {{expected}}')\n"
-                f"                print(f'           got      = {{result}}')\n"
+                f"                expected_display = expected\n"
+                f"                if comparison_mode == 'repr' or profile_comparison:\n"
+                f"                    try:\n"
+                f"                        expected_display = ast.literal_eval(expected)\n"
+                f"                    except (ValueError, SyntaxError, TypeError):\n"
+                f"                        pass\n"
+                f"                profile_diagnostic = _runtime_profile_diagnostic(expected_display, result)\n"
+                f"                if profile_diagnostic:\n"
+                f"                    expected_preview, actual_preview = profile_diagnostic\n"
+                f"                else:\n"
+                f"                    expected_preview = _short_test_value(expected_display, result)\n"
+                f"                    actual_preview = _short_test_value(result, expected_display)\n"
+                f"                print(f'           expected = {{expected_preview}}')\n"
+                f"                print(f'           got      = {{actual_preview}}')\n"
                 f"        except Exception as exc:\n"
                 f"            crashed += 1\n"
+                f"            statuses.append('CRASH')\n"
                 f"            print(f'  Test {{j}}: [CRASH] - {{type(exc).__name__}}: {{exc}}')\n"
                 f"            print(f'           args = {{args!r}}')\n"
                 f"    \n"
                 f"    total = len(_BUG{i}_TESTS)\n"
-                f"    return passed, crashed, total\n"
+                f"    return passed, crashed, total, statuses\n"
             )
         
         # Build main runner
         bug_calls = []
         for i in range(1, len(bugs) + 1):
-            bug_calls.append(f"    p{i}, c{i}, t{i} = test_bug{i}()")
+            bug_calls.append(f"    p{i}, c{i}, t{i}, s{i} = test_bug{i}()")
         
         total_calc = " + ".join([f"t{i}" for i in range(1, len(bugs) + 1)])
         passed_calc = " + ".join([f"p{i}" for i in range(1, len(bugs) + 1)])
         crashed_calc = " + ".join([f"c{i}" for i in range(1, len(bugs) + 1)])
+        status_groups = ", ".join([f"s{i}" for i in range(1, len(bugs) + 1)])
         
         main_runner = (
             "def run_all_tests():\n"
@@ -197,24 +369,39 @@ def deploy_challenge(state: ArchitectState) -> ArchitectState:
             f"    total = {total_calc}\n"
             f"    passed = {passed_calc}\n"
             f"    crashed = {crashed_calc}\n"
+            f"    statuses = [{status_groups}]\n"
+            f"    per_test = [{{'num': index + 1, 'status': status}} for index, status in enumerate(status for group in statuses for status in group)]\n"
             f"    broken = total - passed\n"
+            f"    all_passed = total > 0 and passed == total\n"
             f"    \n"
             f"    print(f'\\n=========================================')\n"
-            f"    if passed == total:\n"
+            f"    if all_passed:\n"
             f"        print(f'=== ALL TESTS PASSED ({{passed}}/{{total}}) ===')\n"
-            f"        return True\n"
             f"    elif crashed == total:\n"
             f"        print(f'=== ALL TESTS CRASHED ({{crashed}}/{{total}}) ===')\n"
-            f"        return False\n"
             f"    else:\n"
             f"        print(f'=== {{broken}}/{{total}} tests failed ({{crashed}} crash, {{broken-crashed}} wrong) ===')\n"
-            f"        return False\n"
+            f"    result = {{'passed': passed, 'total': total, 'all_passed': all_passed, 'per_test': per_test}}\n"
+            f"    print('__CHALLENGE_RESULT__' + json.dumps(result, separators=(',', ':')))\n"
+            f"    return all_passed\n"
         )
         
         # Combine everything
         return (
             "import sys\n"
             "import os\n\n"
+            "import json\n\n"
+            "import re\n\n"
+            "import ast\n\n"
+            "from typing import Any\n\n"
+            "# Runtime profile comparison and concise diagnostics migration v6\n"
+            "_RUNTIME_ADDRESS_RE = re.compile(r'(?<= at )0x[0-9a-fA-F]+(?=>)')\n"
+            + inspect.getsource(_normalize_runtime_repr)
+            + "\n\n"
+            + inspect.getsource(_short_test_value)
+            + "\n\n"
+            + inspect.getsource(_runtime_profile_diagnostic)
+            + "\n\n"
             "# Ensure UTF-8 output on Windows\n"
             "if hasattr(sys.stdout, 'reconfigure'):\n"
             "    sys.stdout.reconfigure(encoding='utf-8')\n\n"
@@ -222,6 +409,7 @@ def deploy_challenge(state: ArchitectState) -> ArchitectState:
             "_here = os.path.dirname(os.path.abspath(__file__))\n"
             "sys.path.insert(0, _here)\n"
             "sys.path.insert(0, os.path.dirname(_here))\n\n"
+            "sys.path.insert(0, os.getcwd())\n\n"
             f"{imports_str}\n\n"
             f"# {test_type.upper()} TEST CASES\n\n"
             + "\n".join(bug_sections) + "\n"
@@ -231,19 +419,26 @@ def deploy_challenge(state: ArchitectState) -> ArchitectState:
             "    run_all_tests()\n"
         )
     
-    # Create public test file
-    challenge_run_path = os.path.join(clone_path, "challenge_run.py")
+    # Store both generated runners outside the student-visible workspace.
+    private_dir = ensure_private_workspace_dir(clone_path)
+    challenge_run_path = os.path.join(private_dir, "challenge_run_public.py")
     public_content = _build_multi_bug_test_file(bugs_with_tests, "public")
     with open(challenge_run_path, "w", encoding="utf-8") as f:
         f.write(public_content)
+    os.chmod(challenge_run_path, 0o600)
     total_public = sum(len(b["public_tests"]) for b in bugs_with_tests)
-    print(f"[deployer] Written: {challenge_run_path}  ({total_public} public tests across {len(bugs_with_tests)} bugs)")
+    print(f"[deployer] Stored private public-test runner ({total_public} tests across {len(bugs_with_tests)} bugs)")
     
-    # Create secret test file
-    secret_run_path = os.path.join(clone_path, "challenge_run_secret.py")
+    # Keep secret tests outside the student-visible workspace.
+    secret_run_path = os.path.join(private_dir, "challenge_run_secret.py")
     secret_content = _build_multi_bug_test_file(bugs_with_tests, "secret")
     with open(secret_run_path, "w", encoding="utf-8") as f:
         f.write(secret_content)
+    with open(os.path.join(private_dir, "secret_tests.json"), "w", encoding="utf-8") as f:
+        import json
+        json.dump({"secret_tests": state["secret_tests"]}, f, ensure_ascii=False)
+    os.chmod(secret_run_path, 0o600)
+    os.chmod(os.path.join(private_dir, "secret_tests.json"), 0o600)
     total_secret = sum(len(b["secret_tests"]) for b in bugs_with_tests)
     print(f"[deployer] Written: {secret_run_path}  ({total_secret} secret tests across {len(bugs_with_tests)} bugs)")
     
@@ -254,21 +449,12 @@ def deploy_challenge(state: ArchitectState) -> ArchitectState:
     print(f"[deployer] Written: {detailed_path}")
 
     # ── .metadata/ directory ──────────────────────────────────────────────────
-    # Contains the sabotaged-file snapshot AND the secret test file.
+    # Contains only the sabotaged-file snapshot. Secret tests live outside the workspace.
     # Hidden + read-only so students cannot accidentally access or overwrite them.
     metadata_dir = os.path.join(clone_path, ".metadata")
     os.makedirs(metadata_dir, exist_ok=True)
 
-    # 1. Copy secret test file to hidden .metadata directory
-    secret_metadata_path = os.path.join(metadata_dir, "challenge_run_secret.py")
-    if os.path.exists(secret_metadata_path):
-        os.chmod(secret_metadata_path, stat.S_IWRITE)
-    with open(secret_metadata_path, "w", encoding="utf-8") as f:
-        f.write(secret_content)
-    os.chmod(secret_metadata_path, stat.S_IREAD | stat.S_IRGRP | stat.S_IROTH)
-    print(f"[deployer] Copied to metadata: {secret_metadata_path}")
-
-    # 2. Snapshot of every file the saboteur touched
+    # Snapshot of every file the saboteur touched
     target_file = state.get("target_file", "")
     sabotaged_code = state.get("sabotaged_code", "")
     snapshot_sources = sabotaged_files or {}

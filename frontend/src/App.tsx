@@ -1,0 +1,909 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import Editor from "@monaco-editor/react";
+import {
+  AlertCircle,
+  Check,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  CircleHelp,
+  Copy,
+  Code2,
+  FileCode2,
+  FlaskConical,
+  History,
+  Lightbulb,
+  LoaderCircle,
+  LogOut,
+  MessageSquareText,
+  Play,
+  RotateCcw,
+  Redo2,
+  Send,
+  ShieldCheck,
+  Share2,
+  Sparkles,
+  Timer,
+  TerminalSquare,
+  Upload,
+  Undo2,
+  XCircle,
+} from "lucide-react";
+import { api, waitForChallenge, waitForJob } from "./api";
+import type { ChallengeData, DevDiagnosis, HintResult, Identity, InstructorDashboard, QuotaInfo, ReflectionAnswers, ScoreReviewRequest, SessionInfo, StudentHistory, SubmissionResult, TestResult } from "./api";
+
+type ChatMessage = { role: "user" | "assistant"; content: string; gave_hint?: boolean };
+type EditorHandle = {
+  trigger: (source: string, handlerId: string, payload: null) => void;
+  revealLineInCenter: (lineNumber: number) => void;
+  setPosition: (position: { lineNumber: number; column: number }) => void;
+  focus: () => void;
+};
+
+type AppConfig = { hf_oauth: boolean; google_oauth: boolean; dev_login: boolean; dev_diagnostics: boolean; model_key_configured: boolean; course_mode: boolean; approved_repositories: string[] };
+
+function App() {
+  const [config, setConfig] = useState<AppConfig | null>(null);
+  const [session, setSession] = useState<SessionInfo | null>(null);
+  const [identity, setIdentity] = useState<Identity | null>(null);
+  const [page, setPage] = useState<"login" | "setup" | "challenge" | "results">("login");
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [status, setStatus] = useState("");
+  const [challenge, setChallenge] = useState<ChallengeData | null>(null);
+  const [selectedFile, setSelectedFile] = useState("");
+  const [code, setCode] = useState("");
+  const [dirty, setDirty] = useState(false);
+  const [testResult, setTestResult] = useState<TestResult | null>(null);
+  const [publicTestsView, setPublicTestsView] = useState<Awaited<ReturnType<typeof api.publicTests>> | null>(null);
+  const [pendingFunctionJump, setPendingFunctionJump] = useState<string | null>(null);
+  const [diffResult, setDiffResult] = useState<{ diff: string; has_changes: boolean } | null>(null);
+  const [diffOpen, setDiffOpen] = useState(false);
+  const [timerMinutes, setTimerMinutes] = useState(0);
+  const [timerRemaining, setTimerRemaining] = useState<number | null>(null);
+  const [hintResult, setHintResult] = useState<HintResult | null>(null);
+  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [submission, setSubmission] = useState<SubmissionResult | null>(null);
+  const [quota, setQuota] = useState<QuotaInfo | null>(null);
+  const [studentHistory, setStudentHistory] = useState<StudentHistory | null>(null);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [instructorDashboard, setInstructorDashboard] = useState<InstructorDashboard | null>(null);
+  const [dashboardLoading, setDashboardLoading] = useState(false);
+  const [diagnosis, setDiagnosis] = useState<DevDiagnosis | null>(null);
+  const [name, setName] = useState("");
+  const [apiKey, setApiKey] = useState("");
+  const [editorReady, setEditorReady] = useState(false);
+  const editorRef = useRef<EditorHandle | null>(null);
+  const [repoUrl, setRepoUrl] = useState("https://github.com/mahmoud/boltons");
+  const [nestingLevel, setNestingLevel] = useState(3);
+  const [numBugs, setNumBugs] = useState(1);
+  const [refactoring, setRefactoring] = useState(false);
+  const [debugMode, setDebugMode] = useState(false);
+  const [message, setMessage] = useState("");
+  const [roundCode, setRoundCode] = useState("");
+  const [publishedRound, setPublishedRound] = useState<{ round_id: string; artifact_hash: string; tests_hash: string; timer_minutes: number; status: "prepared" | "open" | "closed"; quota_units_per_student: number } | null>(null);
+  const [roundQuota, setRoundQuota] = useState(20);
+  const [roundCopied, setRoundCopied] = useState(false);
+  const [selfConfidence, setSelfConfidence] = useState(3);
+  const [knownLimitations, setKnownLimitations] = useState("");
+  const [reflectionUnderstanding, setReflectionUnderstanding] = useState(3);
+  const [reflectionIndependent, setReflectionIndependent] = useState(3);
+  const [reflectionExplanation, setReflectionExplanation] = useState("");
+  const [reflectionSaved, setReflectionSaved] = useState(false);
+
+  const scoreColor = useMemo(() => {
+    if (!submission) return "var(--accent)";
+    if (submission.all_passed) return "var(--success)";
+    return submission.score >= 50 ? "var(--warning)" : "var(--danger)";
+  }, [submission]);
+
+  useEffect(() => {
+    let mounted = true;
+    const handleSessionExpired = () => {
+      setSession({ authenticated: false });
+      setIdentity(null);
+      setPage("login");
+      setError("Your session expired. Please sign in again; unsaved edits may need to be reapplied.");
+    };
+    window.addEventListener("app:session-expired", handleSessionExpired);
+    const authError = new URLSearchParams(window.location.search).get("auth_error");
+    if (authError) {
+      const errorMessages: Record<string, string> = {
+        cancelled: "Sign-in was cancelled.",
+        invalid_state: "The sign-in session expired. Please try again.",
+        oauth_failed: "Sign-in could not be completed. Please try again.",
+        profile_missing: "The provider did not return a usable profile.",
+      };
+      setError(errorMessages[authError] || "Sign-in could not be completed. Please try again.");
+      window.history.replaceState({}, "", window.location.pathname);
+    }
+    Promise.all([api.config(), api.session()])
+      .then(([nextConfig, nextSession]) => {
+        if (!mounted) return;
+        setConfig(nextConfig);
+        if (nextConfig.course_mode && nextConfig.approved_repositories.length) {
+          setRepoUrl(nextConfig.approved_repositories[0]);
+        }
+        setSession(nextSession);
+        setIdentity(nextSession.authenticated ? nextSession.identity ?? null : null);
+        if (nextSession.authenticated && nextSession.role === "instructor" && !nextSession.workspace_id) {
+          void handleLoadInstructorDashboard();
+        }
+        if (nextSession.submission_locked && nextSession.last_submission_result) {
+          setSubmission(nextSession.last_submission_result);
+          setReflectionSaved(Boolean(nextSession.reflection_saved));
+          setPage("results");
+        } else {
+          setPage(nextSession.authenticated ? (nextSession.workspace_id ? "challenge" : "setup") : "login");
+        }
+        if (nextSession.authenticated && nextSession.workspace_id && !nextSession.submission_locked) {
+          void loadChallenge();
+        }
+      })
+      .catch((cause: unknown) => {
+        if (mounted) setError(cause instanceof Error ? cause.message : "Unable to connect to the server");
+      });
+    return () => {
+      mounted = false;
+      window.removeEventListener("app:session-expired", handleSessionExpired);
+    };
+    // Initial session restoration only.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    if (page !== "challenge" || timerRemaining === null) return;
+    const timerId = window.setInterval(() => {
+      setTimerRemaining((remaining) => {
+        if (remaining === null || remaining <= 1) {
+          window.clearInterval(timerId);
+          return 0;
+        }
+        return remaining - 1;
+      });
+    }, 1000);
+    return () => window.clearInterval(timerId);
+  }, [page, challenge?.workspace_id, timerRemaining === null]);
+
+  useEffect(() => {
+    if (!pendingFunctionJump || !editorReady || selectedFile !== challenge?.target_file) return;
+    const escaped = pendingFunctionJump.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const functionLine = code.split("\n").findIndex((line) =>
+      new RegExp(`^\\s*(?:async\\s+)?def\\s+${escaped}\\s*\\(`).test(line),
+    );
+    if (functionLine < 0 || !editorRef.current) {
+      setError(`Could not find function ${pendingFunctionJump} in ${selectedFile}.`);
+    } else {
+      const lineNumber = functionLine + 1;
+      editorRef.current.revealLineInCenter(lineNumber);
+      editorRef.current.setPosition({ lineNumber, column: 1 });
+      editorRef.current.focus();
+    }
+    setPendingFunctionJump(null);
+  }, [pendingFunctionJump, editorReady, selectedFile, challenge?.target_file, code]);
+
+  useEffect(() => {
+    if (page !== "challenge" || timerRemaining === null) return;
+    let active = true;
+    const syncTimer = async () => {
+      if (document.visibilityState === "hidden") return;
+      try {
+        const current = await api.challenge();
+        if (active && typeof current.timer_remaining === "number") {
+          setTimerRemaining(current.timer_remaining);
+        }
+      } catch {
+        // The operation handler will report authentication or network failures.
+      }
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") void syncTimer();
+    };
+    const intervalId = window.setInterval(() => void syncTimer(), 10000);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      active = false;
+      window.clearInterval(intervalId);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [page, challenge?.workspace_id, timerRemaining === null]);
+
+  useEffect(() => {
+    if (!dirty) return;
+    const warnBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = "";
+    };
+    window.addEventListener("beforeunload", warnBeforeUnload);
+    return () => window.removeEventListener("beforeunload", warnBeforeUnload);
+  }, [dirty]);
+
+  async function loadChallenge() {
+    try {
+      const current = await api.challenge();
+      void api.quota().then(setQuota).catch(() => setQuota(null));
+      setChallenge(current);
+      setError(current.storage_warning || "");
+      setDirty(false);
+      setHintResult(null);
+      setTestResult(null);
+      setPublicTestsView(null);
+      setPendingFunctionJump(null);
+      setDiffResult(null);
+      setDiffOpen(false);
+      setDiagnosis(null);
+      setSubmission(null);
+      setPublishedRound(null);
+      setRoundCopied(false);
+      if (current.storage_warning) setError(current.storage_warning);
+      setSelectedFile(current.target_file);
+      setCode(current.code);
+      setTimerRemaining(typeof current.timer_remaining === "number" ? current.timer_remaining : null);
+      setMessages((current.chat_history ?? []).map((item) => ({
+        role: item.role,
+        content: item.content,
+        gave_hint: item.gave_hint,
+      })));
+      setSession((existing) => existing ? {
+        ...existing,
+        workspace_id: current.workspace_id,
+        hints_used: current.hints_used ?? existing.hints_used,
+        submission_count: current.submission_count ?? existing.submission_count,
+        submission_locked: false,
+        submitted_at: null,
+        last_submission_result: null,
+        reflection_saved: false,
+      } : existing);
+      setSelfConfidence(3);
+      setKnownLimitations("");
+      setReflectionUnderstanding(3);
+      setReflectionIndependent(3);
+      setReflectionExplanation("");
+      setReflectionSaved(false);
+      setPage("challenge");
+    } catch (cause) {
+      if (cause instanceof Error && !cause.message.includes("Start a challenge")) setError(cause.message);
+    }
+  }
+
+  async function handleLogin(event: React.FormEvent) {
+    event.preventDefault();
+    setError("");
+    setBusy(true);
+    try {
+      await api.login(name, apiKey);
+      const nextSession = await api.session();
+      setSession(nextSession);
+      setIdentity(nextSession.identity ?? null);
+      setPage("setup");
+      if (nextSession.role === "instructor") void handleLoadInstructorDashboard();
+      setApiKey("");
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Sign-in failed");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleSaveModelKey(event: React.FormEvent) {
+    event.preventDefault();
+    setError("");
+    setBusy(true);
+    try {
+      await api.saveModelKey(apiKey);
+      const nextSession = await api.session();
+      setSession(nextSession);
+      setApiKey("");
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Key validation failed");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleLogout() {
+    if (dirty && !window.confirm("You have unsaved edits. Sign out and discard them?")) return;
+    setBusy(true);
+    try {
+      await api.logout();
+      setSession({ authenticated: false });
+      setIdentity(null);
+      setChallenge(null);
+      setSubmission(null);
+      setDiagnosis(null);
+      setMessages([]);
+      setTestResult(null);
+      setPage("login");
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Sign out failed");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function activateChallenge(created: ChallengeData) {
+    setError(created.storage_warning || "");
+    setChallenge(created);
+    setSelectedFile(created.target_file);
+    setCode(created.code);
+    setTimerRemaining(typeof created.timer_remaining === "number" ? created.timer_remaining : null);
+    setHintResult(null);
+    setMessages([]);
+    setTestResult(null);
+    setPublicTestsView(null);
+    setPendingFunctionJump(null);
+    setDiffResult(null);
+    setDiffOpen(false);
+    setSubmission(null);
+    setDiagnosis(null);
+    setDirty(false);
+    setPublishedRound(null);
+    setRoundQuota(20);
+    setRoundCopied(false);
+    setSelfConfidence(3);
+    setKnownLimitations("");
+    setReflectionUnderstanding(3);
+    setReflectionIndependent(3);
+    setReflectionSaved(false);
+    setReflectionExplanation("");
+    setQuota(null);
+    void api.quota().then(setQuota).catch(() => setQuota(null));
+    setSession((current) => current ? {
+      ...current,
+      workspace_id: created.workspace_id,
+      hints_used: created.hints_used ?? 0,
+      submission_locked: false,
+      submitted_at: null,
+      last_submission_result: null,
+      reflection_saved: false,
+      submission_count: 0,
+    } : current);
+    setPage("challenge");
+  }
+
+  async function handleStartChallenge(event: React.FormEvent) {
+    event.preventDefault();
+    setError("");
+    setBusy(true);
+    setStatus("Preparing challenge");
+    try {
+      const { job_id: jobId } = await api.startChallenge({
+        github_url: repoUrl,
+        nesting_level: nestingLevel,
+        num_bugs: numBugs,
+        refactoring_enabled: refactoring,
+        debug_mode: debugMode,
+        timer_minutes: timerMinutes,
+      });
+      activateChallenge(await waitForChallenge(jobId, setStatus));
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Challenge generation failed");
+    } finally {
+      setBusy(false);
+      setStatus("");
+    }
+  }
+
+  async function handleJoinRound() {
+    if (!roundCode.trim()) return;
+    setError("");
+    setBusy(true);
+    setStatus("Loading shared challenge");
+    try {
+      const { job_id: jobId } = await api.startChallenge({ round_id: roundCode.trim() });
+      activateChallenge(await waitForChallenge(jobId, setStatus));
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not join this challenge round");
+    } finally {
+      setBusy(false);
+      setStatus("");
+    }
+  }
+
+  async function handlePublishRound() {
+    setError("");
+    setBusy(true);
+    try {
+      setPublishedRound(await api.publishChallengeRound(roundQuota));
+      setRoundCopied(false);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not publish this challenge round");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleFileChange(filePath: string) {
+    setError("");
+    if (dirty && !window.confirm("Discard unsaved edits and switch files?")) return false;
+    try {
+      const file = await api.readFile(filePath);
+      setSelectedFile(file.path);
+      setCode(file.content);
+      setDirty(false);
+      setTestResult(null);
+      return true;
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not open file");
+      return false;
+    }
+  }
+
+  async function handleShowPublicTests() {
+    setError("");
+    setBusy(true);
+    try {
+      setPublicTestsView(await api.publicTests());
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not load public tests");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleJumpToTestFunction(functionName: string) {
+    if (!challenge) return;
+    if (selectedFile !== challenge.target_file) {
+      const loaded = await handleFileChange(challenge.target_file);
+      if (!loaded) return;
+    }
+    setPendingFunctionJump(functionName);
+  }
+
+  async function handleSave() {
+    if (!selectedFile) return;
+    setBusy(true);
+    setError("");
+    try {
+      const result = await api.saveFile(selectedFile, code);
+      if (result?.storage_warning) setError(result.storage_warning);
+      setDirty(false);
+      setStatus("Saved");
+      window.setTimeout(() => setStatus(""), 1800);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not save file");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleRunTests() {
+    if (!selectedFile) return;
+    setBusy(true);
+    setError("");
+    try {
+      const result = await api.runTests(selectedFile, code);
+      if (result.storage_warning) setError(result.storage_warning);
+      setTestResult(result);
+      setDirty(false);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Tests failed to run");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleShowDiff() {
+    if (!selectedFile) return;
+    setBusy(true);
+    setError("");
+    try {
+      const result = await api.diff(selectedFile, code);
+      setDiffResult(result);
+      setDiffOpen(true);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not calculate diff");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleShowDiagnosis() {
+    setBusy(true);
+    setError("");
+    try {
+      setDiagnosis(await api.diagnosis());
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not load the diagnosis");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleReset() {
+    if (!challenge || selectedFile !== challenge.target_file) return;
+    if (!window.confirm("Reset the target file to the buggy version you received?")) return;
+    setBusy(true);
+    setError("");
+    try {
+      const result = await api.reset();
+      if (result.storage_warning) setError(result.storage_warning);
+      setCode(result.code);
+      setDirty(false);
+      setTestResult(null);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not reset the file");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function handleHintKeyDown(event: React.KeyboardEvent<HTMLTextAreaElement>) {
+    if (event.key === "Enter" && !event.shiftKey && !event.nativeEvent.isComposing) {
+      event.preventDefault();
+      event.currentTarget.form?.requestSubmit();
+    }
+  }
+
+  async function handleSendHint(event: React.FormEvent) {
+    event.preventDefault();
+    const text = message.trim();
+    if (!text || busy) return;
+    setMessage("");
+    setBusy(true);
+    setError("");
+    setMessages((current) => [...current, { role: "user", content: text }]);
+    try {
+      const result = await api.hint(text);
+      if (result.storage_warning) setError(result.storage_warning);
+      setHintResult(result);
+      setChallenge((current) => current ? { ...current, confirmation_pending: result.confirmation_pending } : current);
+      setMessages((current) => [...current, { role: "assistant", content: result.response, gave_hint: result.gave_hint }]);
+      setSession((current) => current ? { ...current, hints_used: result.hints_used } : current);
+      void api.quota().then(setQuota).catch(() => setQuota(null));
+    } catch (cause) {
+      const errorText = cause instanceof Error ? cause.message : "Hint request failed";
+      setError(errorText);
+      setMessages((current) => [...current, { role: "assistant", content: errorText }]);
+      void api.quota().then(setQuota).catch(() => setQuota(null));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleSubmit() {
+    if (!selectedFile) return;
+    setBusy(true);
+    setStatus("Running deterministic tests");
+    setError("");
+    try {
+      const { job_id: jobId } = await api.submit(selectedFile, code, {
+        confidence: selfConfidence,
+        known_limitations: knownLimitations,
+      });
+      const result = await waitForJob<SubmissionResult>(jobId, setStatus);
+      setSubmission(result);
+      setSession((current) => current ? {
+        ...current,
+        submission_count: result.submission_count,
+        submission_locked: true,
+        last_submission_result: result,
+        reflection_saved: false,
+      } : current);
+      setDirty(false);
+      setReflectionSaved(false);
+      setPage("results");
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Submission failed");
+    } finally {
+      setBusy(false);
+      setStatus("");
+    }
+  }
+
+  async function handleRequestScoreReview() {
+    if (!submission || busy) return;
+    setBusy(true);
+    setError("");
+    setStatus("Requesting advisory review");
+    try {
+      let result: ScoreReviewRequest = await api.requestScoreReview(submission.submission_id);
+      if (result.job_id) result = await waitForJob<ScoreReviewRequest>(result.job_id, setStatus);
+      const reviewStatus = result.status === "queued" ? "processing" : result.status;
+      setSubmission((current) => current ? {
+        ...current,
+        llm_score: result.llm_score ?? current.llm_score,
+        llm_review_status: reviewStatus,
+        llm_explanation: result.explanation ?? current.llm_explanation,
+      } : current);
+      setSession((current) => current?.last_submission_result ? {
+        ...current,
+        last_submission_result: {
+          ...current.last_submission_result,
+          llm_score: result.llm_score ?? current.last_submission_result.llm_score,
+          llm_review_status: reviewStatus,
+          llm_explanation: result.explanation ?? current.last_submission_result.llm_explanation,
+        },
+      } : current);
+      void api.quota().then(setQuota).catch(() => setQuota(null));
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Advisory review failed");
+      void api.quota().then(setQuota).catch(() => setQuota(null));
+    } finally {
+      setBusy(false);
+      setStatus("");
+    }
+  }
+
+  async function handleSaveReflection(event: React.FormEvent) {
+    event.preventDefault();
+    if (!submission || reflectionSaved) return;
+    setBusy(true);
+    setError("");
+    try {
+      const reflection: ReflectionAnswers = {
+        understanding_rating: reflectionUnderstanding,
+        independent_fix_rating: reflectionIndependent,
+        core_bug_explanation: reflectionExplanation,
+      };
+      await api.saveReflection(submission.submission_id, reflection);
+      setReflectionSaved(true);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not save your reflection");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleLoadHistory() {
+    setHistoryOpen(true);
+    setHistoryLoading(true);
+    try {
+      setStudentHistory(await api.history());
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not load challenge history");
+    } finally {
+      setHistoryLoading(false);
+    }
+  }
+
+  async function handleResumeAttempt(workspaceId: string) {
+    if (dirty && !window.confirm("You have unsaved edits. Resume another attempt and discard them?")) return;
+    setBusy(true);
+    setError("");
+    try {
+      await api.resume(workspaceId);
+      setHistoryOpen(false);
+      await loadChallenge();
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not resume this attempt");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleLoadInstructorDashboard() {
+    setDashboardLoading(true);
+    setError("");
+    try {
+      setInstructorDashboard(await api.instructorDashboard());
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not load the instructor dashboard");
+    } finally {
+      setDashboardLoading(false);
+    }
+  }
+
+  async function handleRoundTransition(roundId: string, action: "open" | "close") {
+    setBusy(true);
+    setError("");
+    try {
+      if (action === "open") await api.openRound(roundId);
+      else await api.closeRound(roundId);
+      setPublishedRound((current) => current?.round_id === roundId
+        ? { ...current, status: action === "open" ? "open" : "closed" }
+        : current);
+      await handleLoadInstructorDashboard();
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not update the challenge round");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function renderHistoryPanel() {
+    return (
+      <section className="history-panel" aria-label="Challenge history">
+        <div className="panel-heading">
+          <div><p className="eyebrow">YOUR WORK</p><h2>Challenge history</h2></div>
+          <button className="icon-button" onClick={() => setHistoryOpen(false)} aria-label="Close history"><XCircle size={16} /></button>
+        </div>
+        {historyLoading ? <p role="status">Loading history…</p> : studentHistory?.attempts.length ? (
+          <div className="history-list">
+            {studentHistory.attempts.map((attempt) => (
+              <article className="history-entry" key={attempt.workspace_id}>
+                <div className="history-entry-heading">
+                  <div><strong>{attempt.repo_url?.split("/").slice(-1)[0] || "Challenge"}</strong><span>{attempt.target_file || "Target unavailable"}</span></div>
+                  <span className="history-status">{attempt.status.replaceAll("_", " ")}</span>
+                </div>
+                <small>{attempt.updated_at ? new Date(attempt.updated_at).toLocaleString() : "Date unavailable"} · {attempt.hints_used} hints</small>
+                {attempt.submissions.map((submission) => (
+                  <div className="history-submission" key={submission.submission_id}>
+                    <span>Submission {submission.attempt_number}</span>
+                    <strong>{submission.total_score == null ? "Score unavailable" : `${submission.total_score}/100`}</strong>
+                    <small>{submission.passed_tests ?? 0}/{submission.total_tests ?? 0} tests passed</small>
+                  </div>
+                ))}
+                {attempt.resumable && <button className="button button-secondary" onClick={() => void handleResumeAttempt(attempt.workspace_id)} disabled={busy}><History size={15} />Resume attempt</button>}
+              </article>
+            ))}
+          </div>
+        ) : <p>No challenge attempts yet.</p>}
+      </section>
+    );
+  }
+
+  if (!config || !session) {
+    return <main className="boot-screen"><div className="boot-mark"><Code2 size={22} /></div>{error ? <><div className="notice notice-error" role="alert"><AlertCircle size={17} />{error}</div><button className="button button-secondary" onClick={() => window.location.reload()}>Retry connection</button></> : <p>Loading challenge workspace…</p>}</main>;
+  }
+
+  if (!session.authenticated || !identity) {
+    return (
+      <main className="auth-shell">
+        <section className="auth-visual" aria-label="Legacy Code Challenge">
+          <div className="brand-lockup"><span className="brand-mark"><Code2 size={21} /></span><span>FIELDNOTES <i>/ CODE LAB</i></span></div>
+          <div className="auth-hero-copy">
+            <p className="eyebrow">A PRACTICE IN READING SYSTEMS</p>
+            <h1>Find the fault.<br /><em>Understand</em> the code.</h1>
+            <p className="hero-note">A debugging workshop built around real Python repositories.</p>
+          </div>
+          <div className="visual-footer"><span>01 — INSPECT</span><span>02 — REASON</span><span>03 — REPAIR</span></div>
+          <div className="code-sample" aria-hidden="true"><span>def normalize(value):</span><span>    if value is None:</span><span>        return ""</span><span>    return value.strip()</span></div>
+        </section>
+        <section className="auth-panel">
+          <div className="auth-panel-inner">
+            <div className="mobile-brand"><span className="brand-mark"><Code2 size={20} /></span><span>FIELDNOTES / CODE LAB</span></div>
+            <p className="eyebrow">STUDENT ACCESS</p>
+            <h2>Enter the lab</h2>
+            <p className="muted-copy">Sign in to save your challenge progress and submissions.</p>
+            {error && <div className="notice notice-error" role="alert"><AlertCircle size={17} />{error}</div>}
+            {(config.hf_oauth || config.google_oauth) && <div className="auth-provider-buttons">
+              {config.hf_oauth && <a className="button button-primary auth-button" href="/auth/login"><span className="hf-mark">hf</span>Continue with Hugging Face<ChevronRight size={17} /></a>}
+              {config.google_oauth && <a className="button button-secondary auth-button google-auth-button" href="/auth/google/login"><span className="google-mark" aria-hidden="true">G</span>Continue with Google<ChevronRight size={17} /></a>}
+            </div>}
+            {config.dev_login ? (
+              <form className="stack-form" onSubmit={handleLogin}>
+                <label>Display name<input value={name} onChange={(event) => setName(event.target.value)} autoComplete="name" required /></label>
+                {!config.model_key_configured && <label>OpenAI or Groq API key<input value={apiKey} onChange={(event) => setApiKey(event.target.value)} type="password" autoComplete="off" required /></label>}
+                <button className="button button-primary auth-button" disabled={busy}>{busy ? <LoaderCircle className="spin" size={17} /> : null}Continue<span><ChevronRight size={17} /></span></button>
+              </form>
+            ) : !config.hf_oauth && !config.google_oauth && <div className="notice"><ShieldCheck size={17} />Sign-in is not configured for this environment.</div>}
+            <div className="privacy-note"><ShieldCheck size={16} /><span>Your API key is used for this session only. It is not stored with your submissions.</span></div>
+          </div>
+          <footer className="auth-footer">LEGACY CODE CHALLENGE <span>•</span> LEARNING BY REPAIR</footer>
+        </section>
+      </main>
+    );
+  }
+
+  if (!session.has_model_key && !config.model_key_configured) {
+    return (
+      <main className="key-screen">
+        <div className="key-card">
+          <div className="brand-mark"><ShieldCheck size={20} /></div>
+          <p className="eyebrow">ONE-TIME SESSION SETUP</p>
+          <h1>Connect a model key</h1>
+          <p className="muted-copy">Your Hugging Face identity is connected. Add an OpenAI or Groq key for this session; it will be cleared when you sign out.</p>
+          {error && <div className="notice notice-error" role="alert"><AlertCircle size={17} />{error}</div>}
+          <form className="stack-form" onSubmit={handleSaveModelKey}>
+            <label>Model API key<input value={apiKey} onChange={(event) => setApiKey(event.target.value)} type="password" autoComplete="off" required /></label>
+            <button className="button button-primary" disabled={busy}>{busy ? <LoaderCircle className="spin" size={16} /> : <ShieldCheck size={16} />}Validate for this session</button>
+          </form>
+          <button className="text-button" onClick={() => void handleLogout()}>Sign out</button>
+        </div>
+      </main>
+    );
+  }
+
+  return (
+    <div className="app-shell">
+      <header className="topbar">
+        <div className="brand-lockup"><span className="brand-mark"><Code2 size={18} /></span><span>FIELDNOTES <i>/ CODE LAB</i></span></div>
+        <div className="topbar-context"><span>DEBUGGING WORKSHOP</span>{challenge && <><ChevronRight size={14} /><span className="context-repo">{challenge.repo_url.split("/").slice(-1)[0]}</span></>}</div>
+        <div className="user-menu"><span className="user-avatar">{(identity.display_name || identity.username).charAt(0).toUpperCase()}</span><span className="user-name">{identity.display_name || identity.username}</span><button className="icon-button" onClick={() => void handleLoadHistory()} aria-label="Challenge history" title="Challenge history"><History size={17} /></button><button className="icon-button" onClick={() => void handleLogout()} aria-label="Sign out" title="Sign out"><LogOut size={17} /></button></div>
+      </header>
+
+      {error && <div className="global-notice notice-error" role="alert"><AlertCircle size={17} />{error}<button className="notice-dismiss" onClick={() => setError("")} aria-label="Dismiss"><XCircle size={16} /></button></div>}
+
+      {historyOpen && renderHistoryPanel()}
+
+      {page === "setup" && (
+        <main className="setup-layout">
+          <div className="setup-intro"><p className="eyebrow">NEW DEBUGGING SESSION</p><h1>Choose your challenge.</h1><p>Each run starts from a fresh repository copy. Your work and results stay attached to this session.</p></div>
+          {session.role === "instructor" && <section className="instructor-dashboard"><div className="panel-heading"><div><p className="eyebrow">COURSE ACTIVITY</p><h2>Managed rounds</h2></div><button className="button button-secondary" onClick={() => void handleLoadInstructorDashboard()} disabled={dashboardLoading}>{dashboardLoading ? <LoaderCircle className="spin" size={15} /> : null}Refresh</button></div>{dashboardLoading ? <p role="status">Loading course activity…</p> : instructorDashboard?.rounds.length ? <div className="managed-round-list">{instructorDashboard.rounds.map((round) => <article className="managed-round" key={round.round_id}><div className="managed-round-heading"><div><strong>{round.repo_url?.split("/").slice(-1)[0] || "Challenge round"}</strong><span>{round.target_file || "Target unavailable"}</span></div><span className={`history-status round-status-${round.status}`}>{round.status}</span></div><small>{round.participants.length} participants · {round.quota_units_per_student ?? 0} LLM units each</small>{round.participants.map((participant, index) => <div className="participant-row" key={`${participant.student_name}-${index}`}><span>{participant.student_name || "Student"}</span><span>{participant.status.replaceAll("_", " ")}</span><span>{participant.submission_count} submissions</span><strong>{participant.latest_score == null ? "—" : `${participant.latest_score}/100`}</strong></div>)}<div className="managed-round-actions">{round.status === "prepared" && <button className="button button-secondary" onClick={() => void handleRoundTransition(round.round_id, "open")} disabled={busy}>Open round</button>}{round.status === "open" && <button className="button button-secondary" onClick={() => void handleRoundTransition(round.round_id, "close")} disabled={busy}>Close round</button>}</div></article>)}</div> : <p>No rounds have been prepared yet.</p>}</section>}
+          <form className="setup-panel" onSubmit={handleStartChallenge}>
+            <div className="round-join-row"><label>Join a shared class challenge<input value={roundCode} onChange={(event) => setRoundCode(event.target.value)} placeholder="Paste round code" /></label><button type="button" className="button button-secondary" onClick={() => void handleJoinRound()} disabled={busy || !roundCode.trim()}>{busy ? <LoaderCircle className="spin" size={16} /> : null}Join round</button></div>
+            {(!config.course_mode || session.role === "instructor") && <>
+            <div className="round-divider">OR CREATE A NEW CHALLENGE</div>
+            <label className="field-wide">Public GitHub repository{config.course_mode ? <select value={repoUrl} onChange={(event) => setRepoUrl(event.target.value)} required>{(config.approved_repositories ?? []).map((repository) => <option key={repository} value={repository}>{repository}</option>)}</select> : <input value={repoUrl} onChange={(event) => setRepoUrl(event.target.value)} placeholder="https://github.com/owner/repository" required />}{config.course_mode && !config.approved_repositories?.length && <small role="alert">No repositories are approved for this course.</small>}</label>
+            <div className="form-grid">
+              <label>Call-chain depth<div className="range-line"><input type="range" min={1} max={6} value={nestingLevel} onChange={(event) => setNestingLevel(Number(event.target.value))} /><output>{nestingLevel}</output></div><small>1 = shallow · 6 = deeply nested</small></label>
+              <label>Injected bugs<div className="range-line"><input type="range" min={1} max={5} value={numBugs} onChange={(event) => setNumBugs(Number(event.target.value))} /><output>{numBugs}</output></div><small>Independent faults to locate</small></label>
+            </div>
+            <div className="option-row"><div><strong>Refactoring camouflage</strong><small>Obfuscate names and inflate control flow</small></div><button type="button" className={`switch ${refactoring ? "switch-on" : ""}`} role="switch" aria-checked={refactoring} onClick={() => setRefactoring((value) => !value)}><span /></button></div>
+            <div className="option-row"><div><strong>Debug mode</strong><small>Show more generation details</small></div><button type="button" className={`switch ${debugMode ? "switch-on" : ""}`} role="switch" aria-checked={debugMode} onClick={() => setDebugMode((value) => !value)}><span /></button></div>
+            <label>Time limit in minutes<input type="number" min={0} max={120} step={5} value={timerMinutes} onChange={(event) => setTimerMinutes(Math.min(120, Math.max(0, Number(event.target.value))))} /><small>Set to 0 for no timer</small></label>
+            <button className="button button-primary start-button" disabled={busy || (config.course_mode && !config.approved_repositories?.length)}>{busy ? <LoaderCircle className="spin" size={17} /> : <Sparkles size={17} />}Start challenge<ChevronRight size={17} /></button>
+            {busy && <div className="progress-copy"><span className="progress-dot" />{status || "Preparing repository and challenge…"}<small>This can take a minute or two.</small></div>}
+            </>}
+          </form>
+        </main>
+      )}
+
+      {page === "challenge" && challenge && (
+        <main className="challenge-layout">
+          <section className="editor-column">
+            <div className="challenge-heading"><div><p className="eyebrow">ACTIVE CHALLENGE</p><h1>{challenge.target_file}</h1></div><div className="heading-stats"><span><FlaskConical size={15} />{testResult ? `${testResult.passed}/${testResult.total}` : "Tests not run"}</span><span><Lightbulb size={15} />{session.hints_used ?? challenge.hints_used ?? 0}/5 hints</span>{quota?.enabled && <span aria-label={`${quota.units_remaining} of ${quota.units_limit} LLM units remaining`}><Sparkles size={15} />{quota.units_remaining}/{quota.units_limit} LLM units</span>}{timerRemaining !== null && <span className={timerRemaining === 0 ? "timer-expired" : "timer-chip"} aria-live="polite" aria-label={`${Math.floor(timerRemaining / 60)} minutes ${timerRemaining % 60} seconds remaining`}><Timer size={15} />{Math.floor(timerRemaining / 60).toString().padStart(2, "0")}:{(timerRemaining % 60).toString().padStart(2, "0")}</span>}</div></div>
+            <div className="editor-frame">
+              <div className="editor-toolbar"><div className="file-picker"><FileCode2 size={16} /><select value={selectedFile} onChange={(event) => void handleFileChange(event.target.value)} aria-label="Choose Python file">{challenge.files.map((file) => <option key={file} value={file}>{file}</option>)}</select><ChevronDown size={14} /></div><div className="editor-actions"><span className={`save-state ${dirty ? "save-dirty" : ""}`}>{dirty ? "Unsaved changes" : status || "Saved"}</span><div className="editor-history-actions"><button className="editor-history-button" onClick={() => editorRef.current?.trigger("toolbar", "undo", null)} disabled={busy || !editorReady} aria-label="Undo" title="Undo"><Undo2 size={15} /></button><button className="editor-history-button" onClick={() => editorRef.current?.trigger("toolbar", "redo", null)} disabled={busy || !editorReady} aria-label="Redo" title="Redo"><Redo2 size={15} /></button></div><button className="subtle-button" onClick={() => void handleSave()} disabled={busy || !dirty}>Save</button><button className="subtle-button" onClick={() => void handleReset()} disabled={busy || selectedFile !== challenge.target_file}><RotateCcw size={14} />Reset</button></div></div>
+                <Editor onMount={(editor) => { editorRef.current = editor; setEditorReady(true); }} height="min(54vh, 590px)" language="python" theme="vs-dark" value={code} onChange={(value) => { setCode(value ?? ""); setDirty(true); }} options={{ minimap: { enabled: false }, fontSize: 14, lineNumbers: "on", scrollBeyondLastLine: false, wordWrap: "on", padding: { top: 16 } }} />
+              <div className="editor-footer"><span><Code2 size={14} />Python</span><span>{code.split("\n").length} lines</span>{dirty && <span className="unsaved-indicator">Not saved</span>}</div>
+            </div>
+            <section className="self-assessment-panel"><div><p className="eyebrow">BEFORE SUBMITTING</p><h2>Self-assessment</h2></div><label>Confidence in your fix<div className="range-line"><input type="range" min={1} max={5} value={selfConfidence} onChange={(event) => setSelfConfidence(Number(event.target.value))} /><output>{selfConfidence}/5</output></div></label><label>Known limitations<textarea value={knownLimitations} onChange={(event) => setKnownLimitations(event.target.value)} maxLength={4000} rows={2} placeholder="Optional: note anything you could not verify." /></label></section>
+            <div className="editor-cta-row"><button className="button button-secondary" onClick={() => void handleRunTests()} disabled={busy}><Play size={16} />Run public tests</button><button className="button button-secondary" onClick={() => void handleShowPublicTests()} disabled={busy}><FileCode2 size={16} />View public tests</button><button className="button button-secondary" onClick={() => void handleShowDiff()} disabled={busy || selectedFile !== challenge.target_file} title={selectedFile !== challenge.target_file ? "Diff snapshot is available for the challenge target file" : "View changes"}><Code2 size={16} />View changes</button>{session.role === "instructor" && <button className="button button-secondary" onClick={() => void handleShowDiagnosis()} disabled={busy}><CircleHelp size={16} />What to fix and where</button>}{session.role === "instructor" && <label className="round-quota-control">LLM units per student<input type="number" min={0} max={100} step={1} value={roundQuota} onChange={(event) => setRoundQuota(Math.min(100, Math.max(0, Number(event.target.value))))} disabled={busy} /></label>}{session.role === "instructor" && <button className="button button-secondary" onClick={() => void handlePublishRound()} disabled={busy}><Share2 size={16} />Publish round</button>}<button className="button button-primary submit-button" onClick={() => void handleSubmit()} disabled={busy || selectedFile !== challenge.target_file} title={selectedFile !== challenge.target_file ? "Select the challenge target file before submitting" : "Submit fix"}><Upload size={16} />Submit fix</button></div>
+            {publishedRound && <section className="round-share-panel" aria-live="polite"><div><p className="eyebrow">SHARED ROUND · {publishedRound.status}</p><strong>{publishedRound.round_id}</strong><small>{publishedRound.quota_units_per_student} LLM units/student · Artifact {publishedRound.artifact_hash.slice(0, 12)} · Tests {publishedRound.tests_hash.slice(0, 12)}</small></div>{publishedRound.status === "prepared" && <button className="button button-secondary" onClick={() => void handleRoundTransition(publishedRound.round_id, "open")} disabled={busy}>Open round</button>}{publishedRound.status === "open" && <button className="button button-secondary" onClick={() => void handleRoundTransition(publishedRound.round_id, "close")} disabled={busy}>Close round</button>}<button className="icon-button" onClick={async () => { try { await navigator.clipboard.writeText(publishedRound.round_id); setRoundCopied(true); } catch { setError("Clipboard access is unavailable. Select and copy the round code."); } }} aria-label="Copy round code" title="Copy round code"><Copy size={16} /></button>{roundCopied && <span className="round-copied">Copied</span>}</section>}
+            {publicTestsView && <section className="test-panel public-tests-panel" aria-label="Public tests source"><div className="panel-heading"><div><p className="eyebrow">READ-ONLY SOURCE</p><h2>Public tests · {publicTestsView.file_path}</h2></div><button className="icon-button" onClick={() => setPublicTestsView(null)} aria-label="Close public tests"><XCircle size={16} /></button></div><div className="public-test-functions">{publicTestsView.functions.map((functionName) => <button className="button button-secondary" key={functionName} onClick={() => void handleJumpToTestFunction(functionName)}>Go to {functionName}</button>)}</div><pre className="public-tests-source" aria-readonly="true">{publicTestsView.source}</pre><p className="muted-copy">Showing {publicTestsView.total} public tests. Secret tests are not shown.</p></section>}
+            {diagnosis && <section className="test-panel diagnosis-panel"><div className="panel-heading"><div><p className="eyebrow">LOCAL TEST DIAGNOSIS</p><h2>{diagnosis.file_path}</h2></div><button className="icon-button" onClick={() => setDiagnosis(null)} aria-label="Close diagnosis"><XCircle size={16} /></button></div><p><strong>Function:</strong> {diagnosis.functions.join(", ") || "Target logic"}</p><p>{diagnosis.bug_description}</p><pre className="expected-diff">{diagnosis.diff || "No focused diff is available."}</pre></section>}
+            {diffOpen && diffResult && <section className="test-panel diff-panel"><div className="panel-heading"><div><p className="eyebrow">WORKSPACE DIFF</p><h2>{diffResult.has_changes ? "Your changes" : "No changes yet"}</h2></div><button className="icon-button" onClick={() => setDiffOpen(false)} aria-label="Close diff"><XCircle size={16} /></button></div><pre className="diff-content">{diffResult.diff || "The file is unchanged from the buggy version."}</pre></section>}
+            {testResult && <section className="test-panel"><div className="panel-heading"><div><p className="eyebrow">PUBLIC TESTS</p><h2>{testResult.passed} of {testResult.total} passed</h2></div><span className={`result-pill ${testResult.all_passed ? "pill-success" : "pill-warning"}`}>{testResult.all_passed ? <CheckCircle2 size={15} /> : <AlertCircle size={15} />}{testResult.all_passed ? "All passing" : "Needs work"}</span></div><div className="test-list">{(testResult.per_test ?? []).map((test) => <div className="test-row" key={test.num}><span className={test.status === "PASS" ? "test-pass" : "test-fail"}>{test.status === "PASS" ? <Check size={15} /> : <XCircle size={15} />}</span><span>Test {test.num}</span><code>{test.status}</code></div>)}</div><details className="output-details"><summary><TerminalSquare size={15} />Full test output</summary><pre>{testResult.output || "No test output."}</pre></details></section>}
+          </section>
+
+          <aside className="side-column">
+            <section className="brief-panel"><div className="panel-heading"><div><p className="eyebrow">CHALLENGE BRIEF</p><h2>Mission notes</h2></div><CircleHelp size={17} /></div><div className="brief-content">{challenge.readme.split("\n").slice(0, 25).map((line, index) => line.startsWith("#") ? <h3 key={index}>{line.replace(/^#+\s*/, "")}</h3> : line.startsWith("-") ? <p className="brief-bullet" key={index}>{line.replace(/^-\s*/, "")}</p> : line ? <p key={index}>{line}</p> : null)}</div><details className="summary-details"><summary>Generation summary</summary><pre>{challenge.challenge_summary || "No summary available."}</pre></details></section>
+            <section className="hint-panel"><div className="hint-heading"><div className="hint-icon"><Lightbulb size={17} /></div><div><p className="eyebrow">AI DEBUGGING PARTNER</p><h2>Hints & questions</h2>{challenge.confirmation_pending && <span className="hint-confirmation-status" role="status">Confirmation needed: reply yes or no</span>}</div><span className="hint-count">{session.hints_used ?? challenge.hints_used ?? 0}/5</span></div><div className="hint-messages" aria-live="polite">{messages.length === 0 ? <div className="empty-chat"><MessageSquareText size={23} /><p>Describe what you tried or ask a question about the code.</p><span>Hints count toward your final score.</span></div> : messages.map((item, index) => <div className={`chat-message ${item.role === "user" ? "chat-user" : "chat-assistant"}`} key={`${index}-${item.role}`}><span className="chat-role">{item.role === "user" ? identity.display_name : "CODE PARTNER"}{item.gave_hint && <em>HINT</em>}</span><p>{item.content}</p></div>)}</div>{hintResult && <div className="penalty-note">Cumulative hint penalty: <strong>−{hintResult.penalty} points</strong></div>}<form className="chat-form" onSubmit={handleSendHint}><textarea value={message} onChange={(event) => setMessage(event.target.value)} onKeyDown={handleHintKeyDown} placeholder="Ask about an unexpected result…" rows={2} disabled={busy} /><button className="send-button" type="submit" disabled={busy || !message.trim()} aria-label="Send question">{busy ? <LoaderCircle className="spin" size={17} /> : <Send size={17} />}</button></form></section>
+          </aside>
+        </main>
+      )}
+
+      {page === "results" && submission && (
+        <main className="results-layout">
+          <section className="results-hero">
+            <div className="results-kicker"><CheckCircle2 size={16} />SUBMISSION REVIEW</div>
+            <div className="results-score" style={{ color: scoreColor }}>{submission.score}<span>/100</span></div>
+            <p className="results-outcome">{submission.all_passed ? "All tests passed" : submission.submission_outcome.replaceAll("_", " ")}</p>
+            <p className="results-copy">{submission.explanation}</p>
+            <div className="score-breakdown">
+              <div><span>Test score</span><strong>{submission.test_score}/100</strong></div>
+              <div><span>LLM review (advisory)</span><strong>{submission.llm_score == null ? "Not requested" : `${submission.llm_score}/100`}</strong></div>
+              <div><span>Hint penalty</span><strong>−{submission.hint_penalty}</strong></div>
+            </div>
+            {submission.llm_review_status === "not_requested" && <div className="score-review-action"><button className="button button-secondary" onClick={() => void handleRequestScoreReview()} disabled={busy}><Sparkles size={16} />Request AI review{quota?.enabled ? " · 2 units" : ""}</button>{quota?.enabled && <small>Optional and advisory only. {quota.units_remaining} units remain; this review uses 2.</small>}</div>}
+            {submission.llm_review_status === "processing" && <p className="muted-copy" role="status">An advisory review is already processing.</p>}
+            {submission.llm_review_status === "failed" && <p className="muted-copy" role="status">The advisory review failed after its usage was reserved and cannot be retried.</p>}
+            {submission.llm_review_status === "not_applicable" && <p className="muted-copy">No injected bug function was changed, so no advisory review was needed.</p>}
+            {submission.llm_explanation && <p className="review-explanation">{submission.llm_explanation}</p>}
+            {submission.storage_warning && <div className="notice notice-warning"><AlertCircle size={16} />{submission.storage_warning}</div>}
+          </section>
+          <section className="results-detail">
+            <div className="panel-heading"><div><p className="eyebrow">PUBLIC TEST REVIEW</p><h2>{submission.public_passed} of {submission.public_total} public tests passed</h2></div></div>
+            {submission.tests.map((test) => <div className="test-row" key={test.num}><span className={test.status === "PASS" ? "test-pass" : "test-fail"}>{test.status === "PASS" ? <Check size={15} /> : <XCircle size={15} />}</span><span>Test {test.num}</span><code>{test.status}</code></div>)}
+            <details className="output-details"><summary><TerminalSquare size={15} />Public test output</summary><pre>{submission.public_output}</pre></details>
+            <div className="secret-summary"><ShieldCheck size={16} /><span>Secret tests</span><strong>{submission.secret_passed}/{submission.secret_total}</strong><small>Individual results are hidden</small></div>
+          </section>
+          <section className="results-detail">
+            <div className="panel-heading"><h2>Hints used</h2><span>{submission.hint_history?.length ?? 0}</span></div>
+            {submission.hint_history?.length ? submission.hint_history.map((hint, index) => (
+              <article className="chat-message chat-assistant" key={index}>
+                <h3>Hint {index + 1}</h3>
+                {hint.hint_summary && <strong>{hint.hint_summary}</strong>}
+                <p>{hint.response}</p>
+              </article>
+            )) : <p>{submission.hint_penalty > 0 ? "Hint details are unavailable for this submission." : "No hints were used."}</p>}
+          </section>
+          <details className="expected-fix-panel">
+            <summary><Code2 size={16} />Expected changes</summary>
+            <pre className="expected-diff">{submission.expected_diff || "No focused diff is available."}</pre>
+          </details>
+          <section className="reflection-panel"><div><p className="eyebrow">POST-SUBMISSION REFLECTION</p><h2>{reflectionSaved ? "Reflection saved" : "What did you learn?"}</h2></div>{reflectionSaved ? <p>Thanks. Your responses were attached to this submission.</p> : <form onSubmit={handleSaveReflection}><label>How well can you explain the bug?<div className="range-line"><input type="range" min={1} max={5} value={reflectionUnderstanding} onChange={(event) => setReflectionUnderstanding(Number(event.target.value))} /><output>{reflectionUnderstanding}/5</output></div></label><label>Could you fix a similar issue independently?<div className="range-line"><input type="range" min={1} max={5} value={reflectionIndependent} onChange={(event) => setReflectionIndependent(Number(event.target.value))} /><output>{reflectionIndependent}/5</output></div></label><label>What was the core bug?<textarea value={reflectionExplanation} onChange={(event) => setReflectionExplanation(event.target.value)} required maxLength={4000} rows={3} /></label><button className="button button-secondary" type="submit" disabled={busy || !reflectionExplanation.trim()}>{busy ? <LoaderCircle className="spin" size={16} /> : null}Save reflection</button></form>}</section>
+          <button className="button button-primary new-challenge-button" onClick={() => { setPage("setup"); setChallenge(null); setSubmission(null); }}>Start another challenge<ChevronRight size={17} /></button>
+        </main>
+      )}
+
+      <footer className="app-footer"><span>FIELDNOTES / CODE LAB</span><span>CHALLENGE {session.workspace_id ? session.workspace_id.slice(0, 8).toUpperCase() : "SETUP"}</span></footer>
+      {busy && page !== "setup" && <div className="busy-indicator" role="status"><LoaderCircle className="spin" size={16} />Working…</div>}
+    </div>
+  );
+}
+
+export default App;

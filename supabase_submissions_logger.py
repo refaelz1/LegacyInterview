@@ -53,6 +53,7 @@ def _build_review_report(record: dict[str, Any]) -> str:
     submission = record.get("submission") or {}
     tests = record.get("tests") or {}
     scoring = record.get("scoring") or {}
+    provider = student.get("auth_provider") or "Unknown provider"
     per_test_before = {item.get("num"): item.get("status") for item in tests.get("per_test_before", [])}
     per_test_after = {item.get("num"): item.get("status") for item in tests.get("per_test_after", [])}
     test_numbers = sorted(set(per_test_before) | set(per_test_after))
@@ -61,7 +62,7 @@ def _build_review_report(record: dict[str, Any]) -> str:
         f"SUBMISSION REVIEW: {record.get('submission_id', '(unknown)')}",
         "=" * 72,
         f"Student: {_report_value(student.get('name'))}",
-        f"Hugging Face: {_report_value(student.get('provider_user_id'))}",
+        f"{provider}: {_report_value(student.get('provider_user_id'))}",
         f"Submitted: {_report_value(record.get('timestamp'))}",
         f"Challenge: {_report_value(challenge.get('challenge_id'))}",
         f"Repository: {_report_value(challenge.get('repo_url'))}",
@@ -125,7 +126,11 @@ def _submission_row(record: dict[str, Any]) -> dict[str, Any]:
         "student_name": student.get("name") or "Anonymous",
         "auth_provider": student.get("auth_provider") or None,
         "provider_user_id": student.get("provider_user_id") or None,
+        "course_id": challenge.get("course_id") or "local",
         "challenge_id": challenge.get("challenge_id") or None,
+        "workspace_id": challenge.get("workspace_id") or None,
+        "round_id": challenge.get("round_id") or None,
+        "round_id": challenge.get("round_id") or None,
         "repo_url": challenge.get("repo_url") or None,
         "target_file": challenge.get("target_file") or None,
         "attempt_number": submission.get("attempt_number", 1),
@@ -172,6 +177,49 @@ def upload_submission_to_supabase(record: dict[str, Any]) -> tuple[bool, str]:
         return False, f"Supabase connection failed: {type(exc).__name__}"
     except (TypeError, ValueError) as exc:
         return False, f"Submission JSON could not be encoded: {type(exc).__name__}"
+
+
+def upload_challenge_progress_to_supabase(progress: dict[str, Any]) -> tuple[bool, str]:
+    configured, reason = _configuration()
+    if configured is None:
+        return False, reason
+    url, key = configured
+    student = progress["student"]
+    row = {
+        "workspace_id": progress["workspace_id"],
+        "started_at": progress["started_at"],
+        "updated_at": progress["updated_at"],
+        "auth_provider": student.get("provider"),
+        "provider_user_id": student.get("user_id"),
+        "student_name": student.get("display_name") or student.get("username") or "Anonymous",
+        "status": progress["status"],
+        "hints_used": progress["hints_used"],
+        "repo_url": (progress.get("challenge") or {}).get("repo_url"),
+        "target_file": (progress.get("challenge") or {}).get("target_file"),
+        "round_id": progress.get("round_id"),
+        "course_id": progress.get("course_id") or "local",
+        "submission_count": progress.get("submission_count", 0),
+        "reflection_saved": progress.get("reflection_saved", False),
+        "payload": progress,
+    }
+    try:
+        encoded = json.dumps(row, ensure_ascii=False).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        return False, f"Challenge progress JSON could not be encoded: {type(exc).__name__}"
+    request = Request(
+        f"{url}/rest/v1/challenge_attempts?{urlencode({'on_conflict': 'workspace_id'})}",
+        data=encoded,
+        headers=_headers(key, prefer="resolution=merge-duplicates,return=minimal"),
+        method="POST",
+    )
+    try:
+        with urlopen(request, timeout=8):
+            return True, ""
+    except HTTPError as exc:
+        exc.close()
+        return False, f"Challenge progress upload returned HTTP {exc.code}; verify the challenge_attempts table and server privileges"
+    except (TimeoutError, URLError, OSError) as exc:
+        return False, f"Challenge progress connection failed: {type(exc).__name__}"
 
 
 def diagnose_supabase() -> dict[str, Any]:

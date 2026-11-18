@@ -1,85 +1,29 @@
 # Render Deployment Guide
 
-## Quick Start
+## Runtime
 
-1. **Push to GitHub** (if not already):
-   ```bash
-   git add .
-   git commit -m "Add login system and Render support"
-   git push origin main
-   ```
+The current application is the FastAPI backend in `backend/app.py` with the React/Vite frontend built into the same Docker image. The Render Blueprint uses `Dockerfile`; the container installs `requirements-api.txt`, builds the frontend, and starts Uvicorn. It does not deploy the legacy Gradio `app.py` entry point.
 
-2. **Create Render Account**:
-   - Go to [render.com](https://render.com)
-   - Sign up with GitHub
+Create or update the Render service from `render.yaml`. The health check uses `/health`. Render provides `PORT`; do not set a fixed port in the Blueprint.
 
-3. **Deploy**:
-   - Click "New +" → "Web Service"
-   - Connect your GitHub repository
-   - Render will auto-detect `render.yaml`
-   - Click "Create Web Service"
+## Environment
 
-4. **Optional: Add API Key for Local Users**:
-   - Go to Environment tab
-   - Add `OPENAI_API_KEY` if you want local development without login
-   - Leave empty to require all users to login with their own keys
+Configure these values as Render environment variables or secrets. Never put their values in this file or in frontend code.
 
-## How It Works
+- `OAUTH_CLIENT_ID` and `OAUTH_CLIENT_SECRET` enable Hugging Face OAuth.
+- `GOOGLE_OAUTH_CLIENT_ID` and `GOOGLE_OAUTH_CLIENT_SECRET` enable Google OAuth.
+- `OPENAI_API_KEY` is optional when students supply their own session key; `LLM_PROVIDER` selects the configured provider.
+- `SUPABASE_URL` and `SUPABASE_SECRET_KEY` enable persistent rounds, submissions, progress, and quotas.
+- `COURSE_ID`, `COURSE_INSTRUCTOR_IDENTITIES`, and `COURSE_APPROVED_REPOSITORIES` configure course mode and are optional for standalone use.
 
-- **With API key in .env**: Login page is skipped (local development)
-- **Without API key**: Users see login page and provide their own OpenAI API key
-- **Logout button**: Appears after login, allows switching accounts
+Set each OAuth provider's callback URL to the deployed service's `/auth/callback` or `/auth/google/callback` endpoint, as appropriate. Set `OAUTH_REDIRECT_BASE_URL` when the provider callback cannot be inferred from the request.
 
-## Files for Render
+## Local Checks
 
-- `app.py` - Main entry point for hosted environment
-- `render.yaml` - Render configuration (includes git installation)
-- `Aptfile` - System packages (git required for cloning repos)
-- `requirements.txt` - Python dependencies
-- `start.sh` - Alternative startup script
+Run the documented Python and frontend test commands in `SYSTEM_VERIFICATION.md`. A local Docker build can be checked with:
 
-## Important: Git Requirement
-
-This project clones GitHub repositories dynamically at runtime using GitPython. 
-The `Aptfile` ensures git is installed in the Render container.
-
-## Environment Variables
-
-- `PORT` - Automatically set by Render (default: 10000)
-- `OPENAI_API_KEY` - Optional, only for skipping login page
-
-## Cost Notes
-
-When users provide their own API keys:
-- Each user pays for their own OpenAI usage
-- Your hosting cost is only Render's free tier (or paid plan)
-- No surprise OpenAI bills!
-
-## Testing Locally
-
-Test the hosted mode (with login page):
-```bash
-# Temporarily rename .env to disable auto-detection
-mv .env .env.backup
-python app.py
-# Restore .env when done
-mv .env.backup .env
+```powershell
+docker build -t legacy-code-challenge .
 ```
 
-## Troubleshooting
-
-**Login page not showing?**
-- Check that `OPENAI_API_KEY` is NOT set in Render environment
-
-**"API key valid but no quota"?**
-- User needs to add credits to their OpenAI account at platform.openai.com/billing
-
-**"git: command not found" or clone errors?**
-- Ensure `Aptfile` is committed to your repo
-- Render should automatically install git from Aptfile
-- Check build logs to verify git installation
-
-**Timeout errors?**
-- Render free tier may timeout on long operations (cloning + bug injection can take 1-2 min)
-- Consider upgrading to paid plan for production use
-- Free tier has 15-minute request timeout
+Docker and local tests do not verify live OAuth callbacks, Render secrets, or the applied Supabase schema. Verify those separately in the deployed service.
