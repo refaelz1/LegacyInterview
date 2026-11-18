@@ -920,6 +920,7 @@ function App() {
               <div><span>Test score</span><strong>{submission.test_score}/100</strong></div>
               <div><span>LLM review (advisory)</span><strong>{submission.llm_score == null ? "Not requested" : `${submission.llm_score}/100`}</strong></div>
               <div><span>Hint penalty</span><strong>−{submission.hint_penalty}</strong></div>
+              {(submission.scope_penalty ?? 0) > 0 && <div><span>Unrelated code changes{submission.unrelated_functions?.length ? ` · ${submission.unrelated_functions.join(", ")}` : ""}</span><strong>−{submission.scope_penalty}</strong></div>}
             </div>
             {submission.llm_review_status === "not_requested" && <div className="score-review-action"><button className="button button-secondary" onClick={() => void handleRequestScoreReview()} disabled={busy}><Sparkles size={16} />Request AI review{quota?.enabled ? " · 2 units" : ""}</button>{quota?.enabled && <small>Optional and advisory only. {quota.units_remaining} units remain; this review uses 2.</small>}</div>}
             {submission.llm_review_status === "processing" && <p className="muted-copy" role="status">An advisory review is already processing.</p>}

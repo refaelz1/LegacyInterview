@@ -36,15 +36,17 @@ advisory review state.
 - Course users can generate private personal challenges from any public GitHub
   repository, with a persistent limit of three generations per database day. They
   cannot publish or manage shared rounds; shared publication remains allowlisted.
-- In course mode, instructors can author only from `COURSE_APPROVED_REPOSITORIES`.
-  Round publication creates a `prepared` snapshot; the instructor opens it explicitly.
+- In course mode, instructors can publish shared rounds only from
+  `COURSE_APPROVED_REPOSITORIES`; course admins can publish any valid public GitHub
+  repository. Round publication creates a `prepared` snapshot that must be opened.
 - The challenge solution/diagnosis button is instructor-only in the UI and its API
   endpoint also requires the instructor role. Student sessions cannot fetch the diff.
 - Each round has an instructor-selected cap of 0-100 LLM units per student (default
   20), selected at publish time, persisted with the round, and frozen on publication.
   Chat/hint generation costs one unit per provider call; optional advisory score
   review costs two. Deterministic tests and official scoring cost zero LLM units. The
-  official score is test-based minus hint penalty; LLM review is advisory only.
+  official score is test-based minus hint and unrelated-function scope penalties;
+  LLM review is advisory only.
 - Personal API keys are held per in-memory session when no server key is configured.
   They are not written to progress/submission records. Jobs capture the key at enqueue.
 - Round state transitions compare the requesting instructor identity with the round's
@@ -85,21 +87,16 @@ The local `.env` is intentionally not documented here; never print or commit it.
 
 ## Verification
 
-Latest checks after the challenge-state privacy, round ownership, scoring, and UI fixes:
-147 Python tests plus 20 subtests passed; 4 opt-in live-LLM tests skipped; 27 React
-tests, the TypeScript/Vite build, Docker build, Render Blueprint parse, and current
-SQL migration/rerun plus RPC smoke tests on local PostgreSQL 16 passed. The new
-course-access and personal-generation tables/RPCs have not been applied to or tested
-against live Supabase yet. The current backend was not restarted as part of these
-checks. Local
+Latest checks after self-service authoring, admin publication, and scoring updates:
+150 Python tests plus 20 subtests passed; 4 opt-in live-LLM tests skipped; 27 React
+tests, the TypeScript/Vite build, Docker build, Render Blueprint parse, and SQL
+migration/rerun plus request, approval, role, and quota smoke tests on local PostgreSQL
+16 passed. The user reports applying the updated schema to live Supabase; it was not
+queried directly during verification. The latest code changes have not been deployed.
+Local
 public config reports `course_mode=false`, HF and Google OAuth enabled, and dev login
 disabled; no identity or secret values are stored in this handoff. The local FastAPI
 server is served at `http://localhost:7860/`; Vite is at `http://127.0.0.1:5174/`.
-
-The user confirmed an earlier schema run succeeded in Supabase. The 0-100 quota-cap
-constraints were added afterwards, so rerun the latest `supabase_schema.sql` in the
-live project. Docker tests and local PostgreSQL do not replace live Supabase/OAuth
-verification.
 
 ## Known Gaps
 

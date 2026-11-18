@@ -231,6 +231,8 @@ def build_submission_record(
             "llm_score": result.get("llm_score"),
             "llm_explanation": result.get("llm_explanation", ""),
             "hint_penalty": result.get("hint_penalty", 0),
+            "scope_penalty": result.get("scope_penalty", 0),
+            "unrelated_functions": result.get("unrelated_functions", []),
             "total_score": result.get("total_score", 0),
             "test_score": result.get("test_score", 0),
             "correct_location": result.get("correct_location", False),

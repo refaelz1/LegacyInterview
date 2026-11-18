@@ -79,6 +79,8 @@ export type SubmissionResult = {
   llm_review_status?: "not_requested" | "processing" | "completed" | "failed" | "not_applicable";
   llm_explanation?: string;
   hint_penalty: number;
+  scope_penalty?: number;
+  unrelated_functions?: string[];
   hint_history?: Array<{ question: string; response: string; hint_summary?: string }>;
   passed: number;
   total_tests: number;

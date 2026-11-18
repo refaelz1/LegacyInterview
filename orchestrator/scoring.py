@@ -4,8 +4,9 @@ Scoring Engine for the Legacy Code Challenge.
 Score breakdown:
     - Test score   : 0–100 pts, determined only by public and secret test results
     - LLM review   : separate advisory assessment; it does not change the official score
-  - Hint penalty : cumulative deduction per hint used (−2, −6, −12, −20, −30 max)
-    - Total        : max(0, test_score − hint_penalty)
+        - Hint penalty : cumulative deduction per hint used (−2, −6, −12, −20, −30 max)
+        - Scope penalty: 2 points per unrelated function changed/added, capped at 6
+        - Total        : max(0, test_score − hint penalty − scope penalty)
 """
 
 import ast
@@ -24,6 +25,8 @@ from langchain_core.messages import SystemMessage, HumanMessage
 
 # Cumulative penalty after N hints used (index = number of hints)
 HINT_PENALTY = [0, 2, 6, 12, 20, 30]
+UNRELATED_FUNCTION_PENALTY = 2
+MAX_UNRELATED_FUNCTION_PENALTY = 6
 
 
 # ── Test runner ───────────────────────────────────────────────────────────────
@@ -578,6 +581,23 @@ def _extract_all_funcs(code: str) -> dict[str, str]:
     return result
 
 
+def _function_calls_from(code: str, function_names: set[str]) -> set[str]:
+    """Return direct function names called from the selected functions."""
+    if not function_names:
+        return set()
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        return set()
+    called: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in function_names:
+            for child in ast.walk(node):
+                if isinstance(child, ast.Call) and isinstance(child.func, ast.Name):
+                    called.add(child.func.id)
+    return called
+
+
 # ── Hint penalty ──────────────────────────────────────────────────────────────
 
 def hint_penalty(hints_used: int) -> int:
@@ -857,7 +877,17 @@ def evaluate_submission(
 
     # If none of the injected bug functions were changed, the submission did not
     # attempt the actual fix and should receive no credit.
-    touched_bug_function = any(fn and fn in changed_names for fn in all_bug_names)
+    bug_name_set = {fn for fn in all_bug_names if fn}
+    touched_bug_function = bool(bug_name_set & changed_names)
+    added_function_names = set(stu_funcs) - set(ref_funcs)
+    called_helpers = _function_calls_from(student_code, bug_name_set)
+    unrelated_functions = sorted(
+        (changed_names | added_function_names) - bug_name_set - called_helpers
+    )
+    scope_penalty = min(
+        MAX_UNRELATED_FUNCTION_PENALTY,
+        len(unrelated_functions) * UNRELATED_FUNCTION_PENALTY,
+    )
 
     # Collect per-test results for the "after" state (offset secret test numbers)
     offset = public_result["total"]
@@ -893,16 +923,20 @@ def evaluate_submission(
             per_test_after=per_test_after,
         )
 
-    penalty    = hint_penalty(hints_used)
+    hint_deduction = hint_penalty(hints_used)
     test_score = round((combined_passed / combined_total) * 100) if combined_total > 0 else 0
-    total      = max(0, test_score - penalty)
+    total_penalty = hint_deduction + scope_penalty
+    total = max(0, test_score - total_penalty)
     correct_loc = check_fix_location(original_code, student_code, bug_func_name)
 
     return {
         "test_score":       test_score,
         "llm_score":        llm_result["score"],
         "llm_explanation":  llm_result["explanation"],
-        "hint_penalty":     penalty,
+        "hint_penalty":     hint_deduction,
+        "scope_penalty":    scope_penalty,
+        "unrelated_functions": unrelated_functions,
+        "total_penalty":    total_penalty,
         "total_score":      total,
         "passed":           combined_passed,
         "total_tests":      combined_total,
