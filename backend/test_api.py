@@ -908,7 +908,7 @@ class BackendApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         create_round.assert_called_once()
 
-    def test_database_instructor_cannot_publish_unapproved_repository(self):
+    def test_database_instructor_can_publish_unapproved_public_repository(self):
         with tempfile.TemporaryDirectory() as root, patch.object(repo_cloner, "WORKSPACES_DIR", root), patch.object(
             api, "WORKSPACES_DIR", Path(root)
         ), patch.dict(os.environ, {
@@ -925,13 +925,20 @@ class BackendApiTests(unittest.TestCase):
                 "sabotaged_code": "value = 0\n",
             }), encoding="utf-8")
             self.add_session(workspace_path=str(workspace))
+            manifest = {
+                "round_id": str(uuid4()), "github_url": "https://github.com/acme/unapproved",
+                "target_file": "main.py", "artifact_hash": "a" * 64, "tests_hash": "b" * 64,
+                "timer_minutes": 0,
+            }
             with patch.object(api, "get_course_role", return_value="instructor"), patch.object(
-                api, "create_challenge_round"
-            ) as create_round:
+                api, "create_challenge_round", return_value=manifest
+            ) as create_round, patch.object(api, "create_challenge_round_archive", return_value=b"bundle"), patch.object(
+                api, "save_challenge_round"
+            ):
                 response = self.client.post("/api/challenge-rounds")
 
-        self.assertEqual(response.status_code, 403)
-        create_round.assert_not_called()
+        self.assertEqual(response.status_code, 200)
+        create_round.assert_called_once()
 
     def test_course_student_personal_challenge_quota_is_enforced_before_enqueue(self):
         session = self.add_session()

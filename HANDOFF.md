@@ -36,9 +36,9 @@ advisory review state.
 - Course users can generate private personal challenges from any public GitHub
   repository, with a persistent limit of three generations per database day. They
   cannot publish or manage shared rounds; shared publication remains allowlisted.
-- In course mode, instructors can publish shared rounds only from
-  `COURSE_APPROVED_REPOSITORIES`; course admins can publish any valid public GitHub
-  repository. Round publication creates a `prepared` snapshot that must be opened.
+- In course mode, approved instructors and course admins can publish shared rounds
+  from any valid public GitHub repository. Round publication creates a `prepared`
+  snapshot that must be opened.
 - The challenge solution/diagnosis button is instructor-only in the UI and its API
   endpoint also requires the instructor role. Student sessions cannot fetch the diff.
 - Each round has an instructor-selected cap of 0-100 LLM units per student (default

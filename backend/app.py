@@ -1052,12 +1052,6 @@ def publish_challenge_round(
     _verify_origin(request)
     if not session.workspace_path:
         raise HTTPException(status_code=409, detail="Start a challenge before publishing a round")
-    if (
-        os.getenv("SPACE_ID")
-        and not _is_course_admin(session.identity)
-        and _workspace(session).github_url not in _approved_course_repositories()
-    ):
-        raise HTTPException(status_code=403, detail="Only administrators or instructors using course-approved repositories can publish shared rounds")
     operation_id = str(uuid4())
     _reserve_session_operation(session, operation_id)
     try:
