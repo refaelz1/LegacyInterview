@@ -216,6 +216,64 @@ def test_sabotage_validator_allows_unrevealing_standalone_comment_elsewhere():
     assert not _has_revealing_comment(original, injected)
 
 
+def test_sabotage_verification_keeps_only_baseline_guards_that_still_pass():
+    state = {
+        "sabotaged_code": "def target(value): return value\n",
+        "target_file": "sample.py",
+        "bug_specific_tests": {
+            "target": [
+                {"args": "(1,)", "expected": "1", "expected_is_repr": True, "detects_bug": False},
+                {"args": "(2,)", "expected": "3", "expected_is_repr": True, "detects_bug": True},
+                {"args": "(4,)", "expected": "5", "expected_is_repr": True, "detects_bug": True},
+            ],
+        },
+    }
+    with patch("architect.saboteur._try_exec", side_effect=[
+        (True, "1"), (True, "2"), (True, "4"),
+    ]):
+        verified = verify_sabotage(state)
+
+    assert verified["bug_specific_tests"]["target"][0]["detects_bug"] is False
+    assert len(verified["bug_specific_tests"]["target"]) == 3
+    assert verified["baseline_passing_test_count"] == 1
+
+
+def test_saboteur_selects_two_baseline_passing_guards_without_losing_detection_cases(tmp_path):
+    source = "def target(value):\n    return value if value > 0 else 0\n"
+    sabotaged = "def target(value):\n    return value - 1 if value > 0 else 0\n"
+    source_path = tmp_path / "sample.py"
+    source_path.write_text(source, encoding="utf-8")
+    test_cases = [{"args": f"({value},)"} for value in (1, 2, 3, 4, 5, 6, -1, -2)]
+    state = {
+        "candidate_files": [str(source_path)],
+        "target_file": str(source_path),
+        "num_bugs": 1,
+        "nesting_level": 1,
+        "refactoring_enabled": False,
+        "debug_mode": False,
+    }
+    bug_data = {
+        "test_cases": test_cases,
+        "bug_description": "Positive values are decremented.",
+        "_debug_func_name": "target",
+        "_debug_func_source": source,
+        "_debug_sabot_func": sabotaged,
+    }
+    with patch("architect.saboteur.get_llm", return_value=object()), patch(
+        "architect.saboteur._pick_simple_functions", return_value=["target"]
+    ), patch("architect.saboteur._sabotage_one_helper", return_value=(sabotaged, bug_data)), patch(
+        "architect.saboteur.random.randint", return_value=2
+    ):
+        result = saboteur_init(state)
+
+    generated_tests = result["bug_specific_tests"]["target"]
+    guards = [test for test in generated_tests if test.get("detects_bug") is False]
+    detecting = [test for test in generated_tests if test.get("detects_bug") is not False]
+    assert result["baseline_passing_test_count"] == 2
+    assert len(guards) == 2
+    assert len(detecting) == 6
+
+
 def test_injector_retries_return_only_candidate_when_internal_change_is_preferred():
     original = "def normalize(value):\n    cleaned = value.strip()\n    return cleaned\n"
     return_only = "def normalize(value):\n    cleaned = value.strip()\n    return cleaned.lower()\n"

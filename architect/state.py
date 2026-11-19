@@ -27,6 +27,7 @@ class ArchitectState(TypedDict):
     call_chain: dict       # internal: dict of bug_func_name -> [surface_func, ..., bug_func] call chains
     # Multi-bug support (NEW)
     bug_specific_tests: dict  # dict of {function_name: [test cases]} for each bug
+    baseline_passing_test_count: int  # number of guard tests that pass on the received buggy code
     all_bug_data: list        # list of bug metadata dicts (one per bug)
     sabotaged_functions: list  # list of function names that have bugs
     # Per-bug source snapshots (for "Changes & Expected" tab)

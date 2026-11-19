@@ -2413,6 +2413,7 @@ def saboteur_init(state: ArchitectState) -> ArchitectState:
     llm = get_llm(temperature=0.3, request_timeout=60)
     all_bugs_data = []
     bug_specific_tests = {}  # {func_name: [test cases that detect this bug]}
+    baseline_pass_candidates: list[tuple[str, dict[str, Any]]] = []
     successful_funcs = []  # Track which functions actually got bugs
     combined_source = None  # Will hold the modified source code
     target_file_path = None  # Will hold the file where bugs were injected
@@ -2483,6 +2484,7 @@ def saboteur_init(state: ArchitectState) -> ArchitectState:
             
             # Count how many tests detect THIS bug
             detecting_tests = []
+            passing_tests = []
             for tc in test_cases:
                 args = tc.get("args", "()")
                 
@@ -2496,6 +2498,14 @@ def saboteur_init(state: ArchitectState) -> ArchitectState:
                         "args": args,
                         "expected": before_result,
                         "expected_is_repr": True,
+                        "detects_bug": True,
+                    })
+                elif before_ok and after_ok:
+                    passing_tests.append({
+                        "args": args,
+                        "expected": after_result,
+                        "expected_is_repr": True,
+                        "detects_bug": False,
                     })
             
             num_detecting = len(detecting_tests)
@@ -2517,7 +2527,7 @@ def saboteur_init(state: ArchitectState) -> ArchitectState:
             data["num_detecting_tests"] = num_detecting  # Store count of detecting tests
             all_bugs_data.append(data)
             
-            # Store ONLY test cases that DETECT the bug (fail with buggy code)
+            # Keep detecting tests; stable baseline guards are selected after all bugs are injected.
             all_tests_with_expected = []
             for tc in detecting_tests:
                 args = tc.get("args", "()")
@@ -2534,6 +2544,7 @@ def saboteur_init(state: ArchitectState) -> ArchitectState:
                     all_tests_with_expected.append(test_entry)
             
             bug_specific_tests[func_name] = all_tests_with_expected
+            baseline_pass_candidates.extend((func_name, test) for test in passing_tests)
             successful_funcs.append(func_name)
             
             # Update combined source and target file
@@ -2549,10 +2560,22 @@ def saboteur_init(state: ArchitectState) -> ArchitectState:
         if debug_mode:
             print(f"[saboteur_init] Only got {len(all_bugs_data)}/{n_bugs} bugs across {len(candidate_files)} files")
         raise RuntimeError(f"Failed to inject {n_bugs} bugs (only got {len(all_bugs_data)}) in {len(candidate_files)} candidate files")
+
+    unique_baseline_candidates = []
+    seen_baseline_cases = set()
+    for func_name, test in baseline_pass_candidates:
+        candidate_key = (func_name, test["args"])
+        if candidate_key not in seen_baseline_cases:
+            seen_baseline_cases.add(candidate_key)
+            unique_baseline_candidates.append((func_name, test))
+    baseline_pass_count = min(random.randint(1, 2), len(unique_baseline_candidates))
+    for func_name, test in random.sample(unique_baseline_candidates, baseline_pass_count):
+        bug_specific_tests[func_name].append(test)
     
     if debug_mode:
         print(f"\n[saboteur_init] === SUCCESS: {len(all_bugs_data)}/{n_bugs} bugs injected ===")
         print(f"[saboteur_init] Total tests: {sum(len(tests) for tests in bug_specific_tests.values())}")
+        print(f"[saboteur_init] Baseline-passing guard tests: {baseline_pass_count}")
         for func_name, tests in bug_specific_tests.items():
             print(f"[saboteur_init]   - {func_name}: {len(tests)} tests")
         
@@ -2588,6 +2611,7 @@ def saboteur_init(state: ArchitectState) -> ArchitectState:
     state["bug_description"] = combined_desc
     state["all_bug_data"] = all_bugs_data
     state["bug_specific_tests"] = bug_specific_tests  # For deployment - tests per bug
+    state["baseline_passing_test_count"] = baseline_pass_count
     state["sabotaged_functions"] = successful_funcs  # List of functions with bugs
     
     # Store original buggy function source for inflation
@@ -3429,24 +3453,33 @@ def verify_sabotage(state: ArchitectState) -> ArchitectState:
     
     for func_name, tests in bug_specific_tests.items():
         new_verified: list[dict] = []
+        verified_detecting = []
         for tc in tests:
             ok, act = _try_exec(source, func_name, tc["args"], file_path=file_path)
             if not ok:
                 print(f"[verify_sabotage] X {func_name}{tc['args']} crashed: {act}")  # act contains error if ok=False
                 continue
+            if tc.get("detects_bug") is False:
+                if act == tc["expected"]:
+                    new_verified.append(tc)
+                continue
             if act == tc["expected"]:
                 continue
             new_verified.append(tc)
+            verified_detecting.append(tc)
             if first_fail_args is None and act != tc["expected"]:
                 first_fail_args, first_expected, first_actual = tc["args"], tc["expected"], act
                 first_fail_func = func_name
         
-        if not new_verified:
+        if not verified_detecting:
             raise RuntimeError(
                 f"[verify_sabotage] Bug in {func_name} is no longer detected after transformations."
             )
         new_bug_tests[func_name] = new_verified
-        print(f"[verify_sabotage] OK {func_name}: {len(new_verified)}/{len(tests)} tests still detect the bug")
+        print(
+            f"[verify_sabotage] OK {func_name}: {len(verified_detecting)} bug-detecting tests, "
+            f"{len(new_verified) - len(verified_detecting)} baseline-passing tests"
+        )
     
     if not new_bug_tests:
         raise RuntimeError(
@@ -3458,6 +3491,11 @@ def verify_sabotage(state: ArchitectState) -> ArchitectState:
         )
 
     state["bug_specific_tests"] = new_bug_tests
+    state["baseline_passing_test_count"] = sum(
+        test.get("detects_bug") is False
+        for tests in new_bug_tests.values()
+        for test in tests
+    )
     state["test_args"]       = first_fail_args
     state["expected_output"] = first_expected
     state["actual_output"]   = first_actual

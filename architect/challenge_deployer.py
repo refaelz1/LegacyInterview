@@ -215,10 +215,14 @@ def deploy_challenge(state: ArchitectState) -> ArchitectState:
         if not all_tests:
             continue
         
-        # All tests now detect the bug (only detecting tests are saved)
-        # Split: first 5 tests to public, rest to secret (max 5 each)
-        public = all_tests[:5] if len(all_tests) >= 5 else all_tests
-        secret = all_tests[5:10] if len(all_tests) > 5 else []
+        baseline_passing = [test for test in all_tests if test.get("detects_bug") is False]
+        bug_detecting = [test for test in all_tests if test.get("detects_bug") is not False]
+        if baseline_passing:
+            public = bug_detecting[:4] + baseline_passing[:1]
+            secret = bug_detecting[4:9] + baseline_passing[1:2]
+        else:
+            public = bug_detecting[:5]
+            secret = bug_detecting[5:10]
         
         bugs_with_tests.append({
             "function_name": func_name,
@@ -310,7 +314,7 @@ def deploy_challenge(state: ArchitectState) -> ArchitectState:
                 f"    statuses = []\n"
                 f"    for j, (args, expected, comparison_mode) in enumerate(_BUG{i}_TESTS, 1):\n"
                 f"        try:\n"
-                f"            result = {func}(*args)\n"
+                f"            result = globals()[{func!r}](*args)\n"
                 f"            actual = _normalize_runtime_repr(repr(result)) if comparison_mode == 'repr' else result\n"
                 f"            profile_comparison = False\n"
                 f"            if comparison_mode != 'repr' and isinstance(result, str) and isinstance(expected, str):\n"

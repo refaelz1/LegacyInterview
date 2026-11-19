@@ -230,6 +230,51 @@ def test_generated_runner_ignores_forged_test_output_from_student_module():
         assert [test["num"] for test in result["per_test"]] == [1, 2]
 
 
+def test_generated_public_runner_has_a_baseline_pass_that_a_bad_fix_can_break():
+    with tempfile.TemporaryDirectory() as root, patch.object(repo_cloner, "WORKSPACES_DIR", root):
+        workspace = Path(root) / "guard-test-challenge"
+        workspace.mkdir()
+        target = workspace / "sample.py"
+        buggy = "def result(value):\n    return value if value > 0 else 0\n"
+        target.write_text(buggy, encoding="utf-8")
+        state = {
+            "clone_path": str(workspace),
+            "target_file": str(target),
+            "sabotaged_code": buggy,
+            "sabotaged_files": {},
+            "all_bug_data": [{"function_name": "result", "bug_description": "Positive values are not incremented."}],
+            "bug_specific_tests": {
+                "result": [
+                    {"args": "(2,)", "expected": "3", "expected_is_repr": True, "detects_bug": True},
+                    {"args": "(-2,)", "expected": "0", "expected_is_repr": True, "detects_bug": False},
+                    {"args": "(-3,)", "expected": "0", "expected_is_repr": True, "detects_bug": False},
+                ],
+            },
+            "detailed_explanation": "",
+        }
+        deploy_challenge(state)
+        runner = str(private_workspace_dir(workspace) / "challenge_run_public.py")
+
+        baseline = _run_test_file(str(workspace), runner)
+        secret_runner = str(private_workspace_dir(workspace) / "challenge_run_secret.py")
+        baseline_secret = _run_test_file(str(workspace), secret_runner)
+        assert baseline["passed"] == 1, baseline
+        assert baseline["total"] == 2
+        assert [test["status"] for test in baseline["per_test"]] == ["FAIL", "PASS"]
+        assert baseline_secret["passed"] == 1, baseline_secret
+        assert baseline_secret["total"] == 1
+
+        target.write_text("def result(value):\n    return value + 1\n", encoding="utf-8")
+        partial_fix = _run_test_file(str(workspace), runner)
+        partial_fix_secret = _run_test_file(str(workspace), secret_runner)
+
+    assert partial_fix["passed"] == 1
+    assert partial_fix["total"] == 2
+    assert [test["status"] for test in partial_fix["per_test"]] == ["PASS", "FAIL"]
+    assert partial_fix_secret["passed"] == 0
+    assert partial_fix_secret["total"] == 1
+
+
 def test_runtime_profile_tests_ignore_volatile_values_keep_format_check_and_bound_diffs():
     with tempfile.TemporaryDirectory() as root, patch.object(repo_cloner, "WORKSPACES_DIR", root):
         workspace = Path(root) / "profile-challenge"

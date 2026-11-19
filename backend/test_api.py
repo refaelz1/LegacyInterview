@@ -1127,6 +1127,246 @@ class BackendApiTests(unittest.TestCase):
             self.assertEqual(blocked.status_code, 410)
             self.assertEqual(admit.call_count, 2)
 
+    def test_two_instructor_ten_student_course_lifecycle_simulation(self):
+        with tempfile.TemporaryDirectory() as root:
+            teacher_specs = {
+                "teacher-1": ("huggingface", "teacher-1"),
+                "teacher-2": ("google", "teacher-2"),
+            }
+            round_ids = {teacher_id: str(uuid4()) for teacher_id in teacher_specs}
+            quota_limit = 6
+            workspace_rounds = {}
+            workspace_owners = {}
+            manifests = {}
+            round_states = {round_id: "prepared" for round_id in round_ids.values()}
+            quota_usage = {}
+            submission_rounds = {}
+            participations = {index: [] for index in range(10)}
+            source_workspaces = {}
+            student_sessions = {}
+
+            def write_workspace(workspace: Path, round_id: str | None = None):
+                workspace.mkdir(parents=True, exist_ok=True)
+                buggy_code = "def result():\n    return 0\n"
+                state = {
+                    "github_url": "https://github.com/acme/demo",
+                    "workspace_path": str(workspace),
+                    "target_file": "main.py",
+                    "original_code": "def result():\n    return 1\n",
+                    "sabotaged_code": buggy_code,
+                    "sabotaged_files": {"main.py": buggy_code},
+                    "bug_func_name": "result",
+                    "bug_func_names": ["result"],
+                    "bug_description": "The function returns zero.",
+                    "challenge_summary": "Restore the expected result.",
+                    "public_tests": [],
+                    "secret_tests": [],
+                    "challenge_round_id": round_id,
+                }
+                (workspace / "main.py").write_text(buggy_code, encoding="utf-8")
+                (workspace / "STUDENT_README.md").write_text("Fix result().", encoding="utf-8")
+                (workspace / "challenge_state.json").write_text(json.dumps(state), encoding="utf-8")
+                private = ensure_private_workspace_dir(workspace)
+                (private / "challenge_state.json").write_text(json.dumps(state), encoding="utf-8")
+                runner = (
+                    "import json, sys\n"
+                    f"sys.path.insert(0, {str(workspace)!r})\n"
+                    "from main import result\n"
+                    "passed = result() == 1\n"
+                    "status = 'PASS' if passed else 'FAIL'\n"
+                    "print('__CHALLENGE_RESULT__' + json.dumps({'passed': int(passed), 'total': 1, 'per_test': [{'num': 1, 'status': status}]}))\n"
+                )
+                (private / "challenge_run_public.py").write_text(runner, encoding="utf-8")
+                (private / "challenge_run_secret.py").write_text(runner, encoding="utf-8")
+                (private / "secret_tests.json").write_text(json.dumps({"secret_tests": []}), encoding="utf-8")
+
+            def fake_create_round(workspace_path, timer_minutes, student_quota):
+                round_id = workspace_rounds[str(workspace_path)]
+                manifest = dict(manifests[round_id])
+                manifest["timer_minutes"] = timer_minutes
+                manifest["quota_units_per_student"] = student_quota
+                return manifest
+
+            def fake_transition(round_id, actor, action, course_id):
+                if workspace_owners[round_id] != actor:
+                    return {"updated": False, "reason": "not_publisher"}
+                round_states[round_id] = "open" if action == "open" else "closed"
+                return {"updated": True, "status": round_states[round_id]}
+
+            def fake_admit(round_id, course_id):
+                if round_states.get(round_id) != "open":
+                    return {"admitted": False, "reason": "round_not_open", "status": round_states.get(round_id)}
+                return {"admitted": True, "status": "open"}
+
+            def fake_join_round(round_id, workspace_id, course_id):
+                workspace = Path(root) / workspace_id
+                write_workspace(workspace, round_id)
+                return str(workspace), dict(manifests[round_id])
+
+            def fake_reserve(round_id, identity, operation_type, units, operation_id=None):
+                key = (round_id, identity["provider"], identity["user_id"])
+                used = quota_usage.get(key, 0)
+                if used + units > quota_limit:
+                    return {"reserved": False, "reason": "quota_exhausted", "units_limit": quota_limit, "units_used": used}
+                quota_usage[key] = used + units
+                return {"reserved": True, "units_limit": quota_limit, "units_used": used + units}
+
+            def fake_quota(round_id, identity):
+                key = (round_id, identity["provider"], identity["user_id"])
+                used = quota_usage.get(key, 0)
+                return {"round_id": round_id, "units_limit": quota_limit, "units_used": used, "units_remaining": quota_limit - used}
+
+            def fake_upload(record):
+                submission_rounds[record["submission_id"]] = record["challenge"]["round_id"]
+                return True, ""
+
+            def fake_claim(submission_id, identity, operation_id):
+                round_id = submission_rounds[submission_id]
+                key = (round_id, identity["provider"], identity["user_id"])
+                used = quota_usage.get(key, 0)
+                if used + 2 > quota_limit:
+                    return {"claimed": False, "reason": "quota_exhausted", "units_limit": quota_limit, "units_used": used}
+                quota_usage[key] = used + 2
+                return {"claimed": True, "status": "processing", "units": 2}
+
+            def fake_hint(*, user_message, **kwargs):
+                if "hint" in user_message.lower():
+                    return {"response": "Check the return condition.", "gave_hint": True, "hint_summary": "Check the return condition."}
+                return {"response": "The function currently returns a constant.", "gave_hint": False, "hint_summary": ""}
+
+            with patch.object(repo_cloner, "WORKSPACES_DIR", root), patch.object(
+                api, "WORKSPACES_DIR", Path(root)
+            ), patch.object(api.app.state, "executor", self.ImmediateExecutor()), patch.dict(os.environ, {
+                "SPACE_ID": "owner/course-space",
+                "COURSE_ID": "course-simulation",
+                "COURSE_INSTRUCTOR_IDENTITIES": "huggingface:teacher-1,google:teacher-2",
+                "COURSE_APPROVED_REPOSITORIES": "https://github.com/acme/demo",
+                "GOOGLE_SHEET_ID": "",
+            }, clear=False), patch.object(api, "create_challenge_round", side_effect=fake_create_round), patch.object(
+                api, "create_challenge_round_archive", return_value=b"round snapshot"
+            ), patch.object(api, "save_challenge_round"), patch.object(
+                api, "transition_challenge_round", side_effect=fake_transition
+            ), patch.object(api, "admit_challenge_round", side_effect=fake_admit), patch.object(
+                api, "create_challenge_from_round", side_effect=fake_join_round
+            ), patch.object(api, "reserve_round_llm_quota", side_effect=fake_reserve), patch.object(
+                api, "get_round_llm_quota", side_effect=fake_quota
+            ), patch.object(api, "upload_submission_to_supabase", side_effect=fake_upload), patch.object(
+                api, "claim_submission_score_review", side_effect=fake_claim
+            ), patch.object(api, "complete_submission_score_review", return_value={"completed": True}), patch.object(
+                api, "get_hint", side_effect=fake_hint
+            ), patch.object(api, "review_submission_record", return_value={
+                "score": 90, "explanation": "The repair is correct and focused.",
+            }) as review:
+                for teacher_id, (provider, user_id) in teacher_specs.items():
+                    workspace = Path(root) / f"instructor-{teacher_id}"
+                    write_workspace(workspace)
+                    source_workspaces[teacher_id] = str(workspace)
+                    round_id = round_ids[teacher_id]
+                    workspace_rounds[str(workspace)] = round_id
+                    workspace_owners[round_id] = f"{provider}:{user_id}"
+                    manifests[round_id] = {
+                        "round_id": round_id,
+                        "github_url": "https://github.com/acme/demo",
+                        "target_file": "main.py",
+                        "artifact_hash": "a" * 64,
+                        "tests_hash": "b" * 64,
+                        "timer_minutes": 15,
+                        "quota_units_per_student": quota_limit,
+                        "status": "prepared",
+                    }
+                    session = self.add_session(api_key="simulation-key", workspace_path=str(workspace))
+                    session.identity.update({"provider": provider, "user_id": user_id, "username": teacher_id})
+
+                for index in range(10):
+                    provider = "google" if index % 2 else "huggingface"
+                    session = self.add_session(api_key="simulation-key")
+                    session.identity.update({
+                        "provider": provider,
+                        "user_id": f"student-{index + 1}",
+                        "username": f"student-{index + 1}",
+                        "display_name": f"Student {index + 1}",
+                    })
+                    student_sessions[index] = session
+
+                for teacher_id, (_provider, _user_id) in teacher_specs.items():
+                    teacher = next(session for session in api.app.state.sessions.values() if session.identity.get("user_id") == _user_id)
+                    self.client.cookies.set(api.SESSION_COOKIE, teacher.session_id)
+                    published = self.client.post("/api/challenge-rounds", json={"quota_units_per_student": quota_limit})
+                    self.assertEqual(published.status_code, 200, published.text)
+                    self.assertEqual(published.json()["round_id"], round_ids[teacher_id])
+                    opened = self.client.post(f"/api/challenge-rounds/{round_ids[teacher_id]}/open")
+                    self.assertEqual(opened.status_code, 200, opened.text)
+
+                teacher_two = next(session for session in api.app.state.sessions.values() if session.identity.get("user_id") == "teacher-2")
+                self.client.cookies.set(api.SESSION_COOKIE, teacher_two.session_id)
+                wrong_owner = self.client.post(f"/api/challenge-rounds/{round_ids['teacher-1']}/close")
+                self.assertEqual(wrong_owner.status_code, 403)
+
+                cohorts = {
+                    "teacher-1": list(range(4)) + [8, 9],
+                    "teacher-2": list(range(4, 8)) + [8, 9],
+                }
+                for teacher_id, student_indexes in cohorts.items():
+                    round_id = round_ids[teacher_id]
+                    for student_index in student_indexes:
+                        session = student_sessions[student_index]
+                        self.client.cookies.set(api.SESSION_COOKIE, session.session_id)
+                        joined = self.client.post("/api/challenges", json={"round_id": round_id})
+                        self.assertEqual(joined.status_code, 202, joined.text)
+                        job = self.client.get(f"/api/jobs/{joined.json()['job_id']}").json()
+                        self.assertEqual(job["status"], "completed")
+                        self.assertEqual(job["result"]["challenge_round_id"], round_id)
+                        participations[student_index].append(round_id)
+
+                        before = self.client.post("/api/challenge/run-tests", json={"file_path": "main.py"})
+                        self.assertEqual((before.status_code, before.json()["passed"], before.json()["total"]), (200, 0, 1))
+                        chat = self.client.post("/api/challenge/hints", json={"message": "Can you explain this return behavior?"})
+                        self.assertEqual(chat.status_code, 200, chat.text)
+                        self.assertFalse(chat.json()["gave_hint"])
+                        pending = self.client.post("/api/challenge/hints", json={"message": "Hint please"})
+                        self.assertEqual(pending.status_code, 200, pending.text)
+                        self.assertTrue(pending.json()["confirmation_pending"])
+                        hint = self.client.post("/api/challenge/hints", json={"message": "yes"})
+                        self.assertTrue(hint.json()["gave_hint"])
+                        self.assertEqual(hint.json()["hints_used"], 1)
+
+                        saved = self.client.put("/api/challenge/files/main.py", json={"content": "def result():\n    return 1\n"})
+                        self.assertEqual(saved.status_code, 200, saved.text)
+                        after = self.client.post("/api/challenge/run-tests", json={"file_path": "main.py"})
+                        self.assertEqual((after.status_code, after.json()["passed"], after.json()["total"]), (200, 1, 1))
+                        submitted = self.client.post("/api/challenge/submit", json={
+                            "file_path": "main.py",
+                            "code": "def result():\n    return 1\n",
+                            "self_assessment": {"confidence": 4, "known_limitations": "None."},
+                        })
+                        self.assertEqual(submitted.status_code, 202, submitted.text)
+                        submission_job = self.client.get(f"/api/jobs/{submitted.json()['job_id']}").json()
+                        result = submission_job["result"]
+                        self.assertEqual(submission_job["status"], "completed")
+                        self.assertEqual(result["llm_review_status"], "completed")
+                        self.assertEqual(result["llm_score"], 90)
+                        self.assertEqual(result["score"], 88)
+                        self.assertEqual(result["passed"], result["total_tests"])
+                        quota = self.client.get("/api/session/quota").json()
+                        self.assertEqual(quota["units_used"], 4)
+                        self.assertEqual(quota["units_remaining"], 2)
+
+                self.assertEqual(len([round_id for ids in participations.values() for round_id in ids]), 12)
+                self.assertEqual([len(ids) for ids in participations.values()], [1] * 8 + [2, 2])
+                self.assertEqual(review.call_count, 12)
+                self.assertEqual(len(quota_usage), 12)
+                self.assertTrue(all(used == 4 for used in quota_usage.values()))
+
+                for teacher_id, (_provider, user_id) in teacher_specs.items():
+                    teacher = next(session for session in api.app.state.sessions.values() if session.identity.get("user_id") == user_id)
+                    self.client.cookies.set(api.SESSION_COOKIE, teacher.session_id)
+                    closed = self.client.post(f"/api/challenge-rounds/{round_ids[teacher_id]}/close")
+                    self.assertEqual(closed.status_code, 200, closed.text)
+
+                self.client.cookies.set(api.SESSION_COOKIE, student_sessions[0].session_id)
+                closed_join = self.client.post("/api/challenges", json={"round_id": round_ids["teacher-1"]})
+                self.assertEqual(closed_join.status_code, 410)
+
     def test_course_student_personal_challenges_are_metered(self):
         session = self.add_session()
         queued_executor = MagicMock()
