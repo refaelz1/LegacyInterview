@@ -2422,6 +2422,19 @@ def saboteur_init(state: ArchitectState) -> ArchitectState:
     for current_file in candidate_files:
         if len(all_bugs_data) >= n_bugs:
             break  # We already have enough bugs from previous files
+
+        if all_bugs_data and target_file_path != current_file:
+            if debug_mode:
+                print(
+                    f"[saboteur] Switching from {target_file_path} to {current_file}; "
+                    "discarding the partial bug set because one challenge targets one file"
+                )
+            all_bugs_data = []
+            bug_specific_tests = {}
+            baseline_pass_candidates = []
+            successful_funcs = []
+            combined_source = None
+            target_file_path = None
             
         with open(current_file, encoding="utf-8", errors="ignore") as f:
             source = f.read()
@@ -2445,6 +2458,11 @@ def saboteur_init(state: ArchitectState) -> ArchitectState:
             print(f"[saboteur_init] Found {len(candidate_funcs)} candidate functions, need {remaining_bugs} more bugs")
         
         current_source = combined_source if combined_source else source
+        current_function_names = {
+            node.name for node in ast.parse(current_source).body
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        }
+        candidate_funcs = [name for name in candidate_funcs if name in current_function_names]
         
         # Try injecting bugs in candidate functions until we have n_bugs successes
         for func_name in candidate_funcs:

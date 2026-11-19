@@ -173,6 +173,7 @@ describe("React challenge experience", () => {
     render(<App />);
 
     expect(await screen.findByRole("button", { name: /join round/i })).toBeTruthy();
+    expect(screen.getByRole("slider", { name: /injected bugs/i }).getAttribute("max")).toBe("3");
     const repositoryInput = await screen.findByLabelText(/public github repository/i);
     expect(repositoryInput.tagName).toBe("INPUT");
     expect((repositoryInput as HTMLInputElement).disabled).toBe(false);

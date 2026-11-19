@@ -26,6 +26,7 @@ def test_temporary_rate_limit_is_not_reported_as_empty_credit_balance():
 
     assert llm_quota_error_message(ProviderError("HTTP 429: too many requests")) is None
 from architect.saboteur import (
+    _extract_function_source,
     _has_only_case_changes,
     _has_only_return_value_changes,
     _has_revealing_comment,
@@ -272,6 +273,58 @@ def test_saboteur_selects_two_baseline_passing_guards_without_losing_detection_c
     assert result["baseline_passing_test_count"] == 2
     assert len(guards) == 2
     assert len(detecting) == 6
+
+
+def test_saboteur_does_not_mix_functions_from_different_candidate_files(tmp_path):
+    import ast
+
+    sources = {
+        "first": "def first(value):\n    if value < 0:\n        return 0\n    return value\n",
+        "second": (
+            "def second(value):\n    if value < 0:\n        return 0\n    return value\n\n"
+            "def third(value):\n    if value < 0:\n        return 0\n    return value\n"
+        ),
+    }
+    paths = []
+    for file_name, source in sources.items():
+        path = tmp_path / f"{file_name}.py"
+        path.write_text(source, encoding="utf-8")
+        paths.append(str(path))
+
+    def fake_sabotage(**kwargs):
+        current_source = kwargs["current_source"]
+        func_name = kwargs["bug_func_name"]
+        function_source, start, end = _extract_function_source(current_source, func_name)
+        buggy_function = function_source.replace("return value\n", "return value + 1\n")
+        lines = current_source.splitlines(keepends=True)
+        buggy_source = "".join(lines[:start]) + buggy_function + "\n" + "".join(lines[end:])
+        cases = [{"args": f"({value},)"} for value in (1, 2, 3, 4, 5, 6, -1, -2)]
+        return buggy_source, {
+            "test_cases": cases,
+            "bug_description": f"Increment {func_name} results.",
+            "_debug_func_name": func_name,
+            "_debug_func_source": function_source,
+            "_debug_sabot_func": buggy_function,
+        }
+
+    state = {
+        "candidate_files": paths,
+        "target_file": paths[0],
+        "num_bugs": 2,
+        "nesting_level": 1,
+        "refactoring_enabled": False,
+        "debug_mode": False,
+    }
+    with patch("architect.saboteur.get_llm", return_value=object()), patch(
+        "architect.saboteur._pick_simple_functions", side_effect=[["first"], ["second", "third"]]
+    ), patch("architect.saboteur.random.shuffle"), patch(
+        "architect.saboteur._sabotage_one_helper", side_effect=fake_sabotage
+    ):
+        result = saboteur_init(state)
+
+    assert result["target_file"] == paths[1]
+    assert result["sabotaged_functions"] == ["second", "third"]
+    assert set(result["bug_specific_tests"]) == {"second", "third"}
 
 
 def test_injector_retries_return_only_candidate_when_internal_change_is_preferred():
