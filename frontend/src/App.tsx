@@ -856,7 +856,7 @@ function App() {
     );
   }
 
-  if (!hasModelAccess && !config.course_mode && !continueWithoutModelKey) {
+  if (!hasModelAccess && !continueWithoutModelKey) {
     return (
       <main className="key-screen">
         <div className="key-card">
@@ -864,12 +864,13 @@ function App() {
           <p className="eyebrow">ONE-TIME SESSION SETUP</p>
           <h1>Connect a model key</h1>
           <p className="muted-copy">Add an OpenAI API key for challenge creation, chat, hints, and AI review. It stays in this session and is cleared when you sign out.</p>
+          <p className="muted-copy">Without a key, access is very limited: you can only join an existing challenge, run tests, and submit. Challenge creation and all AI features stay disabled. You can connect a key later.</p>
           {error && <div className="notice notice-error" role="alert"><AlertCircle size={17} />{error}</div>}
           <form className="stack-form" onSubmit={handleSaveModelKey}>
             <label>Model API key<input value={apiKey} onChange={(event) => setApiKey(event.target.value)} type="password" autoComplete="off" required /></label>
             <button className="button button-primary" disabled={busy}>{busy ? <LoaderCircle className="spin" size={16} /> : <ShieldCheck size={16} />}Validate for this session</button>
           </form>
-          <button className="text-button" onClick={() => setContinueWithoutModelKey(true)}>Continue without a key to join existing challenges</button>
+          <button className="text-button" onClick={() => setContinueWithoutModelKey(true)}>Continue with limited access</button>
           <button className="text-button" onClick={() => void handleLogout()}>Sign out</button>
         </div>
       </main>

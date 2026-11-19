@@ -193,8 +193,10 @@ describe("React challenge experience", () => {
     mocks.waitForChallenge.mockResolvedValue(challenge);
     render(<App />);
 
+    expect(await screen.findByRole("heading", { name: "Connect a model key" })).toBeTruthy();
+    expect(screen.getByText(/without a key, access is very limited/i)).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: /continue with limited access/i }));
     expect(await screen.findByRole("button", { name: /join round/i })).toBeTruthy();
-    expect(screen.queryByRole("heading", { name: "Connect a model key" })).toBeNull();
     expect(screen.queryByLabelText(/public github repository/i)).toBeNull();
     expect(screen.getByText(/challenge creation, ai chat\/hints, and ai review are disabled/i)).toBeTruthy();
 
@@ -214,7 +216,7 @@ describe("React challenge experience", () => {
     mocks.saveModelKey.mockResolvedValue({ status: "saved" });
     render(<App />);
 
-    await user.click(await screen.findByRole("button", { name: /continue without a key/i }));
+    await user.click(await screen.findByRole("button", { name: /continue with limited access/i }));
     await user.click(await screen.findByRole("button", { name: /connect model key/i }));
     await user.type(screen.getByLabelText("OpenAI API key"), "valid-key");
     await user.click(screen.getByRole("button", { name: /validate and connect/i }));
