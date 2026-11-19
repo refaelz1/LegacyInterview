@@ -85,7 +85,7 @@ class SupabaseChallengeRoundTests(unittest.TestCase):
         with patch.object(rounds, "urlopen", side_effect=responses) as send:
             opened = rounds.transition_challenge_round(round_id, "huggingface:teacher-1", "open", "course-1")
             closed = rounds.transition_challenge_round(round_id, "huggingface:teacher-1", "close", "course-1")
-            admission = rounds.admit_challenge_round(round_id, "course-1")
+            admission = rounds.admit_challenge_round(round_id, "course-1", "google", "student-1")
 
         self.assertEqual(opened["status"], "open")
         self.assertEqual(closed["status"], "closed")
@@ -94,7 +94,10 @@ class SupabaseChallengeRoundTests(unittest.TestCase):
         self.assertIn("/rpc/admit_challenge_round", send.call_args_list[2].args[0].full_url)
         self.assertEqual(json.loads(send.call_args_list[0].args[0].data)["p_actor"], "huggingface:teacher-1")
         self.assertEqual(json.loads(send.call_args_list[0].args[0].data)["p_course_id"], "course-1")
-        self.assertEqual(json.loads(send.call_args_list[2].args[0].data)["p_course_id"], "course-1")
+        admission_payload = json.loads(send.call_args_list[2].args[0].data)
+        self.assertEqual(admission_payload["p_course_id"], "course-1")
+        self.assertEqual(admission_payload["p_auth_provider"], "google")
+        self.assertEqual(admission_payload["p_provider_user_id"], "student-1")
 
     def test_round_transition_preserves_non_publisher_denial(self):
         round_id = str(uuid4())

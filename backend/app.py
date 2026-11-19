@@ -1011,13 +1011,20 @@ def start_challenge(
             raise HTTPException(status_code=422, detail="Invalid challenge round code") from exc
         normalized = payload.model_copy(update={"round_id": round_id})
         try:
-            admission = admit_challenge_round(round_id, _course_id())
+            admission = admit_challenge_round(
+                round_id,
+                _course_id(),
+                str(session.identity.get("provider") or ""),
+                str(session.identity.get("user_id") or ""),
+            )
         except ChallengeRoundStoreError as exc:
             logger.warning("Challenge round admission failed: %s", type(exc).__name__)
             raise HTTPException(status_code=503, detail="Challenge round status is unavailable") from exc
         if not admission.get("admitted"):
             if admission.get("reason") == "round_not_found":
                 raise HTTPException(status_code=404, detail="Challenge round not found")
+            if admission.get("reason") == "already_joined":
+                raise HTTPException(status_code=409, detail="You have already joined this challenge round")
             raise HTTPException(status_code=410, detail="This challenge round is not open for new participants")
     else:
         github_url = _check_github_url(payload.github_url)

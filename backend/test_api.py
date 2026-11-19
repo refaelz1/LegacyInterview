@@ -1145,6 +1145,21 @@ class BackendApiTests(unittest.TestCase):
         admission.assert_called_once()
         queued_executor.submit.assert_not_called()
 
+    def test_round_rejects_second_join_for_same_student(self):
+        session = self.add_session(api_key="")
+        queued_executor = MagicMock()
+        api.app.state.executor = queued_executor
+        round_id = str(uuid4())
+        with patch.object(api, "admit_challenge_round", return_value={
+            "admitted": False, "reason": "already_joined",
+        }) as admission:
+            response = self.client.post("/api/challenges", json={"round_id": round_id})
+
+        self.assertEqual(response.status_code, 409)
+        self.assertIn("already joined", response.json()["detail"])
+        admission.assert_called_once_with(round_id, "local", "development", "test-user")
+        queued_executor.submit.assert_not_called()
+
     def test_instructor_student_round_lifecycle_simulation(self):
         with tempfile.TemporaryDirectory() as root, patch.object(repo_cloner, "WORKSPACES_DIR", root), patch.object(
             api, "WORKSPACES_DIR", Path(root)
@@ -1222,6 +1237,7 @@ class BackendApiTests(unittest.TestCase):
             manifests = {}
             round_states = {round_id: "prepared" for round_id in round_ids.values()}
             quota_usage = {}
+            joined_students = set()
             submission_rounds = {}
             participations = {index: [] for index in range(10)}
             source_workspaces = {}
@@ -1275,9 +1291,13 @@ class BackendApiTests(unittest.TestCase):
                 round_states[round_id] = "open" if action == "open" else "closed"
                 return {"updated": True, "status": round_states[round_id]}
 
-            def fake_admit(round_id, course_id):
+            def fake_admit(round_id, course_id, auth_provider, provider_user_id):
                 if round_states.get(round_id) != "open":
                     return {"admitted": False, "reason": "round_not_open", "status": round_states.get(round_id)}
+                participant = (round_id, auth_provider, provider_user_id)
+                if participant in joined_students:
+                    return {"admitted": False, "reason": "already_joined"}
+                joined_students.add(participant)
                 return {"admitted": True, "status": "open"}
 
             def fake_join_round(round_id, workspace_id, course_id):
@@ -1438,6 +1458,11 @@ class BackendApiTests(unittest.TestCase):
                 self.assertEqual(review.call_count, 12)
                 self.assertEqual(len(quota_usage), 12)
                 self.assertTrue(all(used == 4 for used in quota_usage.values()))
+
+                self.client.cookies.set(api.SESSION_COOKIE, student_sessions[0].session_id)
+                repeated_join = self.client.post("/api/challenges", json={"round_id": round_ids["teacher-1"]})
+                self.assertEqual(repeated_join.status_code, 409)
+                self.assertIn("already joined", repeated_join.json()["detail"])
 
                 for teacher_id, (_provider, user_id) in teacher_specs.items():
                     teacher = next(session for session in api.app.state.sessions.values() if session.identity.get("user_id") == user_id)

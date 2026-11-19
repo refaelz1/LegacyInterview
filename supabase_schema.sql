@@ -162,6 +162,15 @@ alter table public.round_student_quotas enable row level security;
 revoke all on table public.round_student_quotas from anon, authenticated;
 grant select, insert, update on table public.round_student_quotas to service_role;
 
+insert into public.round_student_quotas(round_id, auth_provider, provider_user_id, units_limit)
+select distinct a.round_id, a.auth_provider, a.provider_user_id, r.quota_units_per_student
+from public.challenge_attempts a
+join public.challenge_rounds r on r.round_id = a.round_id and r.course_id = a.course_id
+where a.round_id is not null
+    and nullif(trim(a.auth_provider), '') is not null
+    and nullif(trim(a.provider_user_id), '') is not null
+on conflict (round_id, auth_provider, provider_user_id) do nothing;
+
 create table if not exists public.round_quota_operations (
     operation_id uuid primary key,
     round_id uuid not null,
@@ -470,7 +479,14 @@ revoke all on function public.transition_challenge_round(uuid, text, text, text)
 grant execute on function public.transition_challenge_round(uuid, text, text, text) to service_role;
 
 drop function if exists public.admit_challenge_round(uuid);
-create or replace function public.admit_challenge_round(p_round_id uuid, p_course_id text)
+drop function if exists public.admit_challenge_round(uuid, text);
+drop function if exists public.admit_challenge_round(uuid, text, text, text);
+create or replace function public.admit_challenge_round(
+    p_round_id uuid,
+    p_course_id text,
+    p_auth_provider text,
+    p_provider_user_id text
+)
 returns jsonb
 language plpgsql
 security definer
@@ -478,8 +494,14 @@ set search_path = public, pg_temp
 as $$
 declare
     v_status text;
+    v_units_limit integer;
+    v_inserted integer;
 begin
-    select status into v_status
+    if nullif(trim(p_auth_provider), '') is null or nullif(trim(p_provider_user_id), '') is null then
+        return jsonb_build_object('admitted', false, 'reason', 'invalid_identity');
+    end if;
+
+    select status, quota_units_per_student into v_status, v_units_limit
     from public.challenge_rounds
     where round_id = p_round_id and course_id = p_course_id
     for update;
@@ -489,11 +511,20 @@ begin
     if v_status <> 'open' then
         return jsonb_build_object('admitted', false, 'reason', 'round_not_open', 'status', v_status);
     end if;
+
+    insert into public.round_student_quotas(round_id, auth_provider, provider_user_id, units_limit)
+    values (p_round_id, trim(p_auth_provider), trim(p_provider_user_id), v_units_limit)
+    on conflict (round_id, auth_provider, provider_user_id) do nothing;
+    get diagnostics v_inserted = row_count;
+    if v_inserted = 0 then
+        return jsonb_build_object('admitted', false, 'reason', 'already_joined');
+    end if;
+
     return jsonb_build_object('admitted', true, 'status', v_status);
 end;
 $$;
-revoke all on function public.admit_challenge_round(uuid, text) from public, anon, authenticated;
-grant execute on function public.admit_challenge_round(uuid, text) to service_role;
+revoke all on function public.admit_challenge_round(uuid, text, text, text) from public, anon, authenticated;
+grant execute on function public.admit_challenge_round(uuid, text, text, text) to service_role;
 
 insert into storage.buckets (id, name, public)
 values ('challenge-rounds', 'challenge-rounds', false)

@@ -243,9 +243,21 @@ def transition_challenge_round(
     })
 
 
-def admit_challenge_round(round_id: str, course_id: str = "local") -> dict[str, Any]:
+def admit_challenge_round(
+    round_id: str,
+    course_id: str,
+    auth_provider: str,
+    provider_user_id: str,
+) -> dict[str, Any]:
     try:
         round_id = str(UUID(round_id))
     except (ValueError, TypeError, AttributeError) as exc:
         raise ChallengeRoundStoreError("Invalid challenge round ID") from exc
-    return _rpc("admit_challenge_round", {"p_round_id": round_id, "p_course_id": course_id})
+    if not isinstance(auth_provider, str) or not auth_provider.strip() or not isinstance(provider_user_id, str) or not provider_user_id.strip():
+        raise ChallengeRoundStoreError("A verified student identity is required for round admission")
+    return _rpc("admit_challenge_round", {
+        "p_round_id": round_id,
+        "p_course_id": course_id,
+        "p_auth_provider": auth_provider.strip(),
+        "p_provider_user_id": provider_user_id.strip(),
+    })
