@@ -77,6 +77,7 @@ const challenge = {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  window.sessionStorage.clear();
   mocks.config.mockResolvedValue({ hf_oauth: false, google_oauth: false, dev_login: true, dev_diagnostics: false, model_key_configured: true, course_mode: false, approved_repositories: [] });
   mocks.session.mockResolvedValue({ authenticated: true, identity, role: "student", has_model_key: true, workspace_id: "workspace-1", hints_used: 0, submission_count: 0 });
   mocks.challenge.mockResolvedValue(challenge);
@@ -198,8 +199,16 @@ describe("React challenge experience", () => {
     expect(screen.getByText(/without a key, access is very limited/i)).toBeTruthy();
     await user.click(screen.getByRole("button", { name: /continue with limited access/i }));
     expect(await screen.findByRole("button", { name: /join round/i })).toBeTruthy();
+    expect(screen.getByText("Limited access without a model key")).toBeTruthy();
+    expect(screen.getByText(/you can join existing challenges, run tests and submit/i)).toBeTruthy();
     expect(screen.queryByLabelText(/public github repository/i)).toBeNull();
     expect(screen.getByText(/challenge creation, ai chat\/hints, and ai review are disabled/i)).toBeTruthy();
+
+    cleanup();
+    render(<App />);
+    expect(await screen.findByRole("button", { name: /join round/i })).toBeTruthy();
+    expect(screen.queryByRole("heading", { name: "Connect a model key" })).toBeNull();
+    expect(screen.getByText("Limited access without a model key")).toBeTruthy();
 
     await user.type(screen.getByPlaceholderText("Paste round code"), "round-123");
     await user.click(screen.getByRole("button", { name: /join round/i }));

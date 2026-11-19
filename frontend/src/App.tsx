@@ -12,6 +12,7 @@ import {
   FileCode2,
   FlaskConical,
   History,
+  KeyRound,
   Lightbulb,
   LoaderCircle,
   LogOut,
@@ -42,6 +43,34 @@ type EditorHandle = {
   setPosition: (position: { lineNumber: number; column: number }) => void;
   focus: () => void;
 };
+
+const KEYLESS_ACCESS_STORAGE_PREFIX = "legacy-code-challenge:keyless:";
+
+function keylessAccessStorageKey(userIdentity: Identity | null | undefined): string | null {
+  if (!userIdentity?.provider || !userIdentity.user_id) return null;
+  return `${KEYLESS_ACCESS_STORAGE_PREFIX}${encodeURIComponent(userIdentity.provider)}:${encodeURIComponent(userIdentity.user_id)}`;
+}
+
+function readKeylessAccessChoice(userIdentity: Identity | null | undefined): boolean {
+  const key = keylessAccessStorageKey(userIdentity);
+  if (!key || typeof window === "undefined") return false;
+  try {
+    return window.sessionStorage.getItem(key) === "true";
+  } catch {
+    return false;
+  }
+}
+
+function persistKeylessAccessChoice(userIdentity: Identity | null | undefined, allowed: boolean) {
+  const key = keylessAccessStorageKey(userIdentity);
+  if (!key || typeof window === "undefined") return;
+  try {
+    if (allowed) window.sessionStorage.setItem(key, "true");
+    else window.sessionStorage.removeItem(key);
+  } catch {
+    // Keep the in-memory choice when browser storage is unavailable.
+  }
+}
 
 type AppConfig = { hf_oauth: boolean; google_oauth: boolean; dev_login: boolean; dev_diagnostics: boolean; model_key_configured: boolean; course_mode: boolean; approved_repositories: string[] };
 
@@ -140,7 +169,9 @@ function App() {
           setRepoUrl(nextConfig.approved_repositories[0]);
         }
         setSession(nextSession);
-        setIdentity(nextSession.authenticated ? nextSession.identity ?? null : null);
+        const nextIdentity = nextSession.authenticated ? nextSession.identity ?? null : null;
+        setIdentity(nextIdentity);
+        setContinueWithoutModelKey(readKeylessAccessChoice(nextIdentity));
         if (nextConfig.course_mode && nextSession.authenticated) void handleLoadCourseAccess();
         if (nextSession.authenticated && nextSession.role === "instructor" && !nextSession.workspace_id) {
           void handleLoadInstructorDashboard();
@@ -310,6 +341,7 @@ function App() {
       const nextSession = await api.session();
       setSession(nextSession);
       setKeyEntryOpen(false);
+      persistKeylessAccessChoice(identity, false);
       setContinueWithoutModelKey(false);
       setApiKey("");
     } catch (cause) {
@@ -324,6 +356,7 @@ function App() {
     setBusy(true);
     try {
       await api.logout();
+      persistKeylessAccessChoice(identity, false);
       setSession({ authenticated: false });
       setIdentity(null);
       setContinueWithoutModelKey(false);
@@ -731,7 +764,6 @@ function App() {
       const [nextAccess, nextSession] = await Promise.all([api.courseAccess(), api.session()]);
       setCourseAccess(nextAccess);
       setSession(nextSession);
-      setContinueWithoutModelKey(false);
       if (nextAccess.is_course_admin) {
         setCourseAccessRequests((await api.courseAccessRequests()).requests);
       } else {
@@ -877,7 +909,7 @@ function App() {
             <label>Model API key<input value={apiKey} onChange={(event) => setApiKey(event.target.value)} type="password" autoComplete="off" required /></label>
             <button className="button button-primary" disabled={busy}>{busy ? <LoaderCircle className="spin" size={16} /> : <ShieldCheck size={16} />}Validate for this session</button>
           </form>
-          <button className="text-button" onClick={() => setContinueWithoutModelKey(true)}>Continue with limited access</button>
+          <button className="text-button" onClick={() => { persistKeylessAccessChoice(identity, true); setContinueWithoutModelKey(true); }}>Continue with limited access</button>
           <button className="text-button" onClick={() => void handleLogout()}>Sign out</button>
         </div>
       </main>
@@ -893,7 +925,16 @@ function App() {
       </header>
 
       {error && <div className="global-notice notice-error" role="alert"><AlertCircle size={17} />{error}<button className="notice-dismiss" onClick={() => setError("")} aria-label="Dismiss"><XCircle size={16} /></button></div>}
-      {!hasModelAccess && <div className="global-notice notice-warning" role="status">No model key connected. Existing-round access, tests, and submissions are available; AI features are off.<button className="subtle-button" onClick={() => setKeyEntryOpen((open) => !open)}>{keyEntryOpen ? "Close" : "Connect model key"}</button></div>}
+      {!hasModelAccess && <div className="global-notice notice-warning keyless-notice" role="status">
+        <span className="keyless-notice-icon"><KeyRound size={18} /></span>
+        <div className="keyless-notice-copy">
+          <strong>Limited access without a model key</strong>
+          <span>You can join existing challenges, run tests and submit. Challenge creation, AI chat, hints and AI review are disabled.</span>
+        </div>
+        <button className="button button-secondary keyless-connect-button" onClick={() => setKeyEntryOpen((open) => !open)}>
+          <KeyRound size={15} />{keyEntryOpen ? "Close" : "Connect model key"}
+        </button>
+      </div>}
       {keyEntryOpen && !hasModelAccess && <form className="key-entry-form stack-form" onSubmit={handleSaveModelKey}><label>OpenAI API key<input value={apiKey} onChange={(event) => setApiKey(event.target.value)} type="password" autoComplete="off" required /></label><div className="key-entry-actions"><button className="button button-primary" disabled={busy}>{busy ? <LoaderCircle className="spin" size={16} /> : <ShieldCheck size={16} />}Validate and connect</button><button type="button" className="button button-secondary" onClick={() => { setKeyEntryOpen(false); setApiKey(""); }}>Cancel</button></div></form>}
 
       {historyOpen && renderHistoryPanel()}

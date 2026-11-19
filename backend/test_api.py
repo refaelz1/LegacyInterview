@@ -957,6 +957,77 @@ class BackendApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         create_round.assert_called_once()
 
+    def test_joined_round_instructor_cannot_republish_or_view_another_creators_solution(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(repo_cloner, "WORKSPACES_DIR", root), patch.object(
+            api, "WORKSPACES_DIR", Path(root)
+        ), patch.dict(os.environ, {
+            "SPACE_ID": "owner/course-space",
+            "COURSE_INSTRUCTOR_IDENTITIES": "development:teacher-2",
+            "COURSE_ID": "course-7",
+        }, clear=False):
+            workspace = Path(root) / str(uuid4())
+            workspace.mkdir()
+            (workspace / "main.py").write_text("def result(): return 0\n", encoding="utf-8")
+            (workspace / "challenge_state.json").write_text(json.dumps({
+                "target_file": "main.py",
+                "original_code": "def result(): return 1\n",
+                "sabotaged_code": "def result(): return 0\n",
+                "bug_func_names": ["result"],
+            }), encoding="utf-8")
+            session = self.add_session(workspace_path=str(workspace))
+            session.challenge_round_id = str(uuid4())
+            with patch.object(api, "get_challenge_round_publisher", return_value="huggingface:teacher-1"), patch.object(
+                api, "create_challenge_round"
+            ) as create_round, patch.object(api, "expected_fixed_code") as fixed_code:
+                publish = self.client.post("/api/challenge-rounds")
+                diagnosis = self.client.get("/api/challenge/dev-diagnosis")
+
+        self.assertEqual(publish.status_code, 403)
+        self.assertEqual(diagnosis.status_code, 403)
+        create_round.assert_not_called()
+        fixed_code.assert_not_called()
+
+    def test_original_round_creator_can_republish_and_view_solution_from_joined_workspace(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(repo_cloner, "WORKSPACES_DIR", root), patch.object(
+            api, "WORKSPACES_DIR", Path(root)
+        ), patch.dict(os.environ, {
+            "SPACE_ID": "owner/course-space",
+            "COURSE_INSTRUCTOR_IDENTITIES": "huggingface:teacher-1",
+            "COURSE_ID": "course-7",
+        }, clear=False):
+            workspace = Path(root) / str(uuid4())
+            workspace.mkdir()
+            (workspace / "main.py").write_text("def result(): return 0\n", encoding="utf-8")
+            (workspace / "STUDENT_README.md").write_text("Fix result().", encoding="utf-8")
+            (workspace / "challenge_state.json").write_text(json.dumps({
+                "github_url": "https://github.com/acme/demo",
+                "target_file": "main.py",
+                "original_code": "def result(): return 1\n",
+                "sabotaged_code": "def result(): return 0\n",
+                "bug_func_name": "result",
+                "bug_func_names": ["result"],
+            }), encoding="utf-8")
+            session = self.add_session(workspace_path=str(workspace))
+            session.identity.update({"provider": "huggingface", "user_id": "teacher-1"})
+            session.challenge_round_id = str(uuid4())
+            manifest = {
+                "round_id": str(uuid4()), "github_url": "https://github.com/acme/demo",
+                "target_file": "main.py", "artifact_hash": "a" * 64, "tests_hash": "b" * 64,
+                "timer_minutes": 0,
+            }
+            with patch.object(api, "get_challenge_round_publisher", return_value="huggingface:teacher-1"), patch.object(
+                api, "create_challenge_round", return_value=manifest
+            ) as create_round, patch.object(api, "create_challenge_round_archive", return_value=b"bundle"), patch.object(
+                api, "save_challenge_round"
+            ), patch.object(api, "expected_fixed_code", return_value="def result(): return 1\n"):
+                publish = self.client.post("/api/challenge-rounds")
+                diagnosis = self.client.get("/api/challenge/dev-diagnosis")
+
+        self.assertEqual(publish.status_code, 200, publish.text)
+        self.assertEqual(diagnosis.status_code, 200, diagnosis.text)
+        self.assertIn("return 1", diagnosis.json()["diff"])
+        create_round.assert_called_once()
+
     def test_course_student_personal_challenge_quota_is_enforced_before_enqueue(self):
         session = self.add_session()
         queued_executor = self.QueuedExecutor()

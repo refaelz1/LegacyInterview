@@ -175,6 +175,38 @@ def load_challenge_round(round_id: str, course_id: str = "local") -> tuple[dict[
     return manifest, archive
 
 
+def get_challenge_round_publisher(round_id: str, course_id: str = "local") -> str | None:
+    """Return the immutable publisher identity for a round without loading its bundle."""
+    url, key = _configuration()
+    try:
+        round_id = str(UUID(round_id))
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise ChallengeRoundStoreError("Invalid challenge round ID") from exc
+    query = urlencode({
+        "select": "published_by",
+        "round_id": f"eq.{round_id}",
+        "course_id": f"eq.{course_id}",
+        "limit": "1",
+    })
+    try:
+        with urlopen(Request(
+            f"{url}/rest/v1/{TABLE_NAME}?{query}",
+            headers=_headers(key, "application/json"),
+            method="GET",
+        ), timeout=8) as response:
+            rows = json.loads(response.read().decode("utf-8"))
+    except HTTPError as exc:
+        raise _safe_http_error(exc, "round publisher lookup") from exc
+    except (TimeoutError, URLError, OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise ChallengeRoundStoreError(f"Supabase round publisher lookup failed ({type(exc).__name__})") from exc
+    if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+        raise ChallengeRoundStoreError("Supabase returned invalid round publisher metadata")
+    if not rows:
+        return None
+    publisher = rows[0].get("published_by")
+    return str(publisher) if publisher else None
+
+
 def _rpc(name: str, payload: dict[str, Any]) -> dict[str, Any]:
     url, key = _configuration()
     try:

@@ -105,6 +105,19 @@ class SupabaseChallengeRoundTests(unittest.TestCase):
 
         self.assertEqual(result, {"updated": False, "reason": "not_publisher"})
 
+    def test_round_publisher_lookup_is_scoped_to_round_and_course(self):
+        round_id = str(uuid4())
+        with patch.object(rounds, "urlopen", return_value=FakeResponse(
+            json.dumps([{"published_by": "huggingface:creator-1"}]).encode("utf-8")
+        )) as send:
+            publisher = rounds.get_challenge_round_publisher(round_id, "course-7")
+
+        request = send.call_args.args[0]
+        self.assertEqual(publisher, "huggingface:creator-1")
+        self.assertIn("select=published_by", request.full_url)
+        self.assertIn(f"round_id=eq.{round_id}", request.full_url)
+        self.assertIn("course_id=eq.course-7", request.full_url)
+
     def test_load_fetches_metadata_then_private_bundle(self):
         round_id = str(uuid4())
         row = [{

@@ -66,6 +66,7 @@ from backend.submission_records import build_submission_record, expected_fixed_c
 from supabase_challenge_rounds import (
     ChallengeRoundStoreError,
     admit_challenge_round,
+    get_challenge_round_publisher,
     save_challenge_round,
     transition_challenge_round,
 )
@@ -1067,6 +1068,7 @@ def publish_challenge_round(
     _verify_origin(request)
     if not session.workspace_path:
         raise HTTPException(status_code=409, detail="Start a challenge before publishing a round")
+    _require_round_creator(session)
     operation_id = str(uuid4())
     _reserve_session_operation(session, operation_id)
     try:
@@ -1134,6 +1136,24 @@ def _transition_round(round_id: str, action: str, session: UserSession) -> dict[
     if persist_round_state:
         _persist_challenge_progress(session)
     return {"round_id": round_id, "status": result["status"]}
+
+
+def _require_round_creator(session: UserSession) -> None:
+    if not session.challenge_round_id:
+        return
+    actor = f"{session.identity.get('provider', '')}:{session.identity.get('user_id', '')}"
+    try:
+        publisher = get_challenge_round_publisher(session.challenge_round_id, _course_id())
+    except ChallengeRoundStoreError as exc:
+        logger.warning("Challenge round ownership lookup failed: %s", type(exc).__name__)
+        raise HTTPException(status_code=503, detail="Challenge creator could not be verified") from exc
+    if not publisher:
+        raise HTTPException(status_code=404, detail="Challenge round creator was not found")
+    if publisher != actor:
+        raise HTTPException(
+            status_code=403,
+            detail="Only the instructor who created this challenge can view its solution or publish it",
+        )
 
 
 @app.post("/api/challenge-rounds/{round_id}/open")
@@ -1565,6 +1585,7 @@ def reset_challenge(request: Request, session: UserSession = Depends(require_ses
 
 @app.get("/api/challenge/dev-diagnosis")
 def get_dev_diagnosis(session: UserSession = Depends(require_instructor)) -> dict[str, Any]:
+    _require_round_creator(session)
     workspace = _workspace(session)
     target_path = workspace.target_file
     received_code = workspace.sabotaged_files.get(target_path) or workspace.sabotaged_code
