@@ -98,6 +98,7 @@ def get_instructor_dashboard(
     rounds = _get_rows(url, key, "challenge_rounds", {
         "select": "round_id,repo_url,target_file,status,created_at,opened_at,closed_at,quota_units_per_student",
         "course_id": f"eq.{_course_id(course_id)}",
+        "published_by": f"eq.{provider}:{user_id}",
         "order": "created_at.desc,round_id.desc",
         "limit": str(limit),
     })

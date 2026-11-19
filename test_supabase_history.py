@@ -61,7 +61,7 @@ class SupabaseHistoryTests(unittest.TestCase):
         responses = [
             FakeResponse(json.dumps([{
                 "round_id": round_id, "repo_url": "https://github.com/acme/demo",
-                "target_file": "main.py", "status": "open",
+                "target_file": "main.py", "status": "open", "published_by": "huggingface:teacher-1",
             }]).encode()),
             FakeResponse(json.dumps([{
                 "round_id": round_id, "auth_provider": "google", "provider_user_id": "student-1",
@@ -82,7 +82,7 @@ class SupabaseHistoryTests(unittest.TestCase):
         self.assertEqual(result["rounds"][0]["participants"][0]["latest_score"], 88)
         round_query = parse_qs(urlsplit(send.call_args_list[0].args[0].full_url).query)
         self.assertEqual(round_query["course_id"], ["eq.course-7"])
-        self.assertNotIn("published_by", round_query)
+        self.assertEqual(round_query["published_by"], ["eq.huggingface:teacher-1"])
         for call in send.call_args_list[1:]:
             query = parse_qs(urlsplit(call.args[0].full_url).query)
             self.assertEqual(query["course_id"], ["eq.course-7"])

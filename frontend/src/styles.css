@@ -123,6 +123,9 @@ button:disabled { cursor: not-allowed; opacity: .58; }
 .managed-round-heading > div { display: grid; gap: 5px; }
 .managed-round-heading strong { font-size: 13px; }
 .managed-round-heading > div span, .managed-round > small { color: var(--muted); font-size: 11px; line-height: 1.5; }
+.managed-round-share { display: flex; align-items: center; gap: 9px; color: var(--muted); font-size: 11px; }
+.managed-round-share code { overflow-wrap: anywhere; border: 1px solid var(--line); border-radius: 5px; padding: 6px 8px; color: var(--ink); background: #f7f9fa; font: 11px 'IBM Plex Mono', monospace; }
+.managed-round-share .icon-button { flex: 0 0 auto; border-color: var(--line); background: #fff; }
 .round-status-prepared { color: #825a20; background: #f5efdf; }
 .round-status-open { color: #285d49; background: #e6f2e9; }
 .round-status-closed { color: #755051; background: #f3e9e9; }

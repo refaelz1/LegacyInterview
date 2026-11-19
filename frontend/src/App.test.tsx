@@ -246,6 +246,8 @@ describe("React challenge experience", () => {
     expect(screen.getByRole("button", { name: "Managed rounds" }).getAttribute("aria-expanded")).toBe("true");
     await user.click(screen.getByRole("button", { name: "Refresh requests" }));
     expect(await screen.findByText("Learner")).toBeTruthy();
+    expect(screen.getByText("round-prepared", { exact: true })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Copy share code" })).toBeTruthy();
     await user.click(screen.getByRole("button", { name: "Open round" }));
     expect(mocks.openRound).toHaveBeenCalledWith("round-prepared");
     expect(await screen.findByText("New instructor")).toBeTruthy();

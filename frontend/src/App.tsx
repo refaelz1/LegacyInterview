@@ -75,6 +75,7 @@ function App() {
   const [instructorDashboard, setInstructorDashboard] = useState<InstructorDashboard | null>(null);
   const [managedRoundsOpen, setManagedRoundsOpen] = useState(false);
   const [dashboardLoading, setDashboardLoading] = useState(false);
+  const [copiedManagedRoundId, setCopiedManagedRoundId] = useState<string | null>(null);
   const [courseAccess, setCourseAccess] = useState<CourseAccessStatus | null>(null);
   const [courseAccessRequests, setCourseAccessRequests] = useState<CourseAccessRequest[]>([]);
   const [courseAccessLoading, setCourseAccessLoading] = useState(false);
@@ -936,6 +937,26 @@ function App() {
                             <span className={`history-status round-status-${round.status}`}>{round.status}</span>
                           </div>
                           <small>{round.participants.length} participants · {round.quota_units_per_student ?? 0} LLM units each</small>
+                          <div className="managed-round-share">
+                            <span>Share code</span>
+                            <code>{round.round_id}</code>
+                            <button
+                              type="button"
+                              className="icon-button"
+                              aria-label={copiedManagedRoundId === round.round_id ? "Share code copied" : "Copy share code"}
+                              title="Copy share code"
+                              onClick={async () => {
+                                try {
+                                  await navigator.clipboard.writeText(round.round_id);
+                                  setCopiedManagedRoundId(round.round_id);
+                                } catch {
+                                  setError("Clipboard access is unavailable. Select and copy the share code.");
+                                }
+                              }}
+                            >
+                              <Copy size={15} />
+                            </button>
+                          </div>
                           {round.participants.map((participant, index) => (
                             <div className="participant-row" key={`${participant.student_name}-${index}`}>
                               <span>{participant.student_name || "Student"}</span>
