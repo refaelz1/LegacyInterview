@@ -1883,6 +1883,26 @@ def _write_score_review_sidecar(path: Path, review: dict[str, Any]) -> None:
                 os.unlink(temporary_path)
 
 
+def _apply_llm_grade(record: dict[str, Any], result: dict[str, Any], review: dict[str, Any]) -> None:
+    llm_score = max(0, min(100, int(review["score"])))
+    explanation = str(review.get("explanation", ""))[:12000]
+    total_score = max(
+        0,
+        llm_score - int(result.get("hint_penalty", 0)) - int(result.get("scope_penalty", 0)),
+    )
+    result.update({
+        "llm_score": llm_score,
+        "llm_explanation": explanation,
+        "total_score": total_score,
+    })
+    record_scoring = record.setdefault("scoring", {})
+    record_scoring.update({
+        "llm_score": llm_score,
+        "llm_explanation": explanation,
+        "total_score": total_score,
+    })
+
+
 def _run_score_review_job(
     job_id: str,
     session_id: str,
@@ -1918,11 +1938,18 @@ def _run_score_review_job(
                 raise LLMQuotaStoreError("Could not persist the score review")
         else:
             _write_score_review_sidecar(review_path, review)
+        _apply_llm_grade(record, record.get("scoring", {}), result)
+        record["scoring"]["llm_review_status"] = "completed"
+        _update_record(record_path, {"scoring": record["scoring"]})
+        upload_submission_to_supabase(record)
+        review["total_score"] = record["scoring"]["total_score"]
         with session.thread_lock:
             if session.last_submission_id == submission_id and session.last_submission_result is not None:
                 session.last_submission_result.update({
+                    "score": review["total_score"],
                     "llm_score": review["llm_score"],
                     "explanation": review["explanation"],
+                    "llm_explanation": review["explanation"],
                     "llm_review_status": "completed",
                 })
         job.result = review
@@ -2013,6 +2040,78 @@ def _run_submission_job(
             "error": supabase_error,
         }
         _update_record(local_path, {"cloud": record["cloud"]})
+        review_status = "not_requested"
+        if captured_api_key and result.get("bug_function_names") and not result.get("touched_bug_function"):
+            _apply_llm_grade(record, result, {
+                "score": 0,
+                "explanation": "No injected bug function was changed, so the submission receives no credit.",
+            })
+            review_status = "not_applicable"
+        elif captured_api_key:
+            review_claimed = False
+            if session.challenge_round_id:
+                if not supabase_ok:
+                    review_status = "quota_unavailable"
+                else:
+                    try:
+                        claim = claim_submission_score_review(
+                            record["submission_id"], dict(session.identity), str(uuid4())
+                        )
+                    except LLMQuotaStoreError as exc:
+                        logger.warning("Automatic score quota claim failed: %s", type(exc).__name__)
+                        review_status = "quota_unavailable"
+                    else:
+                        if claim.get("claimed"):
+                            review_claimed = True
+                        elif claim.get("reason") == "quota_exhausted":
+                            review_status = "quota_exhausted"
+                        else:
+                            review_status = "quota_unavailable"
+
+            if not session.challenge_round_id or review_claimed:
+                try:
+                    with llm_api_key_context(captured_api_key):
+                        review = review_submission_record(record)
+                    if review.get("score") is None:
+                        raise RuntimeError("llm_grading_unavailable")
+                    if review_claimed:
+                        completed = complete_submission_score_review(
+                            record["submission_id"], dict(session.identity),
+                            int(review["score"]), str(review.get("explanation", "")),
+                        )
+                        if not completed.get("completed"):
+                            raise LLMQuotaStoreError("Could not persist automatic LLM grade")
+                    _apply_llm_grade(record, result, review)
+                    review_status = "completed"
+                except Exception as exc:
+                    logger.warning("Automatic LLM grade failed: %s", type(exc).__name__)
+                    if review_claimed:
+                        try:
+                            fail_submission_score_review(
+                                record["submission_id"], dict(session.identity), type(exc).__name__
+                            )
+                        except LLMQuotaStoreError as store_exc:
+                            logger.warning("Automatic score failure state could not be saved: %s", type(store_exc).__name__)
+                    review_status = "failed"
+
+        record["scoring"]["llm_review_status"] = review_status
+        if review_status == "not_requested":
+            result["llm_explanation"] = "No model key was available; the score is based on test results."
+        elif review_status == "quota_exhausted":
+            result["llm_explanation"] = "LLM grading was skipped because the round usage limit is exhausted; the deterministic score is shown."
+        elif review_status == "quota_unavailable":
+            result["llm_explanation"] = "LLM grading could not start because round usage could not be verified; the deterministic score is shown."
+        elif review_status == "failed":
+            result["llm_explanation"] = "LLM grading failed; the deterministic score is shown."
+        record["scoring"]["llm_explanation"] = result["llm_explanation"]
+        _update_record(local_path, {"scoring": record["scoring"]})
+        if supabase_ok:
+            updated_ok, updated_error = upload_submission_to_supabase(record)
+            if not updated_ok:
+                supabase_ok = False
+                supabase_error = updated_error
+                record["cloud"]["supabase"] = {"status": "failed", "error": updated_error}
+                _update_record(local_path, {"cloud": record["cloud"]})
         expected_diff = _focused_expected_diff(workspace, submitted_code)
         with session.thread_lock:
             session.submission_count = attempt
@@ -2022,7 +2121,7 @@ def _run_submission_job(
             "score": result["total_score"],
             "test_score": result.get("test_score", result["total_score"]),
             "llm_score": result["llm_score"],
-            "llm_review_status": "not_requested",
+            "llm_review_status": review_status,
             "hint_penalty": result["hint_penalty"],
             "scope_penalty": result.get("scope_penalty", 0),
             "unrelated_functions": result.get("unrelated_functions", []),
@@ -2037,6 +2136,7 @@ def _run_submission_job(
             "tests": [test for test in result["per_test_after"] if test["num"] <= result["public_total"]],
             "public_output": result["public_output"],
             "explanation": result["llm_explanation"],
+            "llm_explanation": result["llm_explanation"],
             "submission_outcome": record["scoring"]["submission_outcome"],
             "expected_diff": expected_diff,
             "supabase_saved": supabase_ok,
@@ -2098,11 +2198,18 @@ def request_submission_score_review(
                 "llm_score": 0,
                 "explanation": "No injected bug function was changed, so no LLM review is needed.",
             }
+            _apply_llm_grade(record, record.get("scoring", {}), result)
+            record["scoring"]["llm_review_status"] = result["status"]
+            result["total_score"] = record["scoring"]["total_score"]
+            _update_record(record_path, {"scoring": record["scoring"]})
+            upload_submission_to_supabase(record)
             with session.thread_lock:
                 if session.last_submission_result is not None:
                     session.last_submission_result.update({
+                        "score": result["total_score"],
                         "llm_score": result["llm_score"],
                         "explanation": result["explanation"],
+                        "llm_explanation": result["explanation"],
                         "llm_review_status": result["status"],
                     })
             _clear_active_job(session, job_id)
@@ -2123,11 +2230,21 @@ def request_submission_score_review(
                         "llm_score": claim.get("llm_score"),
                         "explanation": claim.get("explanation", ""),
                     }
+                    _apply_llm_grade(record, record.get("scoring", {}), {
+                        "score": result["llm_score"],
+                        "explanation": result["explanation"],
+                    })
+                    record["scoring"]["llm_review_status"] = "completed"
+                    result["total_score"] = record["scoring"]["total_score"]
+                    _update_record(record_path, {"scoring": record["scoring"]})
+                    upload_submission_to_supabase(record)
                     with session.thread_lock:
                         if session.last_submission_result is not None:
                             session.last_submission_result.update({
+                                "score": result["total_score"],
                                 "llm_score": result["llm_score"],
                                 "explanation": result["explanation"],
+                                "llm_explanation": result["explanation"],
                                 "llm_review_status": "completed",
                             })
                     _clear_active_job(session, job_id)

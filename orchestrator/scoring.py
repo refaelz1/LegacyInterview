@@ -2,14 +2,15 @@
 Scoring Engine for the Legacy Code Challenge.
 
 Score breakdown:
-    - Test score   : 0–100 pts, determined only by public and secret test results
-    - LLM review   : separate advisory assessment; it does not change the official score
-        - Hint penalty : cumulative deduction per hint used (−2, −6, −12, −20, −30 max)
-        - Scope penalty: 2 points per unrelated function changed/added, capped at 6
-        - Total        : max(0, test_score − hint penalty − scope penalty)
+    - Test score   : deterministic pass ratio from public and secret tests
+    - LLM grade    : official 0–100 base score when a model key and quota are available
+    - Hint penalty : cumulative deduction per hint used (−2, −6, −12, −20, −30 max)
+    - Scope penalty: 2 points per unrelated function changed/added, capped at 6
+    - Total        : max(0, LLM grade or test score − hint penalty − scope penalty)
 """
 
 import ast
+import difflib
 import json
 import os
 import re
@@ -655,7 +656,10 @@ Evaluate the submission on these criteria:
 - Correctness  (0–50 pts): Do the tests pass after the fix? Is ALL the logic correct?
   Deduct heavily if the student left any bug unfixed (marked "NOT FIXED").
 - Minimality   (0–30 pts): Did the student change only what was necessary?
-  A fix that changes exactly the right token(s) scores 30. Extra rewrites lose points.
+    Inspect the complete patch line by line. Penalize unrelated added or modified code,
+    including code added inside a function that also contains the fix. Functions listed under
+    the separate deterministic scope penalty are already deducted after this LLM score; do not
+    penalize those same functions twice. Extra rewrites lose points.
 - Quality      (0–20 pts): Does the fix match the expected solution in intent and style?
   A fix that perfectly matches the expected approach scores 20.
 
@@ -676,6 +680,9 @@ def llm_score_submission(
     test_output: str,
     per_test_before: list[dict] | None = None,
     per_test_after: list[dict] | None = None,
+    submission_diff: str = "",
+    unrelated_functions: list[str] | None = None,
+    scope_penalty: int = 0,
     fallback_to_tests: bool = True,
 ) -> dict:
     """
@@ -718,7 +725,17 @@ def llm_score_submission(
             rows.append(f"  Test {n:2d}: before={b:<5}  after={a}{change}")
         per_test_section = "\n\n## Per-Test Breakdown\n```\n" + "\n".join(rows) + "\n```"
 
+    patch_section = (
+        "## Complete Student Patch\n```diff\n" + submission_diff[:8000] + "\n```\n\n"
+        if submission_diff else ""
+    )
+    scope_section = (
+        f"## Separate deterministic scope penalty\n- Deduction: {scope_penalty} points\n"
+        f"- Functions already covered by that deduction: {', '.join(unrelated_functions or []) or 'none'}\n\n"
+    )
     human_text = (
+        f"{scope_section}"
+        f"{patch_section}"
         f"## Changed Functions\n\n{funcs_text}\n\n"
         f"## Test Results\n"
         f"- Before student's fix: {test_before_passed}/{test_before_total} tests passed\n"
@@ -812,8 +829,8 @@ def evaluate_submission(
     """
     Full evaluation of a student submission.
 
-    Runs public and secret tests for the official score, then requests a separate
-    advisory LLM review of the fix quality.
+    Runs public and secret tests, then optionally obtains the LLM grade used as the
+    official score base. Keyless submissions can use the deterministic test score.
 
     Returns a dict with all score components and diagnostic fields:
         test_score        : int  (0-100, deterministic pass ratio)
@@ -888,6 +905,10 @@ def evaluate_submission(
         MAX_UNRELATED_FUNCTION_PENALTY,
         len(unrelated_functions) * UNRELATED_FUNCTION_PENALTY,
     )
+    submission_diff = "\n".join(difflib.unified_diff(
+        ref_code.splitlines(), student_code.splitlines(),
+        fromfile="received", tofile="student", lineterm="",
+    ))
 
     # Collect per-test results for the "after" state (offset secret test numbers)
     offset = public_result["total"]
@@ -921,12 +942,16 @@ def evaluate_submission(
             test_output=combined_output,
             per_test_before=per_test_before,
             per_test_after=per_test_after,
+            submission_diff=submission_diff,
+            unrelated_functions=unrelated_functions,
+            scope_penalty=scope_penalty,
         )
 
     hint_deduction = hint_penalty(hints_used)
     test_score = round((combined_passed / combined_total) * 100) if combined_total > 0 else 0
     total_penalty = hint_deduction + scope_penalty
-    total = max(0, test_score - total_penalty)
+    grade_score = llm_result["score"] if include_llm_review and llm_result["score"] is not None else test_score
+    total = max(0, grade_score - total_penalty)
     correct_loc = check_fix_location(original_code, student_code, bug_func_name)
 
     return {
@@ -1015,5 +1040,8 @@ def review_submission_record(record: dict) -> dict:
         test_output=str(tests.get("test_output", "")),
         per_test_before=tests.get("per_test_before", []),
         per_test_after=tests.get("per_test_after", []),
+        submission_diff=str(submission.get("student_diff", "")),
+        unrelated_functions=list((record.get("scoring") or {}).get("unrelated_functions", [])),
+        scope_penalty=int((record.get("scoring") or {}).get("scope_penalty", 0)),
         fallback_to_tests=False,
     )

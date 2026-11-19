@@ -1263,7 +1263,8 @@ class BackendApiTests(unittest.TestCase):
 
             self.assertEqual(response.status_code, 200)
             self.assertEqual(response.json()["llm_score"], 91)
-            self.assertEqual(session.last_submission_result["score"], 75)
+            self.assertEqual(response.json()["total_score"], 91)
+            self.assertEqual(session.last_submission_result["score"], 91)
             self.assertEqual(session.last_submission_result["llm_review_status"], "completed")
             claim.assert_called_once()
             review.assert_not_called()
@@ -1722,7 +1723,8 @@ class BackendApiTests(unittest.TestCase):
                 "public_tests": [],
                 "secret_tests": [],
             }), encoding="utf-8")
-            self.add_session(workspace_path=str(workspace))
+            session = self.add_session(workspace_path=str(workspace))
+            session.challenge_round_id = str(uuid4())
             evaluation = {
                 "llm_score": 88,
                 "llm_explanation": "The returned value is fixed.",
@@ -1752,6 +1754,14 @@ class BackendApiTests(unittest.TestCase):
             with patch.dict(os.environ, {"GOOGLE_SHEET_ID": ""}), patch.object(
                 api, "evaluate_submission", return_value=evaluation
             ), patch.object(api, "upload_submission_to_supabase", return_value=(True, "")) as upload, patch.object(
+                api, "review_submission_record", return_value={
+                    "score": 88, "explanation": "The fix is correct and focused.",
+                }
+            ) as review, patch.object(
+                api, "claim_submission_score_review", return_value={"claimed": True}
+            ) as claim, patch.object(
+                api, "complete_submission_score_review", return_value={"completed": True}
+            ) as complete, patch.object(
                 api, "expected_fixed_code", return_value="def result(): return 1\n"
             ):
                 api.app.state.executor = self.ImmediateExecutor()
@@ -1765,8 +1775,13 @@ class BackendApiTests(unittest.TestCase):
 
             self.assertEqual(job["status"], "completed")
             body = job["result"]
-            self.assertEqual(body["score"], 100)
+            self.assertEqual(body["score"], 88)
             self.assertEqual(body["test_score"], 100)
+            self.assertEqual(body["llm_score"], 88)
+            self.assertEqual(body["llm_review_status"], "completed")
+            self.assertEqual(review.call_count, 1)
+            claim.assert_called_once()
+            complete.assert_called_once()
             self.assertTrue(body["supabase_saved"])
             self.assertEqual(body["tests"], [{"num": 1, "status": "PASS"}])
             self.assertNotIn("secret_output", body)
@@ -1774,7 +1789,7 @@ class BackendApiTests(unittest.TestCase):
             self.assertIn("+def result(): return 1", body["expected_diff"])
             upload_record = upload.call_args.args[0]
             self.assertEqual(upload_record["student"]["provider_user_id"], "test-user")
-            self.assertEqual(upload_record["scoring"]["total_score"], 100)
+            self.assertEqual(upload_record["scoring"]["total_score"], 88)
             self.assertEqual(upload_record["submission"]["self_assessment"], {"confidence": 4, "known_limitations": "None known."})
             self.assertTrue(upload_record["submission"]["submitted_at"])
             saved_records = list((workspace / "submissions").glob("*.json"))
@@ -1840,11 +1855,13 @@ class BackendApiTests(unittest.TestCase):
                 "bug_function_names": ["result"], "touched_bug_function": True,
                 "correct_location": True,
             }
-            with patch.dict(os.environ, {"GOOGLE_SHEET_ID": ""}), patch.object(
+            with patch.dict(os.environ, {
+                "GOOGLE_SHEET_ID": "", "OPENAI_API_KEY": "", "GROQ_API_KEY": "",
+            }), patch.object(
                 api, "evaluate_submission", return_value=evaluation
             ) as evaluate, patch.object(api, "upload_submission_to_supabase", return_value=(False, "offline")), patch.object(
                 api, "expected_fixed_code", return_value="def result(): return 1\n"
-            ):
+            ), patch.object(api, "review_submission_record") as review:
                 api.app.state.executor = self.ImmediateExecutor()
                 response = self.client.post("/api/challenge/submit", json={
                     "file_path": "main.py", "code": "def result(): return 1\n",
@@ -1859,6 +1876,7 @@ class BackendApiTests(unittest.TestCase):
             self.assertEqual(job["result"]["llm_review_status"], "not_requested")
             self.assertFalse(job["result"]["supabase_saved"])
             self.assertIs(evaluate.call_args.kwargs["include_llm_review"], False)
+            review.assert_not_called()
 
     def test_score_review_quota_exhaustion_never_calls_advisory_model(self):
         with tempfile.TemporaryDirectory() as root, patch.object(repo_cloner, "WORKSPACES_DIR", root):

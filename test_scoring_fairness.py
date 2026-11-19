@@ -16,7 +16,7 @@ def _test_result(passed: int, total: int) -> dict:
     }
 
 
-def test_all_passing_bug_fix_gets_full_test_grade_independent_of_llm():
+def test_llm_grade_is_the_official_score_when_all_tests_pass():
     original = "def result():\n    return 1\n"
     student = "def result():\n    return 2\n"
     with patch.object(scoring, "run_tests", return_value=_test_result(1, 1)), patch.object(
@@ -37,10 +37,10 @@ def test_all_passing_bug_fix_gets_full_test_grade_independent_of_llm():
     assert result["all_passed"] is True
     assert result["test_score"] == 100
     assert result["llm_score"] == 80
-    assert result["total_score"] == 100
+    assert result["total_score"] == 80
 
 
-def test_partial_test_grade_is_deterministic_and_llm_is_advisory():
+def test_llm_grade_is_the_official_score_when_some_tests_fail():
     original = "def result():\n    return 1\n"
     student = "def result():\n    return 2\n"
     with patch.object(scoring, "run_tests", return_value=_test_result(1, 2)), patch.object(
@@ -61,7 +61,73 @@ def test_partial_test_grade_is_deterministic_and_llm_is_advisory():
     assert result["all_passed"] is False
     assert result["test_score"] == 67
     assert result["llm_score"] == 25
-    assert result["total_score"] == 67
+    assert result["total_score"] == 25
+
+
+def test_full_patch_is_sent_to_llm_for_line_level_minimality_review():
+    buggy = "def result():\n    return 0\n"
+    student = "def result():\n    print('unrelated')\n    return 1\n"
+    with patch.object(scoring, "run_tests", return_value=_test_result(1, 1)), patch.object(
+        scoring, "run_secret_tests", return_value=_test_result(1, 1)
+    ), patch.object(scoring, "llm_score_submission", return_value={
+        "score": 72,
+        "explanation": "The fix works, but the added print is unrelated.",
+    }) as llm_review:
+        result = scoring.evaluate_submission(
+            workspace_path="unused",
+            student_code=student,
+            original_code="def result():\n    return 1\n",
+            sabotaged_code=buggy,
+            target_file="main.py",
+            bug_func_name="result",
+            bug_func_names=["result"],
+            hints_used=0,
+        )
+
+    assert "print('unrelated')" in llm_review.call_args.kwargs["submission_diff"]
+    assert result["scope_penalty"] == 0
+    assert result["total_score"] == 72
+
+
+def test_untouched_bug_function_gets_zero_without_llm_call():
+    buggy = "def result():\n    return 0\n"
+    with patch.object(scoring, "run_tests", return_value=_test_result(0, 1)), patch.object(
+        scoring, "run_secret_tests", return_value=_test_result(0, 1)
+    ), patch.object(scoring, "llm_score_submission") as llm_review:
+        result = scoring.evaluate_submission(
+            workspace_path="unused",
+            student_code=buggy,
+            original_code="def result():\n    return 1\n",
+            sabotaged_code=buggy,
+            bug_func_name="result",
+            bug_func_names=["result"],
+            hints_used=0,
+        )
+
+    llm_review.assert_not_called()
+    assert result["llm_score"] == 0
+    assert result["total_score"] == 0
+
+
+def test_llm_prompt_separates_full_diff_minimality_from_scope_penalty():
+    with patch.object(scoring, "get_llm") as get_llm:
+        get_llm.return_value.invoke.return_value.content = '{"score": 90, "explanation": "Focused fix."}'
+        scoring.llm_score_submission(
+            changed_funcs=[],
+            test_before_passed=0,
+            test_before_total=1,
+            test_after_passed=1,
+            test_after_total=1,
+            test_output="PASS",
+            submission_diff="+print('extra')",
+            unrelated_functions=["debug_dump"],
+            scope_penalty=2,
+        )
+
+    human_text = get_llm.return_value.invoke.call_args.args[0][1].content
+    assert "+print('extra')" in human_text
+    assert "Deduction: 2 points" in human_text
+    assert "debug_dump" in human_text
 
 
 def test_unrelated_function_change_gets_small_capped_deterministic_penalty():

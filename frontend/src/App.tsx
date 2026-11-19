@@ -628,13 +628,14 @@ function App() {
     if (!submission || busy) return;
     setBusy(true);
     setError("");
-    setStatus("Requesting advisory review");
+    setStatus("Requesting LLM grade");
     try {
       let result: ScoreReviewRequest = await api.requestScoreReview(submission.submission_id);
       if (result.job_id) result = await waitForJob<ScoreReviewRequest>(result.job_id, setStatus);
       const reviewStatus = result.status === "queued" ? "processing" : result.status;
       setSubmission((current) => current ? {
         ...current,
+        score: result.total_score ?? current.score,
         llm_score: result.llm_score ?? current.llm_score,
         llm_review_status: reviewStatus,
         llm_explanation: result.explanation ?? current.llm_explanation,
@@ -643,6 +644,7 @@ function App() {
         ...current,
         last_submission_result: {
           ...current.last_submission_result,
+          score: result.total_score ?? current.last_submission_result.score,
           llm_score: result.llm_score ?? current.last_submission_result.llm_score,
           llm_review_status: reviewStatus,
           llm_explanation: result.explanation ?? current.last_submission_result.llm_explanation,
@@ -650,7 +652,7 @@ function App() {
       } : current);
       void api.quota().then(setQuota).catch(() => setQuota(null));
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "Advisory review failed");
+      setError(cause instanceof Error ? cause.message : "LLM grading failed");
       void api.quota().then(setQuota).catch(() => setQuota(null));
     } finally {
       setBusy(false);
@@ -952,15 +954,17 @@ function App() {
             <p className="results-copy">{submission.explanation}</p>
             <div className="score-breakdown">
               <div><span>Test score</span><strong>{submission.test_score}/100</strong></div>
-              <div><span>LLM review (advisory)</span><strong>{submission.llm_score == null ? "Not requested" : `${submission.llm_score}/100`}</strong></div>
+              <div><span>LLM score</span><strong>{submission.llm_score == null ? "Not run" : `${submission.llm_score}/100`}</strong></div>
               <div><span>Hint penalty</span><strong>−{submission.hint_penalty}</strong></div>
               {(submission.scope_penalty ?? 0) > 0 && <div><span>Unrelated code changes{submission.unrelated_functions?.length ? ` · ${submission.unrelated_functions.join(", ")}` : ""}</span><strong>−{submission.scope_penalty}</strong></div>}
             </div>
-                        {submission.llm_review_status === "not_requested" && hasModelAccess && <div className="score-review-action"><button className="button button-secondary" onClick={() => void handleRequestScoreReview()} disabled={busy}><Sparkles size={16} />Request AI review{quota?.enabled ? " · 2 units" : ""}</button>{quota?.enabled && <small>Optional and advisory only. {quota.units_remaining} units remain; this review uses 2.</small>}</div>}
-                        {submission.llm_review_status === "not_requested" && !hasModelAccess && <p className="muted-copy" role="status">AI review is unavailable without a model API key. This score uses deterministic tests only.</p>}
-            {submission.llm_review_status === "processing" && <p className="muted-copy" role="status">An advisory review is already processing.</p>}
-            {submission.llm_review_status === "failed" && <p className="muted-copy" role="status">The advisory review failed after its usage was reserved and cannot be retried.</p>}
-            {submission.llm_review_status === "not_applicable" && <p className="muted-copy">No injected bug function was changed, so no advisory review was needed.</p>}
+                        {submission.llm_review_status === "not_requested" && hasModelAccess && <div className="score-review-action"><button className="button button-secondary" onClick={() => void handleRequestScoreReview()} disabled={busy}><Sparkles size={16} />Request LLM grade{quota?.enabled ? " · 2 units" : ""}</button>{quota?.enabled && <small>This updates the official score and uses 2 units; {quota.units_remaining} remain.</small>}</div>}
+                        {submission.llm_review_status === "not_requested" && !hasModelAccess && <p className="muted-copy" role="status">LLM grading is unavailable without a model API key. The displayed score uses deterministic tests only.</p>}
+            {submission.llm_review_status === "processing" && <p className="muted-copy" role="status">LLM grading is processing.</p>}
+            {submission.llm_review_status === "failed" && <p className="muted-copy" role="status">LLM grading failed. The deterministic score remains; reserved units cannot be recovered.</p>}
+            {submission.llm_review_status === "quota_exhausted" && <p className="muted-copy" role="status">LLM grading was skipped because this round's usage limit is reached. The deterministic score is shown.</p>}
+            {submission.llm_review_status === "quota_unavailable" && <p className="muted-copy" role="status">LLM grading could not start because round usage could not be verified. The deterministic score is shown.</p>}
+            {submission.llm_review_status === "not_applicable" && <p className="muted-copy">No injected bug function was changed, so the LLM grade is zero.</p>}
             {submission.llm_explanation && <p className="review-explanation">{submission.llm_explanation}</p>}
             {submission.storage_warning && <div className="notice notice-warning"><AlertCircle size={16} />{submission.storage_warning}</div>}
           </section>

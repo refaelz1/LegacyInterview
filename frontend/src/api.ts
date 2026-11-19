@@ -76,7 +76,7 @@ export type SubmissionResult = {
   score: number;
   test_score: number;
   llm_score: number | null;
-  llm_review_status?: "not_requested" | "processing" | "completed" | "failed" | "not_applicable";
+  llm_review_status?: "not_requested" | "processing" | "completed" | "failed" | "not_applicable" | "quota_exhausted" | "quota_unavailable";
   llm_explanation?: string;
   hint_penalty: number;
   scope_penalty?: number;
@@ -218,6 +218,7 @@ export type ScoreReviewRequest = {
   kind?: string;
   status: "queued" | "processing" | "completed" | "failed" | "not_applicable";
   llm_score?: number | null;
+  total_score?: number;
   explanation?: string;
   error?: string;
 };

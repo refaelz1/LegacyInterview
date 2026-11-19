@@ -97,7 +97,7 @@ beforeEach(() => {
   mocks.diagnosis.mockResolvedValue({ file_path: "src/demo.py", functions: ["normalize"], bug_description: "The function returns the input unchanged.", diff: "-    return value\n+    return value.strip()" });
   mocks.submit.mockResolvedValue({ job_id: "submission-job", kind: "submission", status: "queued" });
   mocks.requestScoreReview.mockResolvedValue({ job_id: "review-job", kind: "score_review", status: "queued" });
-  mocks.waitForJob.mockResolvedValue({ submission_id: "submission-1", score: 78, test_score: 80, llm_score: null, llm_review_status: "not_requested", hint_penalty: 2, passed: 1, total_tests: 2, public_passed: 1, public_total: 1, secret_passed: 0, secret_total: 1, all_passed: false, tests: [{ num: 1, status: "PASS" }], public_output: "Test 1: PASS", explanation: "A partial fix.", submission_outcome: "partial_fix", expected_diff: "-    return value\n+    return value.strip()", supabase_saved: true, storage_warning: "", submission_count: 1 });
+  mocks.waitForJob.mockResolvedValue({ submission_id: "submission-1", score: 78, test_score: 80, llm_score: 80, llm_review_status: "completed", hint_penalty: 2, passed: 1, total_tests: 2, public_passed: 1, public_total: 1, secret_passed: 0, secret_total: 1, all_passed: false, tests: [{ num: 1, status: "PASS" }], public_output: "Test 1: PASS", explanation: "A partial fix.", submission_outcome: "partial_fix", expected_diff: "-    return value\n+    return value.strip()", supabase_saved: true, storage_warning: "", submission_count: 1 });
 });
 
 afterEach(() => cleanup());
@@ -368,9 +368,8 @@ describe("React challenge experience", () => {
     await user.click(screen.getByRole("button", { name: /submit fix/i }));
     const expectedFix = await screen.findByText("Expected changes");
     expect(screen.getByText("Test score")).toBeTruthy();
-    expect(screen.getByText("LLM review (advisory)")).toBeTruthy();
-    expect(screen.getByText("Not requested")).toBeTruthy();
-    expect(screen.getByText(/9 units remain; this review uses 2/)).toBeTruthy();
+    expect(screen.getByText("LLM score")).toBeTruthy();
+    expect(screen.getAllByText("80/100")).toHaveLength(2);
     expect(screen.getByRole("heading", { name: "Hints used" })).toBeTruthy();
     expect(screen.getByText("Hint details are unavailable for this submission.")).toBeTruthy();
     await user.click(expectedFix);
@@ -382,19 +381,40 @@ describe("React challenge experience", () => {
     });
   }, 10000);
 
-  it("requires a separate explicit opt-in for the two-unit advisory review", async () => {
+  it("applies a later LLM grade to a keyless submission after connecting a key", async () => {
     const user = userEvent.setup();
+    mocks.config.mockResolvedValue({ hf_oauth: true, google_oauth: false, dev_login: false, dev_diagnostics: false, model_key_configured: false, course_mode: false, approved_repositories: [] });
+    mocks.session
+      .mockResolvedValueOnce({ authenticated: true, identity, role: "student", has_model_key: false, workspace_id: "workspace-1" })
+      .mockResolvedValue({ authenticated: true, identity, role: "student", has_model_key: true, workspace_id: "workspace-1" });
+    mocks.saveModelKey.mockResolvedValue({ status: "saved" });
     render(<App />);
-    await user.click(await screen.findByRole("button", { name: /submit fix/i }));
-    await screen.findByText("Not requested");
-    mocks.waitForJob.mockResolvedValueOnce({ status: "completed", llm_score: 91, explanation: "The fix is focused and correct." });
 
-    await user.click(screen.getByRole("button", { name: /request ai review.*2 units/i }));
+    await user.click(await screen.findByRole("button", { name: /continue with limited access/i }));
+    expect(await screen.findByPlaceholderText(/ask about an unexpected result/i)).toBeTruthy();
+    mocks.waitForJob.mockResolvedValueOnce({
+      submission_id: "submission-1", score: 78, test_score: 80, llm_score: null,
+      llm_review_status: "not_requested", hint_penalty: 2, passed: 1, total_tests: 2,
+      public_passed: 1, public_total: 1, secret_passed: 0, secret_total: 1,
+      all_passed: false, tests: [{ num: 1, status: "PASS" }], public_output: "PASS",
+      explanation: "A partial fix.", submission_outcome: "partial_fix", expected_diff: "",
+      supabase_saved: true, storage_warning: "", submission_count: 1,
+    });
+    await user.click(await screen.findByRole("button", { name: /submit fix/i }));
+    expect(await screen.findByText("Not run")).toBeTruthy();
+
+    await user.click(screen.getByRole("button", { name: /connect model key/i }));
+    await user.type(screen.getByLabelText("OpenAI API key"), "valid-key");
+    await user.click(screen.getByRole("button", { name: /validate and connect/i }));
+    expect(mocks.saveModelKey).toHaveBeenCalledWith("valid-key");
+    mocks.waitForJob.mockResolvedValueOnce({ status: "completed", llm_score: 91, total_score: 89, explanation: "The fix is focused and correct." });
+
+    await user.click(await screen.findByRole("button", { name: /request llm grade.*2 units/i }));
 
     expect(mocks.requestScoreReview).toHaveBeenCalledWith("submission-1");
     expect(await screen.findByText("91/100")).toBeTruthy();
     expect(screen.getByText("The fix is focused and correct.")).toBeTruthy();
-    expect(screen.getByText("78", { exact: true })).toBeTruthy();
+    expect(screen.getByText("89", { exact: true })).toBeTruthy();
   }, 10000);
 
   it("sends chat with Enter and inserts a newline with Shift+Enter", async () => {

@@ -37,11 +37,11 @@ in-memory session; backend changes require a planned restart before use.
 
 ## Implementation Verification: 2026-11-17
 
-- Durable quota reservation is wired before chat/hint and optional score-review LLM
-  calls. Deterministic submission tests complete without an LLM key or advisory
-  review. The advisory requires a separate request and costs two units in a round.
-  Instructors set a 0–100 per-student cap when publishing (default 20); it is stored
-  with and frozen for the round.
+- Durable quota reservation is wired before chat/hint and automatic submission-grade
+  LLM calls. Keyed submissions use the LLM grade as the official score and consume two
+  units in a shared round; keyless submissions retain deterministic scoring without
+  consuming quota. Instructors set a 0–100 per-student cap when publishing (default
+  20); it is stored with and frozen for the round.
 - Shared rounds now follow `prepared` -> `open` -> `closed`; publication stores the
   publisher and configured course ID. Admission and quota reservation are designed
   to serialize against close through service-only PostgreSQL RPCs. Re-publishing the
