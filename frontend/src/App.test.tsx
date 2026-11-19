@@ -240,6 +240,10 @@ describe("React challenge experience", () => {
     await user.clear(repositoryInput);
     await user.type(repositoryInput, "https://github.com/acme/unlisted");
     expect((repositoryInput as HTMLInputElement).value).toBe("https://github.com/acme/unlisted");
+    expect(screen.getByRole("button", { name: "Managed rounds" }).getAttribute("aria-expanded")).toBe("false");
+    expect(screen.queryByText("Learner")).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Managed rounds" }));
+    expect(screen.getByRole("button", { name: "Managed rounds" }).getAttribute("aria-expanded")).toBe("true");
     await user.click(screen.getByRole("button", { name: "Refresh requests" }));
     expect(await screen.findByText("Learner")).toBeTruthy();
     await user.click(screen.getByRole("button", { name: "Open round" }));

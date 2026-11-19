@@ -112,6 +112,10 @@ button:disabled { cursor: not-allowed; opacity: .58; }
 .history-entry > .button { justify-self: start; }
 .instructor-dashboard { display: grid; gap: 12px; margin: 0 0 28px; border-top: 1px solid var(--line); padding-top: 20px; }
 .instructor-dashboard h2 { margin: 0; font-size: 17px; }
+.managed-round-title { display: flex; }
+.managed-round-toggle { display: inline-flex; align-items: center; gap: 8px; border: 0; padding: 2px 0; color: var(--ink); background: transparent; font: inherit; text-align: left; }
+.managed-round-toggle svg { color: var(--muted); transition: transform .16s ease; }
+.managed-round-toggle.is-open svg { transform: rotate(180deg); }
 .instructor-dashboard > p { margin: 0; color: var(--muted); font-size: 13px; }
 .managed-round-list { display: grid; }
 .managed-round { display: grid; gap: 12px; border-top: 1px solid var(--line); padding: 16px 0; }
