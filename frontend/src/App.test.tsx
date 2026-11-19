@@ -23,6 +23,7 @@ const mocks = vi.hoisted(() => ({
   reviewCourseAccessRequest: vi.fn(),
   openRound: vi.fn(),
   closeRound: vi.fn(),
+  updateRoundSettings: vi.fn(),
   publicTests: vi.fn(),
   readFile: vi.fn(),
   saveFile: vi.fn(),
@@ -91,6 +92,7 @@ beforeEach(() => {
   mocks.reviewCourseAccessRequest.mockResolvedValue({ reviewed: true, status: "approved" });
   mocks.openRound.mockResolvedValue({ round_id: "round-prepared", status: "open" });
   mocks.closeRound.mockResolvedValue({ round_id: "round-open", status: "closed" });
+  mocks.updateRoundSettings.mockResolvedValue({ round_id: "round-prepared", timer_minutes: 0, chat_messages_per_student: 5, quota_units_per_student: 20, status: "prepared" });
   mocks.publicTests.mockResolvedValue({ file_path: "src/demo.py", functions: ["normalize"], total: 1, source: "# Test 1: normalize(*('value',))\n# Expected: 'value'" });
   mocks.runTests.mockResolvedValue({ passed: 1, total: 2, score: 40, output: "Test 1: PASS", all_passed: false, per_test: [{ num: 1, status: "PASS" }, { num: 2, status: "FAIL" }] });
   mocks.diff.mockResolvedValue({ diff: "-value = 0\n+value = 2", has_changes: true });
@@ -219,6 +221,7 @@ describe("React challenge experience", () => {
     await user.type(screen.getByPlaceholderText("Paste round code"), "round-123");
     await user.click(screen.getByRole("button", { name: /join round/i }));
     expect(await screen.findByRole("heading", { name: "src/demo.py" })).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: "Open AI chat" }));
     expect((screen.getByPlaceholderText(/ask about an unexpected result/i) as HTMLTextAreaElement).disabled).toBe(true);
     expect(screen.getByText("AI chat and hints are unavailable without a model API key.")).toBeTruthy();
   });
@@ -262,7 +265,7 @@ describe("React challenge experience", () => {
     const user = userEvent.setup();
     mocks.config.mockResolvedValue({ hf_oauth: false, google_oauth: true, dev_login: false, dev_diagnostics: false, model_key_configured: true, course_mode: true, approved_repositories: ["https://github.com/acme/approved"] });
     mocks.session.mockResolvedValue({ authenticated: true, identity, role: "instructor", is_course_admin: true, has_model_key: true, workspace_id: null });
-    mocks.instructorDashboard.mockResolvedValue({ rounds: [{ round_id: "round-prepared", repo_url: "https://github.com/acme/approved", target_file: "src/demo.py", status: "prepared", created_at: null, opened_at: null, closed_at: null, quota_units_per_student: 20, participants: [{ student_name: "Learner", status: "in_progress", last_activity: null, hints_used: 1, submission_count: 0, reflection_saved: false, latest_score: null, passed_tests: null, total_tests: null, submission_outcome: null }] }] });
+    mocks.instructorDashboard.mockResolvedValue({ rounds: [{ round_id: "round-prepared", repo_url: "https://github.com/acme/approved", target_file: "src/demo.py", status: "prepared", created_at: null, opened_at: null, closed_at: null, timer_minutes: 30, chat_messages_per_student: 20, quota_units_per_student: 20, participants: [{ student_name: "Learner", status: "in_progress", last_activity: null, hints_used: 1, submission_count: 0, reflection_saved: false, latest_score: null, passed_tests: null, total_tests: null, submission_outcome: null }] }] });
     mocks.courseAccess.mockResolvedValue({ role: "instructor", is_course_admin: true, request: null });
     mocks.courseAccessRequests.mockResolvedValue({ requests: [{ request_id: "request-1", auth_provider: "google", provider_user_id: "student-1", display_name: "New instructor", reason: "I teach this course", requested_at: "2026-01-01T10:00:00Z" }] });
     render(<App />);
@@ -280,6 +283,18 @@ describe("React challenge experience", () => {
     expect(await screen.findByText("Learner")).toBeTruthy();
     expect(screen.getByText("round-prepared", { exact: true })).toBeTruthy();
     expect(screen.getByRole("button", { name: "Copy share code" })).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: "Edit settings" }));
+    const chatLimit = screen.getByRole("spinbutton", { name: "Chat messages per student" });
+    await user.clear(chatLimit);
+    await user.type(chatLimit, "5");
+    await user.click(screen.getByRole("switch", { name: "round-prepared timed challenge" }));
+    await user.click(screen.getByRole("button", { name: "Save settings" }));
+    await waitFor(() => expect(mocks.updateRoundSettings).toHaveBeenCalledWith("round-prepared", {
+      time_limit_enabled: false,
+      timer_minutes: 30,
+      chat_messages_per_student: 5,
+      quota_units_per_student: 20,
+    }));
     await user.click(screen.getByRole("button", { name: "Open round" }));
     expect(mocks.openRound).toHaveBeenCalledWith("round-prepared");
     expect(await screen.findByText("New instructor")).toBeTruthy();
@@ -399,6 +414,7 @@ describe("React challenge experience", () => {
     expect(await screen.findByText(/\+value = 2/)).toBeTruthy();
     expect(mocks.diff).toHaveBeenCalledWith("src/demo.py", challenge.code);
 
+    await user.click(screen.getByRole("button", { name: "Open AI chat" }));
     await user.type(screen.getByPlaceholderText(/ask about an unexpected result/i), "Why does it fail?");
     await user.click(screen.getByRole("button", { name: /send question/i }));
     expect(await screen.findByText("Check the return branch.")).toBeTruthy();
@@ -430,6 +446,7 @@ describe("React challenge experience", () => {
     render(<App />);
 
     await user.click(await screen.findByRole("button", { name: /continue with limited access/i }));
+    await user.click(await screen.findByRole("button", { name: "Open AI chat" }));
     expect(await screen.findByPlaceholderText(/ask about an unexpected result/i)).toBeTruthy();
     mocks.waitForJob.mockResolvedValueOnce({
       submission_id: "submission-1", score: 78, test_score: 80, llm_score: null,
@@ -460,6 +477,7 @@ describe("React challenge experience", () => {
     const user = userEvent.setup();
     render(<App />);
 
+    await user.click(await screen.findByRole("button", { name: "Open AI chat" }));
     const input = await screen.findByPlaceholderText(/ask about an unexpected result/i);
     await user.click(input);
     await user.keyboard("{Enter}");
@@ -477,6 +495,18 @@ describe("React challenge experience", () => {
     expect(await screen.findByText("Check the return branch.")).toBeTruthy();
     expect((input as HTMLTextAreaElement).value).toBe("");
   }, 10000);
+
+  it("disables the floating chat after the per-challenge message cap", async () => {
+    const user = userEvent.setup();
+    mocks.challenge.mockResolvedValue({ ...challenge, chat_messages_used: 5, chat_messages_per_student: 5 });
+    render(<App />);
+
+    const launcher = await screen.findByRole("button", { name: "Open AI chat" });
+    expect(launcher.textContent).toContain("5/5");
+    await user.click(launcher);
+    expect(await screen.findByText("5 of 5 messages used")).toBeTruthy();
+    expect((screen.getByPlaceholderText("Message limit reached") as HTMLTextAreaElement).disabled).toBe(true);
+  });
 
   it("preserves unsaved edits when logout is cancelled", async () => {
     const user = userEvent.setup();
@@ -509,6 +539,7 @@ describe("React challenge experience", () => {
     mocks.hint.mockReturnValueOnce(pendingHint);
     render(<App />);
 
+    await user.click(await screen.findByRole("button", { name: "Open AI chat" }));
     const input = await screen.findByPlaceholderText(/ask about an unexpected result/i);
     const send = screen.getByRole("button", { name: /send question/i });
     await user.type(input, "Why?");
@@ -662,9 +693,11 @@ describe("React challenge experience", () => {
   });
 
   it("shows when a hint confirmation is pending", async () => {
+    const user = userEvent.setup();
     mocks.challenge.mockResolvedValue({ ...challenge, confirmation_pending: true });
     render(<App />);
 
+    await user.click(await screen.findByRole("button", { name: "Open AI chat" }));
     expect(await screen.findByText("Confirmation needed: reply yes or no")).toBeTruthy();
   });
 
@@ -700,6 +733,7 @@ describe("React challenge experience", () => {
 
     await user.type(await screen.findByLabelText("Display name"), "Alice");
     await user.click(screen.getByRole("button", { name: /continue/i }));
+    await user.click(screen.getByRole("switch", { name: "Timed challenge" }));
     const timerInput = await screen.findByLabelText(/time limit in minutes/i);
     await user.clear(timerInput);
     await user.type(timerInput, "15");
@@ -748,7 +782,12 @@ describe("React challenge experience", () => {
     expect(await screen.findByText("round-123")).toBeTruthy();
     expect(screen.getByText(/Artifact artifact-has · Tests tests-hash-1/)).toBeTruthy();
     expect(screen.getByText(/35 LLM units\/student/)).toBeTruthy();
-    expect(mocks.publishChallengeRound).toHaveBeenCalledWith(35);
+    expect(mocks.publishChallengeRound).toHaveBeenCalledWith({
+      time_limit_enabled: false,
+      timer_minutes: 30,
+      chat_messages_per_student: 5,
+      quota_units_per_student: 35,
+    });
     await user.click(screen.getByRole("button", { name: "Open round" }));
     expect(mocks.openRound).toHaveBeenCalledWith("round-123");
     expect(await screen.findByRole("button", { name: "Close round" })).toBeTruthy();

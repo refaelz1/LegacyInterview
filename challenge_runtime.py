@@ -209,6 +209,7 @@ def create_challenge_round(
     workspace_path: str | Path,
     timer_minutes: int = 0,
     quota_units_per_student: int = 20,
+    chat_messages_per_student: int = 5,
 ) -> dict[str, str | int]:
     """Publish the current challenge and private tests as an immutable local round."""
     from architect.repo_cloner import WORKSPACES_DIR
@@ -217,6 +218,10 @@ def create_challenge_round(
         raise ValueError("Round quota must be an integer")
     if not 0 <= quota_units_per_student <= 100:
         raise ValueError("Round quota must be between 0 and 100 units per student")
+    if isinstance(chat_messages_per_student, bool) or not isinstance(chat_messages_per_student, int):
+        raise ValueError("Round chat message limit must be an integer")
+    if not 0 <= chat_messages_per_student <= 100:
+        raise ValueError("Round chat message limit must be between 0 and 100 per student")
 
     source_workspace = Path(workspace_path).resolve()
     challenge = ChallengeWorkspace(source_workspace)
@@ -262,6 +267,7 @@ def create_challenge_round(
         "tests_hash": tests_hash,
         "timer_minutes": max(0, min(int(timer_minutes), 120)),
         "quota_units_per_student": quota_units_per_student,
+        "chat_messages_per_student": chat_messages_per_student,
     }
     (round_dir / "round.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     return manifest
@@ -332,6 +338,7 @@ def create_challenge(
     debug_mode: bool = False,
     workspace_id: str | None = None,
     progress_callback: Callable[[int, str], None] | None = None,
+    generation_id: str | None = None,
 ) -> str:
     """Run the architect graph and persist its result into a challenge workspace."""
     from architect.graph import build_graph
@@ -341,6 +348,8 @@ def create_challenge(
     if workspace_id:
         safe_workspace_id = str(UUID(workspace_id))
         clone_path = str(Path(WORKSPACES_DIR) / safe_workspace_id)
+
+    from supabase_generation_prompts import load_generation_prompt_supplements
 
     graph = build_graph(progress_callback=progress_callback)
     initial_state = {
@@ -367,6 +376,9 @@ def create_challenge(
         "bug_func_name": "",
         "bug_func_source": "",
         "call_chain": {},
+        "generation_id": generation_id or str(uuid4()),
+        "prompt_supplements": load_generation_prompt_supplements(),
+        "generation_failures": [],
     }
     result = graph.invoke(initial_state)
 

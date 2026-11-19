@@ -110,6 +110,7 @@ create table if not exists public.challenge_rounds (
     artifact_hash text not null,
     tests_hash text not null,
     timer_minutes integer not null default 0 check (timer_minutes between 0 and 120),
+    chat_messages_per_student integer not null default 5 check (chat_messages_per_student between 0 and 100),
     quota_units_per_student integer not null default 20 check (quota_units_per_student between 0 and 100),
     status text not null default 'prepared' check (status in ('prepared', 'open', 'closed')),
     published_by text,
@@ -122,6 +123,8 @@ create table if not exists public.challenge_rounds (
 
 alter table public.challenge_rounds
     add column if not exists quota_units_per_student integer not null default 20 check (quota_units_per_student between 0 and 100);
+alter table public.challenge_rounds
+    add column if not exists chat_messages_per_student integer not null default 5 check (chat_messages_per_student between 0 and 100);
 alter table public.challenge_rounds drop constraint if exists challenge_rounds_quota_units_per_student_check;
 alter table public.challenge_rounds drop constraint if exists challenge_rounds_quota_units_per_student_cap_check;
 alter table public.challenge_rounds
@@ -742,3 +745,45 @@ end;
 $$;
 revoke all on function public.reserve_personal_challenge_generation(uuid, text, text, text, integer) from public, anon, authenticated;
 grant execute on function public.reserve_personal_challenge_generation(uuid, text, text, text, integer) to service_role;
+
+create table if not exists public.challenge_generation_prompt_rules (
+    prompt_key text not null check (prompt_key in ('function_selection', 'test_generation', 'bug_injection')),
+    revision integer not null check (revision > 0),
+    instructions text not null check (length(btrim(instructions)) between 1 and 6000),
+    active boolean not null default false,
+    updated_at timestamptz not null default now(),
+    primary key (prompt_key, revision)
+);
+create unique index if not exists challenge_generation_prompt_one_active_idx
+    on public.challenge_generation_prompt_rules (prompt_key) where active;
+alter table public.challenge_generation_prompt_rules enable row level security;
+revoke all on table public.challenge_generation_prompt_rules from public, anon, authenticated;
+grant select, insert, update on table public.challenge_generation_prompt_rules to service_role;
+
+insert into public.challenge_generation_prompt_rules(prompt_key, revision, instructions, active)
+values
+    ('function_selection', 1,
+     'Select only exact module-level function names shown in the candidate list. Never invent or reuse a function name from another file.', true),
+    ('test_generation', 1,
+     'Return valid JSON only. Use distinct literal tuple arguments and include different input shapes, boundary cases, and cases that execute successfully on the original function.', true),
+    ('bug_injection', 1,
+     'Preserve the function name and signature. Keep the buggy function executable for every supplied test case, and make the intended logic defect observable without causing exceptions.', true)
+on conflict (prompt_key, revision) do nothing;
+
+create table if not exists public.challenge_generation_failures (
+    failure_id uuid primary key default gen_random_uuid(),
+    generation_id text not null,
+    stage text not null,
+    failure_code text not null,
+    prompt_key text,
+    prompt_revision integer,
+    attempt_number integer not null default 1 check (attempt_number > 0),
+    valid_test_count integer,
+    total_test_count integer,
+    created_at timestamptz not null default now()
+);
+create index if not exists challenge_generation_failures_stage_idx
+    on public.challenge_generation_failures (stage, failure_code, created_at desc);
+alter table public.challenge_generation_failures enable row level security;
+revoke all on table public.challenge_generation_failures from public, anon, authenticated;
+grant select, insert on table public.challenge_generation_failures to service_role;

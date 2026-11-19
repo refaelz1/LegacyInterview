@@ -7,6 +7,7 @@ from uuid import uuid4
 
 from architect import repo_cloner
 from architect.private_artifacts import ensure_private_workspace_dir, private_workspace_dir
+import supabase_generation_prompts
 from challenge_runtime import (
     ChallengeWorkspace,
     create_challenge,
@@ -19,6 +20,7 @@ from challenge_runtime import (
 
 class FakeArchitectGraph:
     def invoke(self, state):
+        self.input_state = state
         workspace = Path(state["clone_path"])
         workspace.mkdir(parents=True)
         target = workspace / "sample.py"
@@ -37,16 +39,24 @@ class ChallengeRuntimeTests(unittest.TestCase):
     def test_create_challenge_uses_unique_workspace_and_writes_state(self):
         with tempfile.TemporaryDirectory() as root:
             workspace_id = str(uuid4())
+            graph = FakeArchitectGraph()
             with patch.object(repo_cloner, "WORKSPACES_DIR", root), patch(
-                "architect.graph.build_graph", return_value=FakeArchitectGraph()
+                "architect.graph.build_graph", return_value=graph
+            ), patch.object(
+                supabase_generation_prompts,
+                "load_generation_prompt_supplements",
+                return_value={"test_generation": {"revision": 4, "instructions": "Prefer edge cases."}},
             ):
                 workspace_path = Path(create_challenge(
                     "https://github.com/acme/demo",
                     nesting_level=2,
                     num_bugs=1,
                     workspace_id=workspace_id,
+                    generation_id="job-123",
                 ))
 
+            self.assertEqual(graph.input_state["generation_id"], "job-123")
+            self.assertEqual(graph.input_state["prompt_supplements"]["test_generation"]["revision"], 4)
             self.assertEqual(workspace_path.parent, Path(root))
             self.assertTrue((workspace_path / "challenge_state.json").is_file())
             state = json.loads((workspace_path / "challenge_state.json").read_text(encoding="utf-8"))

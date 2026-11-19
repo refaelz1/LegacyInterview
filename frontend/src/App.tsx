@@ -37,6 +37,7 @@ import { api, waitForChallenge, waitForJob } from "./api";
 import type { ChallengeData, CourseAccessRequest, CourseAccessStatus, DevDiagnosis, HintResult, Identity, InstructorDashboard, QuotaInfo, ReflectionAnswers, ScoreReviewRequest, SessionInfo, StudentHistory, SubmissionResult, TestResult } from "./api";
 
 type ChatMessage = { role: "user" | "assistant"; content: string; gave_hint?: boolean };
+type RoundSettingsDraft = { time_limit_enabled: boolean; timer_minutes: number; chat_messages_per_student: number; quota_units_per_student: number };
 type EditorHandle = {
   trigger: (source: string, handlerId: string, payload: null) => void;
   revealLineInCenter: (lineNumber: number) => void;
@@ -92,16 +93,20 @@ function App() {
   const [pendingFunctionJump, setPendingFunctionJump] = useState<string | null>(null);
   const [diffResult, setDiffResult] = useState<{ diff: string; has_changes: boolean } | null>(null);
   const [diffOpen, setDiffOpen] = useState(false);
-  const [timerMinutes, setTimerMinutes] = useState(0);
+  const [timerEnabled, setTimerEnabled] = useState(false);
+  const [timerMinutes, setTimerMinutes] = useState(30);
   const [timerRemaining, setTimerRemaining] = useState<number | null>(null);
   const [hintResult, setHintResult] = useState<HintResult | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [chatOpen, setChatOpen] = useState(false);
   const [submission, setSubmission] = useState<SubmissionResult | null>(null);
   const [quota, setQuota] = useState<QuotaInfo | null>(null);
   const [studentHistory, setStudentHistory] = useState<StudentHistory | null>(null);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [instructorDashboard, setInstructorDashboard] = useState<InstructorDashboard | null>(null);
+  const [roundSettingsDrafts, setRoundSettingsDrafts] = useState<Record<string, RoundSettingsDraft>>({});
+  const [editingRoundId, setEditingRoundId] = useState<string | null>(null);
   const [managedRoundsOpen, setManagedRoundsOpen] = useState(false);
   const [dashboardLoading, setDashboardLoading] = useState(false);
   const [copiedManagedRoundId, setCopiedManagedRoundId] = useState<string | null>(null);
@@ -124,8 +129,9 @@ function App() {
   const [debugMode, setDebugMode] = useState(false);
   const [message, setMessage] = useState("");
   const [roundCode, setRoundCode] = useState("");
-  const [publishedRound, setPublishedRound] = useState<{ round_id: string; artifact_hash: string; tests_hash: string; timer_minutes: number; status: "prepared" | "open" | "closed"; quota_units_per_student: number } | null>(null);
+  const [publishedRound, setPublishedRound] = useState<{ round_id: string; artifact_hash: string; tests_hash: string; timer_minutes: number; chat_messages_per_student: number; status: "prepared" | "open" | "closed"; quota_units_per_student: number } | null>(null);
   const [roundQuota, setRoundQuota] = useState(20);
+  const [roundChatMessageLimit, setRoundChatMessageLimit] = useState(5);
   const [roundCopied, setRoundCopied] = useState(false);
   const [selfConfidence, setSelfConfidence] = useState(3);
   const [knownLimitations, setKnownLimitations] = useState("");
@@ -140,6 +146,9 @@ function App() {
     if (submission.all_passed) return "var(--success)";
     return submission.score >= 50 ? "var(--warning)" : "var(--danger)";
   }, [submission]);
+  const chatMessageCount = challenge?.chat_messages_used ?? 0;
+  const chatMessageLimit = challenge?.chat_messages_per_student ?? 5;
+  const chatLimitReached = chatMessageCount >= chatMessageLimit && !challenge?.confirmation_pending;
 
   useEffect(() => {
     let mounted = true;
@@ -291,6 +300,7 @@ function App() {
         content: item.content,
         gave_hint: item.gave_hint,
       })));
+      setChatOpen(false);
       setSession((existing) => existing ? {
         ...existing,
         workspace_id: current.workspace_id,
@@ -382,6 +392,7 @@ function App() {
     setTimerRemaining(typeof created.timer_remaining === "number" ? created.timer_remaining : null);
     setHintResult(null);
     setMessages([]);
+    setChatOpen(false);
     setTestResult(null);
     setPublicTestsView(null);
     setPendingFunctionJump(null);
@@ -431,7 +442,7 @@ function App() {
         num_bugs: numBugs,
         refactoring_enabled: refactoring,
         debug_mode: debugMode,
-        timer_minutes: timerMinutes,
+        timer_minutes: timerEnabled ? timerMinutes : 0,
       });
       const created = await waitForChallenge(jobId, (_jobStatus, nextProgress, message) => {
         if (typeof nextProgress === "number") setProgress(nextProgress);
@@ -475,7 +486,12 @@ function App() {
     setError("");
     setBusy(true);
     try {
-      setPublishedRound(await api.publishChallengeRound(roundQuota));
+      setPublishedRound(await api.publishChallengeRound({
+        time_limit_enabled: timerEnabled,
+        timer_minutes: timerMinutes,
+        chat_messages_per_student: roundChatMessageLimit,
+        quota_units_per_student: roundQuota,
+      }));
       setRoundCopied(false);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Could not publish this challenge round");
@@ -618,7 +634,12 @@ function App() {
       const result = await api.hint(text);
       if (result.storage_warning) setError(result.storage_warning);
       setHintResult(result);
-      setChallenge((current) => current ? { ...current, confirmation_pending: result.confirmation_pending } : current);
+      setChallenge((current) => current ? {
+        ...current,
+        confirmation_pending: result.confirmation_pending,
+        chat_messages_used: result.chat_messages_used,
+        chat_messages_per_student: result.chat_messages_per_student,
+      } : current);
       setMessages((current) => [...current, { role: "assistant", content: result.response, gave_hint: result.gave_hint }]);
       setSession((current) => current ? { ...current, hints_used: result.hints_used } : current);
       void api.quota().then(setQuota).catch(() => setQuota(null));
@@ -749,7 +770,17 @@ function App() {
     setDashboardLoading(true);
     setError("");
     try {
-      setInstructorDashboard(await api.instructorDashboard());
+      const dashboard = await api.instructorDashboard();
+      setInstructorDashboard(dashboard);
+      setRoundSettingsDrafts((current) => Object.fromEntries(dashboard.rounds.map((round) => [
+        round.round_id,
+        current[round.round_id] ?? {
+          time_limit_enabled: round.timer_minutes > 0,
+          timer_minutes: round.timer_minutes || 30,
+          chat_messages_per_student: round.chat_messages_per_student,
+          quota_units_per_student: round.quota_units_per_student ?? 20,
+        },
+      ])));
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Could not load the instructor dashboard");
     } finally {
@@ -815,6 +846,41 @@ function App() {
       await handleLoadInstructorDashboard();
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Could not update the challenge round");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleSaveRoundSettings(roundId: string) {
+    const settings = roundSettingsDrafts[roundId];
+    if (!settings) return;
+    setBusy(true);
+    setError("");
+    try {
+      const updated = await api.updateRoundSettings(roundId, settings);
+      setInstructorDashboard((current) => current ? {
+        ...current,
+        rounds: current.rounds.map((round) => round.round_id === roundId ? {
+          ...round,
+          timer_minutes: updated.timer_minutes,
+          chat_messages_per_student: updated.chat_messages_per_student,
+          quota_units_per_student: updated.quota_units_per_student,
+          status: updated.status,
+        } : round),
+      } : current);
+      setRoundSettingsDrafts((current) => ({
+        ...current,
+        [roundId]: {
+          ...settings,
+          timer_minutes: updated.timer_minutes || settings.timer_minutes,
+          time_limit_enabled: updated.timer_minutes > 0,
+          chat_messages_per_student: updated.chat_messages_per_student,
+          quota_units_per_student: updated.quota_units_per_student,
+        },
+      }));
+      setEditingRoundId(null);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not save challenge settings");
     } finally {
       setBusy(false);
     }
@@ -968,7 +1034,15 @@ function App() {
                 <div id="managed-rounds-content">
                   {dashboardLoading ? <p role="status">Loading course activity…</p> : instructorDashboard?.rounds.length ? (
                     <div className="managed-round-list">
-                      {instructorDashboard.rounds.map((round) => (
+                      {instructorDashboard.rounds.map((round) => {
+                        const draft = roundSettingsDrafts[round.round_id] ?? {
+                          time_limit_enabled: round.timer_minutes > 0,
+                          timer_minutes: round.timer_minutes || 30,
+                          chat_messages_per_student: round.chat_messages_per_student,
+                          quota_units_per_student: round.quota_units_per_student ?? 20,
+                        };
+                        const isEditing = editingRoundId === round.round_id;
+                        return (
                         <article className="managed-round" key={round.round_id}>
                           <div className="managed-round-heading">
                             <div>
@@ -977,7 +1051,7 @@ function App() {
                             </div>
                             <span className={`history-status round-status-${round.status}`}>{round.status}</span>
                           </div>
-                          <small>{round.participants.length} participants · {round.quota_units_per_student ?? 0} LLM units each</small>
+                          <small>{round.participants.length} participants · {round.timer_minutes ? `${round.timer_minutes} min` : "No time limit"} · {round.chat_messages_per_student} chat messages · {round.quota_units_per_student ?? 0} LLM units each</small>
                           <div className="managed-round-share">
                             <span>Share code</span>
                             <code>{round.round_id}</code>
@@ -1007,11 +1081,18 @@ function App() {
                             </div>
                           ))}
                           <div className="managed-round-actions">
+                            {round.status === "prepared" && <button className="button button-secondary" onClick={() => setEditingRoundId(isEditing ? null : round.round_id)} disabled={busy}>{isEditing ? "Cancel settings" : "Edit settings"}</button>}
                             {round.status === "prepared" && <button className="button button-secondary" onClick={() => void handleRoundTransition(round.round_id, "open")} disabled={busy}><Play size={15} />Open round</button>}
                             {round.status === "open" && <button className="button button-secondary" onClick={() => void handleRoundTransition(round.round_id, "close")} disabled={busy}><XCircle size={15} />Close round</button>}
                           </div>
+                          {isEditing && <div className="round-settings-editor">
+                            <div className="option-row"><div><strong>Timed challenge</strong><small>Turn off for an untimed round.</small></div><button type="button" className={`switch ${draft.time_limit_enabled ? "switch-on" : ""}`} role="switch" aria-label={`${round.round_id} timed challenge`} aria-checked={draft.time_limit_enabled} onClick={() => setRoundSettingsDrafts((current) => ({ ...current, [round.round_id]: { ...draft, time_limit_enabled: !draft.time_limit_enabled } }))}><span /></button></div>
+                            {draft.time_limit_enabled && <label>Time limit in minutes<input type="number" min={1} max={120} step={5} value={draft.timer_minutes} onChange={(event) => setRoundSettingsDrafts((current) => ({ ...current, [round.round_id]: { ...draft, timer_minutes: Math.min(120, Math.max(1, Number(event.target.value))) } }))} /></label>}
+                            <div className="round-settings-grid"><label>Chat messages per student<input type="number" min={0} max={100} value={draft.chat_messages_per_student} onChange={(event) => setRoundSettingsDrafts((current) => ({ ...current, [round.round_id]: { ...draft, chat_messages_per_student: Math.min(100, Math.max(0, Number(event.target.value))) } }))} /></label><label>LLM units per student<input type="number" min={0} max={100} value={draft.quota_units_per_student} onChange={(event) => setRoundSettingsDrafts((current) => ({ ...current, [round.round_id]: { ...draft, quota_units_per_student: Math.min(100, Math.max(0, Number(event.target.value))) } }))} /></label></div>
+                            <button className="button button-primary" onClick={() => void handleSaveRoundSettings(round.round_id)} disabled={busy}><Check size={15} />Save settings</button>
+                          </div>}
                         </article>
-                      ))}
+                      );})}
                     </div>
                   ) : <p>No rounds have been prepared yet.</p>}
                 </div>
@@ -1032,7 +1113,8 @@ function App() {
             </div>
             <div className="option-row"><div><strong>Refactoring camouflage</strong><small>Obfuscate names and inflate control flow</small></div><button type="button" className={`switch ${refactoring ? "switch-on" : ""}`} role="switch" aria-checked={refactoring} onClick={() => setRefactoring((value) => !value)}><span /></button></div>
             <div className="option-row"><div><strong>Debug mode</strong><small>Show more generation details</small></div><button type="button" className={`switch ${debugMode ? "switch-on" : ""}`} role="switch" aria-checked={debugMode} onClick={() => setDebugMode((value) => !value)}><span /></button></div>
-            <label>Time limit in minutes<input type="number" min={0} max={120} step={5} value={timerMinutes} onChange={(event) => setTimerMinutes(Math.min(120, Math.max(0, Number(event.target.value))))} /><small>Set to 0 for no timer</small></label>
+            <div className="option-row"><div><strong>Timed challenge</strong><small>Off means students can work without a countdown.</small></div><button type="button" className={`switch ${timerEnabled ? "switch-on" : ""}`} role="switch" aria-label="Timed challenge" aria-checked={timerEnabled} onClick={() => setTimerEnabled((enabled) => !enabled)}><span /></button></div>
+            {timerEnabled && <label>Time limit in minutes<input type="number" min={1} max={120} step={1} value={timerMinutes} onChange={(event) => setTimerMinutes(Number(event.target.value))} /></label>}
             <button className="button button-primary start-button" disabled={busy}>{busy ? <LoaderCircle className="spin" size={17} /> : <Sparkles size={17} />}Start challenge<ChevronRight size={17} /></button>
             {busy && <div className="progress-copy" role="status"><div className="progress-label"><span>{status || "Preparing challenge"}</span><strong>{progress}%</strong></div><div className="progress-track" role="progressbar" aria-label="Challenge setup progress" aria-valuemin={0} aria-valuemax={100} aria-valuenow={progress}><span style={{ width: `${progress}%` }} /></div><small>Progress updates as each generation step starts.</small></div>}
             </>}
@@ -1050,7 +1132,7 @@ function App() {
               <div className="editor-footer"><span><Code2 size={14} />Python</span><span>{code.split("\n").length} lines</span>{dirty && <span className="unsaved-indicator">Not saved</span>}</div>
             </div>
             <section className="self-assessment-panel"><div><p className="eyebrow">BEFORE SUBMITTING</p><h2>Self-assessment</h2></div><label>Confidence in your fix<div className="range-line"><input type="range" min={1} max={5} value={selfConfidence} onChange={(event) => setSelfConfidence(Number(event.target.value))} /><output>{selfConfidence}/5</output></div></label><label>Known limitations<textarea value={knownLimitations} onChange={(event) => setKnownLimitations(event.target.value)} maxLength={4000} rows={2} placeholder="Optional: note anything you could not verify." /></label></section>
-            <div className="editor-cta-row"><button className="button button-secondary" onClick={() => void handleRunTests()} disabled={busy}><Play size={16} />Run public tests</button><button className="button button-secondary" onClick={() => void handleShowPublicTests()} disabled={busy}><FileCode2 size={16} />View public tests</button><button className="button button-secondary" onClick={() => void handleShowDiff()} disabled={busy || selectedFile !== challenge.target_file} title={selectedFile !== challenge.target_file ? "Diff snapshot is available for the challenge target file" : "View changes"}><Code2 size={16} />View changes</button>{session.role === "instructor" && <button className="button button-secondary" onClick={() => void handleShowDiagnosis()} disabled={busy}><CircleHelp size={16} />What to fix and where</button>}{session.role === "instructor" && <label className="round-quota-control">LLM units per student<input type="number" min={0} max={100} step={1} value={roundQuota} onChange={(event) => setRoundQuota(Math.min(100, Math.max(0, Number(event.target.value))))} disabled={busy} /></label>}{session.role === "instructor" && <button className="button button-secondary" onClick={() => void handlePublishRound()} disabled={busy}><Share2 size={16} />Publish round</button>}<button className="button button-primary submit-button" onClick={() => void handleSubmit()} disabled={busy || selectedFile !== challenge.target_file} title={selectedFile !== challenge.target_file ? "Select the challenge target file before submitting" : "Submit fix"}><Upload size={16} />Submit fix</button></div>
+            <div className="editor-cta-row"><button className="button button-secondary" onClick={() => void handleRunTests()} disabled={busy}><Play size={16} />Run public tests</button><button className="button button-secondary" onClick={() => void handleShowPublicTests()} disabled={busy}><FileCode2 size={16} />View public tests</button><button className="button button-secondary" onClick={() => void handleShowDiff()} disabled={busy || selectedFile !== challenge.target_file} title={selectedFile !== challenge.target_file ? "Diff snapshot is available for the challenge target file" : "View changes"}><Code2 size={16} />View changes</button>{session.role === "instructor" && <button className="button button-secondary" onClick={() => void handleShowDiagnosis()} disabled={busy}><CircleHelp size={16} />What to fix and where</button>}{session.role === "instructor" && <label className="round-quota-control">LLM units per student<input type="number" min={0} max={100} step={1} value={roundQuota} onChange={(event) => setRoundQuota(Math.min(100, Math.max(0, Number(event.target.value))))} disabled={busy} /></label>}{session.role === "instructor" && <label className="round-quota-control">Chat messages per student<input type="number" min={0} max={100} step={1} value={roundChatMessageLimit} onChange={(event) => setRoundChatMessageLimit(Math.min(100, Math.max(0, Number(event.target.value))))} disabled={busy} /></label>}{session.role === "instructor" && <button className="button button-secondary" onClick={() => void handlePublishRound()} disabled={busy}><Share2 size={16} />Publish round</button>}<button className="button button-primary submit-button" onClick={() => void handleSubmit()} disabled={busy || selectedFile !== challenge.target_file} title={selectedFile !== challenge.target_file ? "Select the challenge target file before submitting" : "Submit fix"}><Upload size={16} />Submit fix</button></div>
             {publishedRound && <section className="round-share-panel" aria-live="polite"><div><p className="eyebrow">SHARED ROUND · {publishedRound.status}</p><strong>{publishedRound.round_id}</strong><small>{publishedRound.quota_units_per_student} LLM units/student · Artifact {publishedRound.artifact_hash.slice(0, 12)} · Tests {publishedRound.tests_hash.slice(0, 12)}</small></div>{publishedRound.status === "prepared" && <button className="button button-secondary" onClick={() => void handleRoundTransition(publishedRound.round_id, "open")} disabled={busy}><Play size={15} />Open round</button>}{publishedRound.status === "open" && <button className="button button-secondary" onClick={() => void handleRoundTransition(publishedRound.round_id, "close")} disabled={busy}><XCircle size={15} />Close round</button>}<button className="icon-button" onClick={async () => { try { await navigator.clipboard.writeText(publishedRound.round_id); setRoundCopied(true); } catch { setError("Clipboard access is unavailable. Select and copy the round code."); } }} aria-label="Copy round code" title="Copy round code"><Copy size={16} /></button>{roundCopied && <span className="round-copied">Copied</span>}</section>}
             {publicTestsView && <section className="test-panel public-tests-panel" aria-label="Public tests source"><div className="panel-heading"><div><p className="eyebrow">READ-ONLY SOURCE</p><h2>Public tests · {publicTestsView.file_path}</h2></div><button className="icon-button" onClick={() => setPublicTestsView(null)} aria-label="Close public tests"><XCircle size={16} /></button></div><div className="public-test-functions">{publicTestsView.functions.map((functionName) => <button className="button button-secondary" key={functionName} onClick={() => void handleJumpToTestFunction(functionName)}>Go to {functionName}</button>)}</div><pre className="public-tests-source" aria-readonly="true">{publicTestsView.source}</pre><p className="muted-copy">Showing {publicTestsView.total} public tests. Secret tests are not shown.</p></section>}
             {diagnosis && <section className="test-panel diagnosis-panel"><div className="panel-heading"><div><p className="eyebrow">LOCAL TEST DIAGNOSIS</p><h2>{diagnosis.file_path}</h2></div><button className="icon-button" onClick={() => setDiagnosis(null)} aria-label="Close diagnosis"><XCircle size={16} /></button></div><p><strong>Function:</strong> {diagnosis.functions.join(", ") || "Target logic"}</p><p>{diagnosis.bug_description}</p><pre className="expected-diff">{diagnosis.diff || "No focused diff is available."}</pre></section>}
@@ -1060,10 +1142,25 @@ function App() {
 
           <aside className="side-column">
             <section className="brief-panel"><div className="panel-heading"><div><p className="eyebrow">CHALLENGE BRIEF</p><h2>Mission notes</h2></div><CircleHelp size={17} /></div><div className="brief-content">{challenge.readme.split("\n").slice(0, 25).map((line, index) => line.startsWith("#") ? <h3 key={index}>{line.replace(/^#+\s*/, "")}</h3> : line.startsWith("-") ? <p className="brief-bullet" key={index}>{line.replace(/^-\s*/, "")}</p> : line ? <p key={index}>{line}</p> : null)}</div><details className="summary-details"><summary>Generation summary</summary><pre>{challenge.challenge_summary || "No summary available."}</pre></details></section>
-                      <section className="hint-panel"><div className="hint-heading"><div className="hint-icon"><Lightbulb size={17} /></div><div><p className="eyebrow">AI DEBUGGING PARTNER</p><h2>Hints & questions</h2>{challenge.confirmation_pending && <span className="hint-confirmation-status" role="status">Confirmation needed: reply yes or no</span>}</div><span className="hint-count">{session.hints_used ?? challenge.hints_used ?? 0}/5 hints</span></div><div className="hint-messages" aria-live="polite">{messages.length === 0 ? <div className="empty-chat"><MessageSquareText size={23} /><p>Describe what you tried or ask a question about the code.</p><span>Hints count toward your final score.</span></div> : messages.map((item, index) => <div className={`chat-message ${item.role === "user" ? "chat-user" : "chat-assistant"}`} key={`${index}-${item.role}`}><span className="chat-role">{item.role === "user" ? identity.display_name : "CODE PARTNER"}{item.gave_hint && <em>HINT</em>}</span><p>{item.content}</p></div>)}</div>{hintResult && <div className="penalty-note">Cumulative hint penalty: <strong>−{hintResult.penalty} points</strong></div>}{!hasModelAccess && <p className="muted-copy" role="status">AI chat and hints are unavailable without a model API key.</p>}<form className="chat-form" onSubmit={handleSendHint}><textarea value={message} onChange={(event) => setMessage(event.target.value)} onKeyDown={handleHintKeyDown} placeholder="Ask about an unexpected result…" rows={2} disabled={busy || !hasModelAccess} /><button className="send-button" type="submit" disabled={busy || !hasModelAccess || !message.trim()} aria-label="Send question">{busy ? <LoaderCircle className="spin" size={17} /> : <Send size={17} />}</button></form></section>
           </aside>
         </main>
       )}
+
+      {page === "challenge" && challenge && <>
+        <button className={`chat-launcher ${chatOpen ? "chat-launcher-open" : ""}`} type="button" aria-label={chatOpen ? "Close AI chat" : "Open AI chat"} aria-expanded={chatOpen} onClick={() => setChatOpen((open) => !open)}>
+          {chatOpen ? <XCircle size={19} /> : <MessageSquareText size={19} />}
+          <span>{chatOpen ? "Close chat" : "AI chat"}</span>
+          <strong>{chatMessageCount}/{chatMessageLimit}</strong>
+        </button>
+        {chatOpen && <section className="hint-panel chat-floating-panel" role="dialog" aria-modal="false" aria-label="AI debugging chat">
+          <div className="hint-heading"><div className="hint-icon"><Lightbulb size={17} /></div><div><p className="eyebrow">AI DEBUGGING PARTNER</p><h2>Hints & questions</h2>{challenge.confirmation_pending && <span className="hint-confirmation-status" role="status">Confirmation needed: reply yes or no</span>}</div><span className="hint-count">{session.hints_used ?? challenge.hints_used ?? 0}/5 hints</span></div>
+          <div className="chat-usage-line"><span>{chatMessageCount} of {chatMessageLimit} messages used</span>{chatLimitReached && <strong>Limit reached</strong>}</div>
+          <div className="hint-messages" aria-live="polite">{messages.length === 0 ? <div className="empty-chat"><MessageSquareText size={23} /><p>Describe what you tried or ask a question about the code.</p><span>Hints count toward your final score.</span></div> : messages.map((item, index) => <div className={`chat-message ${item.role === "user" ? "chat-user" : "chat-assistant"}`} key={`${index}-${item.role}`}><span className="chat-role">{item.role === "user" ? identity.display_name : "CODE PARTNER"}{item.gave_hint && <em>HINT</em>}</span><p>{item.content}</p></div>)}</div>
+          {hintResult && <div className="penalty-note">Cumulative hint penalty: <strong>−{hintResult.penalty} points</strong></div>}
+          {!hasModelAccess && <p className="muted-copy" role="status">AI chat and hints are unavailable without a model API key.</p>}
+          <form className="chat-form" onSubmit={handleSendHint}><textarea value={message} onChange={(event) => setMessage(event.target.value)} onKeyDown={handleHintKeyDown} placeholder={chatLimitReached ? "Message limit reached" : "Ask about an unexpected result…"} rows={2} disabled={busy || !hasModelAccess || chatLimitReached} /><button className="send-button" type="submit" disabled={busy || !hasModelAccess || chatLimitReached || !message.trim()} aria-label="Send question">{busy ? <LoaderCircle className="spin" size={17} /> : <Send size={17} />}</button></form>
+        </section>}
+      </>}
 
       {page === "results" && submission && (
         <main className="results-layout">

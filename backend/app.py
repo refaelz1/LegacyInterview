@@ -41,7 +41,7 @@ from challenge_runtime import (
 )
 from llm_config import llm_api_key_context, llm_quota_error_message, validate_api_key
 from orchestrator.hint_graph import MAX_HINTS, courtesy_response, get_hint, is_hint_confirmation
-from orchestrator.scoring import evaluate_submission, review_submission_record, run_tests
+from orchestrator.scoring import combine_scores, evaluate_submission, review_submission_record, run_tests
 from supabase_submissions_logger import upload_challenge_progress_to_supabase, upload_submission_to_supabase
 from supabase_quota import (
     LLMQuotaStoreError,
@@ -69,6 +69,7 @@ from supabase_challenge_rounds import (
     get_challenge_round_publisher,
     save_challenge_round,
     transition_challenge_round,
+    update_challenge_round_settings,
 )
 
 logger = logging.getLogger("legacy_api")
@@ -79,6 +80,8 @@ SESSION_TTL_SECONDS = 8 * 60 * 60
 OAUTH_STATE_TTL_SECONDS = 10 * 60
 JOB_RETENTION_SECONDS = 24 * 60 * 60
 PERSONAL_CHALLENGE_DAILY_LIMIT = 3
+DEFAULT_CHAT_MESSAGE_LIMIT = 5
+MAX_CHAT_MESSAGE_LIMIT = 100
 STATE_CLEANUP_INTERVAL_SECONDS = 5 * 60
 PENALTY_TABLE = [0, 2, 6, 12, 20, 30]
 _HINT_AFFIRMATIONS = {
@@ -104,6 +107,8 @@ class UserSession:
     published_round: dict[str, Any] | None = None
     timer_deadline: float | None = None
     challenge_timer_minutes: int = 0
+    chat_messages_used: int = 0
+    chat_messages_per_student: int = DEFAULT_CHAT_MESSAGE_LIMIT
     active_job_id: str | None = None
     hints_used: int = 0
     submission_count: int = 0
@@ -218,6 +223,16 @@ class ChallengeStartRequest(BaseModel):
 
 class ChallengeRoundPublishRequest(BaseModel):
     quota_units_per_student: int = Field(default=20, ge=0, le=100, strict=True)
+    time_limit_enabled: bool | None = None
+    timer_minutes: int | None = Field(default=None, ge=0, le=120, strict=True)
+    chat_messages_per_student: int = Field(default=DEFAULT_CHAT_MESSAGE_LIMIT, ge=0, le=MAX_CHAT_MESSAGE_LIMIT, strict=True)
+
+
+class ChallengeRoundSettingsRequest(BaseModel):
+    time_limit_enabled: bool
+    timer_minutes: int = Field(ge=0, le=120, strict=True)
+    chat_messages_per_student: int = Field(ge=0, le=MAX_CHAT_MESSAGE_LIMIT, strict=True)
+    quota_units_per_student: int = Field(ge=0, le=100, strict=True)
 
 
 class FileWriteRequest(BaseModel):
@@ -561,6 +576,7 @@ def _run_challenge_job(
                     debug_mode=payload.debug_mode,
                     workspace_id=workspace_id,
                     progress_callback=lambda progress, message: _set_challenge_job_progress(job, progress, message),
+                    generation_id=job_id,
                 )
             timer_minutes = payload.timer_minutes
         _set_challenge_job_progress(job, 98, "Loading challenge into your workspace")
@@ -602,7 +618,7 @@ def _run_challenge_job(
             "readme": workspace.readme(),
             "files": workspace.list_python_files(),
             "timer_minutes": timer_minutes,
-            "timer_remaining": timer_minutes * 60,
+            "timer_remaining": timer_minutes * 60 if timer_minutes else None,
             "challenge_summary": workspace.challenge_summary,
             "challenge_round_id": payload.round_id,
             "storage_warning": session.progress_storage_warning,
@@ -701,6 +717,8 @@ def session_info(request: Request) -> dict[str, Any]:
         "has_model_key": bool(session.api_key or _configured_llm_key()),
         "workspace_id": session.workspace_id,
         "hints_used": session.hints_used,
+        "chat_messages_used": session.chat_messages_used,
+        "chat_messages_per_student": session.chat_messages_per_student,
         "submission_count": session.submission_count,
         "submission_locked": session.submission_locked,
         "submitted_at": session.submitted_at,
@@ -1079,6 +1097,14 @@ def publish_challenge_round(
     operation_id = str(uuid4())
     _reserve_session_operation(session, operation_id)
     try:
+        if payload.time_limit_enabled is None and payload.timer_minutes is None:
+            timer_minutes = session.challenge_timer_minutes
+        elif payload.time_limit_enabled is False:
+            timer_minutes = 0
+        else:
+            timer_minutes = int(payload.timer_minutes if payload.timer_minutes is not None else session.challenge_timer_minutes)
+            if timer_minutes < 1:
+                raise HTTPException(status_code=422, detail="A timed challenge must have a limit of at least one minute")
         with session.thread_lock:
             previous = session.published_round
             if (
@@ -1086,11 +1112,31 @@ def publish_challenge_round(
                 and previous.get("workspace_id") == session.workspace_id
                 and previous.get("course_id") == _course_id()
             ):
+                actor = f"{session.identity.get('provider', '')}:{session.identity.get('user_id', '')}"
+                try:
+                    updated = update_challenge_round_settings(
+                        str(previous["round_id"]),
+                        _course_id(),
+                        actor,
+                        time_limit_enabled=timer_minutes > 0,
+                        timer_minutes=timer_minutes,
+                        chat_messages_per_student=payload.chat_messages_per_student,
+                        quota_units_per_student=payload.quota_units_per_student,
+                    )
+                except ChallengeRoundStoreError as exc:
+                    logger.warning("Challenge round settings update failed: %s", type(exc).__name__)
+                    raise HTTPException(status_code=503, detail="Could not update challenge round settings") from exc
+                if updated is None:
+                    raise HTTPException(status_code=409, detail="Only a prepared challenge round can be edited")
+                previous.update(updated)
+                session.published_round = dict(previous)
+                _persist_challenge_progress(session)
                 return dict(previous)
         manifest = create_challenge_round(
             session.workspace_path,
-            session.challenge_timer_minutes,
+            timer_minutes,
             payload.quota_units_per_student,
+            payload.chat_messages_per_student,
         )
         try:
             archive = create_challenge_round_archive(str(manifest["round_id"]))
@@ -1105,6 +1151,8 @@ def publish_challenge_round(
         manifest["status"] = "prepared"
         manifest["course_id"] = _course_id()
         manifest["workspace_id"] = session.workspace_id
+        session.challenge_timer_minutes = timer_minutes
+        session.chat_messages_per_student = payload.chat_messages_per_student
         with session.thread_lock:
             session.published_round = dict(manifest)
         _persist_challenge_progress(session)
@@ -1148,9 +1196,13 @@ def _transition_round(round_id: str, action: str, session: UserSession) -> dict[
 def _require_round_creator(session: UserSession) -> None:
     if not session.challenge_round_id:
         return
+    _require_round_publisher(session.challenge_round_id, session)
+
+
+def _require_round_publisher(round_id: str, session: UserSession) -> str:
     actor = f"{session.identity.get('provider', '')}:{session.identity.get('user_id', '')}"
     try:
-        publisher = get_challenge_round_publisher(session.challenge_round_id, _course_id())
+        publisher = get_challenge_round_publisher(round_id, _course_id())
     except ChallengeRoundStoreError as exc:
         logger.warning("Challenge round ownership lookup failed: %s", type(exc).__name__)
         raise HTTPException(status_code=503, detail="Challenge creator could not be verified") from exc
@@ -1161,6 +1213,7 @@ def _require_round_creator(session: UserSession) -> None:
             status_code=403,
             detail="Only the instructor who created this challenge can view its solution or publish it",
         )
+    return actor
 
 
 @app.post("/api/challenge-rounds/{round_id}/open")
@@ -1177,6 +1230,49 @@ def close_challenge_round(
     session: UserSession = Depends(require_instructor),
 ) -> dict[str, Any]:
     return _transition_round(round_id, "close", session)
+
+
+@app.patch("/api/challenge-rounds/{round_id}/settings")
+def edit_challenge_round_settings(
+    round_id: str,
+    payload: ChallengeRoundSettingsRequest,
+    request: Request,
+    session: UserSession = Depends(require_instructor),
+) -> dict[str, Any]:
+    _verify_origin(request)
+    actor = _require_round_publisher(round_id, session)
+    if payload.time_limit_enabled and payload.timer_minutes < 1:
+        raise HTTPException(status_code=422, detail="A timed challenge must have a limit of at least one minute")
+    operation_id = str(uuid4())
+    _reserve_session_operation(session, operation_id)
+    try:
+        try:
+            updated = update_challenge_round_settings(
+                round_id,
+                _course_id(),
+                actor,
+                time_limit_enabled=payload.time_limit_enabled,
+                timer_minutes=payload.timer_minutes,
+                chat_messages_per_student=payload.chat_messages_per_student,
+                quota_units_per_student=payload.quota_units_per_student,
+            )
+        except ChallengeRoundStoreError as exc:
+            logger.warning("Challenge round settings update failed: %s", type(exc).__name__)
+            raise HTTPException(status_code=503, detail="Could not update challenge round settings") from exc
+        if updated is None:
+            raise HTTPException(status_code=409, detail="Only a prepared challenge round can be edited")
+        timer_minutes = int(updated["timer_minutes"])
+        if session.published_round and session.published_round.get("round_id") == round_id:
+            session.published_round.update(updated)
+        if session.challenge_round_id == round_id:
+            session.challenge_timer_minutes = timer_minutes
+            session.timer_deadline = time.time() + timer_minutes * 60 if timer_minutes else None
+            session.chat_messages_per_student = int(updated["chat_messages_per_student"])
+        if session.workspace_path:
+            _persist_challenge_progress(session)
+        return updated
+    finally:
+        _release_session_operation(session, operation_id)
 
 
 @app.get("/api/jobs/{job_id}")
@@ -1207,13 +1303,15 @@ def get_challenge(session: UserSession = Depends(require_session)) -> dict[str, 
         "files": workspace.list_python_files(),
         "hints_used": session.hints_used,
         "submission_count": session.submission_count,
-        "timer_remaining": max(0, int(session.timer_deadline - time.time())) if session.timer_deadline else 0,
+        "timer_remaining": max(0, int(session.timer_deadline - time.time())) if session.timer_deadline else None,
         "challenge_summary": workspace.challenge_summary,
         "chat_history": session.chat_history,
         "chat_log": session.chat_log,
         "hint_log": session.hint_log,
         "storage_warning": session.progress_storage_warning,
         "confirmation_pending": session.confirmation_pending,
+        "chat_messages_used": session.chat_messages_used,
+        "chat_messages_per_student": session.chat_messages_per_student,
     }
 
 
@@ -1437,6 +1535,8 @@ def resume_challenge(
         session.hints_used = int(progress.get("hints_used", 0))
         session.submission_count = int(progress.get("submission_count", 0))
         session.challenge_timer_minutes = int(progress.get("challenge_timer_minutes", 0))
+        session.chat_messages_per_student = int(progress.get("chat_messages_per_student", DEFAULT_CHAT_MESSAGE_LIMIT))
+        session.chat_messages_used = int(progress.get("chat_messages_used", len(progress.get("chat_log") or [])))
         session.timer_deadline = progress.get("timer_deadline")
         session.submission_locked = False
         session.last_submission_id = None
@@ -1656,6 +1756,14 @@ async def send_hint(
     _reserve_session_operation(session, operation_id)
     try:
         async with session.lock:
+            is_hint_confirmation = session.confirmation_pending and (
+                _is_affirmation(message) or _is_hint_decline(message)
+            )
+            if not is_hint_confirmation and session.chat_messages_used >= session.chat_messages_per_student:
+                raise HTTPException(
+                    status_code=429,
+                    detail=f"You've used all {session.chat_messages_per_student} chat messages for this challenge.",
+                )
             _log_session_event(session, "hint_requested", hints_used=session.hints_used)
             courtesy = courtesy_response(message)
             if courtesy is not None or session.hints_used >= MAX_HINTS or (session.confirmation_pending and not _is_affirmation(message)):
@@ -1681,11 +1789,15 @@ async def send_hint(
                     "gave_hint": False,
                     "hint_summary": "",
                 })
+                if not is_hint_confirmation:
+                    session.chat_messages_used += 1
                 await asyncio.to_thread(_persist_challenge_progress, session)
                 return {
                     "response": response_text,
                     "gave_hint": False,
                     "hints_used": session.hints_used,
+                    "chat_messages_used": session.chat_messages_used,
+                    "chat_messages_per_student": session.chat_messages_per_student,
                     "penalty": PENALTY_TABLE[min(session.hints_used, len(PENALTY_TABLE) - 1)],
                     "confirmation_pending": session.confirmation_pending,
                     "chat_history": session.chat_log,
@@ -1735,6 +1847,8 @@ async def send_hint(
                 "hint_summary": result.get("hint_summary", ""),
             }
             session.chat_log.append(chat_entry)
+            if not is_hint_confirmation:
+                session.chat_messages_used += 1
             if gave_hint:
                 session.hints_used += 1
                 session.hint_log.append(chat_entry)
@@ -1745,6 +1859,8 @@ async def send_hint(
                 "response": response_text,
                 "gave_hint": gave_hint,
                 "hints_used": session.hints_used,
+                "chat_messages_used": session.chat_messages_used,
+                "chat_messages_per_student": session.chat_messages_per_student,
                 "penalty": penalty,
                 "confirmation_pending": session.confirmation_pending,
                 "chat_history": session.chat_log,
@@ -1801,6 +1917,8 @@ def _persist_challenge_progress(
                 "pending_hint_result": session.pending_hint_result,
                 "timer_deadline": session.timer_deadline,
                 "challenge_timer_minutes": session.challenge_timer_minutes,
+                "chat_messages_used": session.chat_messages_used,
+                "chat_messages_per_student": session.chat_messages_per_student,
                 "submission_count": session.submission_count,
                 "last_submission_result": session.last_submission_result,
                 "reflection_saved": session.reflection_saved,
@@ -1914,16 +2032,22 @@ def _write_score_review_sidecar(path: Path, review: dict[str, Any]) -> None:
 def _apply_llm_grade(record: dict[str, Any], result: dict[str, Any], review: dict[str, Any]) -> None:
     llm_score = max(0, min(100, int(review["score"])))
     explanation = str(review.get("explanation", ""))[:12000]
+    record_scoring = record.setdefault("scoring", {})
+    test_score = int(result.get("test_score", record_scoring.get("test_score", 0)))
+    touched_bug_function = result.get(
+        "touched_bug_function",
+        (record.get("submission") or {}).get("touched_bug_function", True),
+    )
+    weighted_score = 0 if not touched_bug_function else combine_scores(test_score, llm_score)
     total_score = max(
         0,
-        llm_score - int(result.get("hint_penalty", 0)) - int(result.get("scope_penalty", 0)),
+        weighted_score - int(result.get("hint_penalty", 0)) - int(result.get("scope_penalty", 0)),
     )
     result.update({
         "llm_score": llm_score,
         "llm_explanation": explanation,
         "total_score": total_score,
     })
-    record_scoring = record.setdefault("scoring", {})
     record_scoring.update({
         "llm_score": llm_score,
         "llm_explanation": explanation,
@@ -2258,6 +2382,15 @@ def request_submission_score_review(
                         "llm_score": claim.get("llm_score"),
                         "explanation": claim.get("explanation", ""),
                     }
+                    record_scoring = record.setdefault("scoring", {})
+                    if "test_score" not in record_scoring:
+                        previous_result = session.last_submission_result or {}
+                        record_scoring["test_score"] = int(previous_result.get(
+                            "test_score",
+                            int(previous_result.get("score", 0))
+                            + int(previous_result.get("hint_penalty", 0))
+                            + int(previous_result.get("scope_penalty", 0)),
+                        ))
                     _apply_llm_grade(record, record.get("scoring", {}), {
                         "score": result["llm_score"],
                         "explanation": result["explanation"],

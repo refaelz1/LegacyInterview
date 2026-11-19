@@ -38,3 +38,6 @@ class ArchitectState(TypedDict):
     # PRE-INFLATE versions (for debugging/reference - optional)
     pre_inflate_bug_sources: list      # [sabotaged_source, ...] before wrapper inflation
     pre_inflate_original_sources: list # [original_source, ...] before wrapper inflation
+    generation_id: str
+    prompt_supplements: dict
+    generation_failures: list

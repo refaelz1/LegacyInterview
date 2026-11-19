@@ -16,7 +16,7 @@ def _test_result(passed: int, total: int) -> dict:
     }
 
 
-def test_llm_grade_is_the_official_score_when_all_tests_pass():
+def test_llm_grade_contributes_ten_percent_when_all_tests_pass():
     original = "def result():\n    return 1\n"
     student = "def result():\n    return 2\n"
     with patch.object(scoring, "run_tests", return_value=_test_result(1, 1)), patch.object(
@@ -37,10 +37,10 @@ def test_llm_grade_is_the_official_score_when_all_tests_pass():
     assert result["all_passed"] is True
     assert result["test_score"] == 100
     assert result["llm_score"] == 80
-    assert result["total_score"] == 80
+    assert result["total_score"] == 98
 
 
-def test_llm_grade_is_the_official_score_when_some_tests_fail():
+def test_llm_grade_contributes_ten_percent_when_some_tests_fail():
     original = "def result():\n    return 1\n"
     student = "def result():\n    return 2\n"
     with patch.object(scoring, "run_tests", return_value=_test_result(1, 2)), patch.object(
@@ -61,7 +61,28 @@ def test_llm_grade_is_the_official_score_when_some_tests_fail():
     assert result["all_passed"] is False
     assert result["test_score"] == 67
     assert result["llm_score"] == 25
-    assert result["total_score"] == 25
+    assert result["total_score"] == 63
+
+
+def test_llm_grade_can_contribute_at_most_ten_points():
+    with patch.object(scoring, "run_tests", return_value=_test_result(0, 1)), patch.object(
+        scoring, "run_secret_tests", return_value=_test_result(0, 1)
+    ), patch.object(scoring, "llm_score_submission", return_value={
+        "score": 100,
+        "explanation": "The LLM assessment is perfect.",
+    }):
+        result = scoring.evaluate_submission(
+            workspace_path="unused",
+            student_code="def result():\n    return 2\n",
+            original_code="def result():\n    return 1\n",
+            bug_func_name="result",
+            hints_used=0,
+            bug_func_names=["result"],
+        )
+
+    assert result["test_score"] == 0
+    assert result["llm_score"] == 100
+    assert result["total_score"] == 10
 
 
 def test_full_patch_is_sent_to_llm_for_line_level_minimality_review():
@@ -86,7 +107,7 @@ def test_full_patch_is_sent_to_llm_for_line_level_minimality_review():
 
     assert "print('unrelated')" in llm_review.call_args.kwargs["submission_diff"]
     assert result["scope_penalty"] == 0
-    assert result["total_score"] == 72
+    assert result["total_score"] == 97
 
 
 def test_untouched_bug_function_gets_zero_without_llm_call():

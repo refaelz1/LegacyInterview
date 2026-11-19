@@ -15,7 +15,7 @@ The current Free plan includes 500 MB of database space and may pause a project 
 
 1. Open the project dashboard and select **SQL Editor**.
 2. Open `supabase_schema.sql` from this repository and copy its contents into a new SQL query.
-3. Run the query. In addition to submissions, attempts, rounds, quotas, and advisory-review records, it creates `course_memberships`, `course_access_requests`, and `personal_challenge_generations`; adds server-only RPCs for approving instructor requests and enforcing personal-generation limits; and creates a private `challenge-rounds` Storage bucket. It enables RLS and removes direct access for `anon` and `authenticated` roles. Rerun the complete script after schema changes; it is designed to be idempotent. Local PostgreSQL 16 smoke tests passed, but that does not verify the live project.
+3. Run the query. In addition to submissions, attempts, rounds, quotas, and advisory-review records, it creates `course_memberships`, `course_access_requests`, and `personal_challenge_generations`; adds server-only RPCs for approving instructor requests and enforcing personal-generation limits; and creates a private `challenge-rounds` Storage bucket. Shared rounds store `chat_messages_per_student` (default 5); `timer_minutes = 0` means no countdown. It enables RLS and removes direct access for `anon` and `authenticated` roles. Rerun the complete script after schema changes; it is designed to be idempotent. Local PostgreSQL 16 smoke tests passed, but that does not verify the live project.
 4. The app uses a server-only Supabase secret key. Never put that key in source code, Google Sheets, or browser code.
 
 ## 3. Add the project secrets to the Space

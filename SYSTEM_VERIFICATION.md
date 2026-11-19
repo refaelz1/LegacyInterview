@@ -38,9 +38,9 @@ in-memory session; backend changes require a planned restart before use.
 ## Implementation Verification: 2026-11-17
 
 - Durable quota reservation is wired before chat/hint and automatic submission-grade
-  LLM calls. Keyed submissions use the LLM grade as the official score and consume two
-  units in a shared round; keyless submissions retain deterministic scoring without
-  consuming quota. Instructors set a 0–100 per-student cap when publishing (default
+  LLM calls. The official score blends 90% deterministic tests and 10% LLM grade;
+  keyed submissions consume two units in a shared round, while keyless submissions
+  retain deterministic scoring without consuming quota. Instructors set a 0–100 per-student cap when publishing (default
   20); it is stored with and frozen for the round.
 - Shared rounds now follow `prepared` -> `open` -> `closed`; publication stores the
   publisher and configured course ID. Admission and quota reservation are designed

@@ -3,6 +3,7 @@ import os
 import unittest
 from unittest.mock import patch
 from urllib.request import Request
+from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
 import supabase_challenge_rounds as rounds
@@ -41,6 +42,7 @@ class SupabaseChallengeRoundTests(unittest.TestCase):
             "tests_hash": "b" * 64,
             "timer_minutes": 30,
             "quota_units_per_student": 35,
+            "chat_messages_per_student": 4,
         }
         with patch.object(rounds, "urlopen", side_effect=[FakeResponse(), FakeResponse()]) as open_url:
             rounds.save_challenge_round(manifest, b"zip-bundle", "huggingface:teacher-1")
@@ -59,6 +61,7 @@ class SupabaseChallengeRoundTests(unittest.TestCase):
         self.assertEqual(row["published_by"], "huggingface:teacher-1")
         self.assertEqual(row["course_id"], "local")
         self.assertEqual(row["quota_units_per_student"], 35)
+        self.assertEqual(row["chat_messages_per_student"], 4)
         self.assertNotIn("secret_tests", row)
 
     def test_publish_rejects_invalid_quota_before_network_access(self):
@@ -99,6 +102,35 @@ class SupabaseChallengeRoundTests(unittest.TestCase):
         self.assertEqual(admission_payload["p_auth_provider"], "google")
         self.assertEqual(admission_payload["p_provider_user_id"], "student-1")
 
+    def test_round_settings_update_is_scoped_to_creator_course_and_prepared_state(self):
+        round_id = str(uuid4())
+        row = {
+            "round_id": round_id,
+            "timer_minutes": 0,
+            "chat_messages_per_student": 7,
+            "quota_units_per_student": 25,
+            "status": "prepared",
+        }
+        with patch.object(rounds, "urlopen", return_value=FakeResponse(json.dumps([row]).encode())) as send:
+            updated = rounds.update_challenge_round_settings(
+                round_id,
+                "course-2",
+                "huggingface:teacher-2",
+                time_limit_enabled=False,
+                timer_minutes=30,
+                chat_messages_per_student=7,
+                quota_units_per_student=25,
+            )
+
+        request = send.call_args.args[0]
+        query = parse_qs(urlsplit(request.full_url).query)
+        payload = json.loads(request.data)
+        self.assertEqual(request.method, "PATCH")
+        self.assertEqual(query["published_by"], ["eq.huggingface:teacher-2"])
+        self.assertEqual(query["status"], ["eq.prepared"])
+        self.assertEqual(payload["timer_minutes"], 0)
+        self.assertEqual(updated["chat_messages_per_student"], 7)
+
     def test_round_transition_preserves_non_publisher_denial(self):
         round_id = str(uuid4())
         with patch.object(rounds, "urlopen", return_value=FakeResponse(
@@ -130,6 +162,7 @@ class SupabaseChallengeRoundTests(unittest.TestCase):
             "artifact_hash": "a" * 64,
             "tests_hash": "b" * 64,
             "timer_minutes": 15,
+            "chat_messages_per_student": 6,
             "storage_path": f"rounds/{round_id}.zip",
         }]
         with patch.object(rounds, "urlopen", side_effect=[
@@ -142,6 +175,7 @@ class SupabaseChallengeRoundTests(unittest.TestCase):
         self.assertEqual(archive, b"zip-bundle")
         self.assertEqual(manifest["round_id"], round_id)
         self.assertEqual(manifest["github_url"], row[0]["repo_url"])
+        self.assertEqual(manifest["chat_messages_per_student"], 6)
         self.assertEqual(open_url.call_count, 2)
 
     def test_missing_database_row_returns_none(self):

@@ -286,6 +286,41 @@ Return ONLY valid JSON (no markdown):
 }
 """
 
+
+def _prompt_rule(state: ArchitectState, prompt_key: str) -> tuple[str, int | None]:
+    rule = (state.get("prompt_supplements") or {}).get(prompt_key, {})
+    if not isinstance(rule, dict):
+        return "", None
+    try:
+        revision = int(rule.get("revision"))
+    except (TypeError, ValueError):
+        revision = None
+    return str(rule.get("instructions") or "").strip(), revision
+
+
+def _record_generation_failure(
+    failures: list[dict[str, Any]] | None,
+    *,
+    stage: str,
+    failure_code: str,
+    prompt_key: str,
+    prompt_revision: int | None,
+    attempt_number: int,
+    valid_test_count: int | None = None,
+    total_test_count: int | None = None,
+) -> None:
+    if failures is None:
+        return
+    failures.append({
+        "stage": stage,
+        "failure_code": failure_code,
+        "prompt_key": prompt_key,
+        "prompt_revision": prompt_revision,
+        "attempt_number": attempt_number,
+        "valid_test_count": valid_test_count,
+        "total_test_count": total_test_count,
+    })
+
 _SYSTEM_PROMPT = """
 You are the Legacy Challenge Architect. You will receive either ONE or TWO Python functions.
 
@@ -1031,6 +1066,9 @@ def _generate_tests_for_function(
     llm,
     indirect_mode: bool,
     debug_mode: bool = False,
+    prompt_supplement: str = "",
+    prompt_revision: int | None = None,
+    failure_events: list[dict[str, Any]] | None = None,
 ) -> dict | None:
     """
     Generate 25 test cases for a function WITHOUT injecting any bugs.
@@ -1051,14 +1089,21 @@ def _generate_tests_for_function(
             f"FUNCTION TO TEST:\n```python\n{func_source}\n```"
         )
     
+    system_prompt = _TEST_GENERATION_SYSTEM_PROMPT
+    if prompt_supplement:
+        system_prompt += "\n\nAPPROVED VERSIONED SUPPLEMENT:\n" + prompt_supplement
+    retry_feedback = ""
     for attempt in range(1, 5):  # Try up to 4 times to get 25 tests
         if debug_mode:
             print(f"[test_gen] Generating 25 tests for '{func_name}' (attempt {attempt})...")
         
         try:
             response = llm.invoke([
-                SystemMessage(content=_TEST_GENERATION_SYSTEM_PROMPT),
-                HumanMessage(content=user_content),
+                SystemMessage(content=system_prompt),
+                HumanMessage(content=(
+                    user_content + "\n\nRETRY FEEDBACK:\n" + retry_feedback
+                    if retry_feedback else user_content
+                )),
             ])
             
             if debug_mode:
@@ -1067,6 +1112,7 @@ def _generate_tests_for_function(
             data = _parse_response(response.content)
             
             test_cases = data.get("test_cases", [])
+            total_test_count = len(test_cases) if isinstance(test_cases, list) else 0
             safe_test_cases = []
             for test in test_cases:
                 if not isinstance(test, dict):
@@ -1110,14 +1156,56 @@ def _generate_tests_for_function(
                     f"[test_gen] Insufficient diversity: count={len(test_cases)}, "
                     f"unique={len(unique_args)}, patterns={len(diversity_signatures)}. Retrying..."
                 )
+            if len(test_cases) < 20:
+                failure_code = "insufficient_test_count"
+            elif len(unique_args) < max(18, int(len(test_cases) * 0.8)):
+                failure_code = "insufficient_unique_arguments"
+            else:
+                failure_code = "insufficient_input_diversity"
+            _record_generation_failure(
+                failure_events,
+                stage="test_generation",
+                failure_code=failure_code,
+                prompt_key="test_generation",
+                prompt_revision=prompt_revision,
+                attempt_number=attempt,
+                valid_test_count=len(test_cases),
+                total_test_count=total_test_count,
+            )
+            retry_feedback = (
+                f"The previous response yielded {len(test_cases)} supported tests, "
+                f"{len(unique_args)} unique argument tuples, and {len(diversity_signatures)} "
+                f"input-shape patterns; the validator requires at least {required_patterns} "
+                f"patterns and {max(18, int(len(test_cases) * 0.8))} unique tuples. "
+                "Return valid JSON with at least 20 supported tests and do not repeat the "
+                "previous arguments."
+            )
         
         except json.JSONDecodeError as e:
+            _record_generation_failure(
+                failure_events,
+                stage="test_generation",
+                failure_code="invalid_json",
+                prompt_key="test_generation",
+                prompt_revision=prompt_revision,
+                attempt_number=attempt,
+            )
+            retry_feedback = "The previous response was not valid JSON. Return only the required JSON object."
             if debug_mode:
                 print(f"[test_gen] JSON parse error: {e}")
                 print(f"[test_gen] Full response: {response.content}")
             continue
         except Exception as e:
             raise_if_quota_exhausted(e)
+            _record_generation_failure(
+                failure_events,
+                stage="test_generation",
+                failure_code="generation_error",
+                prompt_key="test_generation",
+                prompt_revision=prompt_revision,
+                attempt_number=attempt,
+            )
+            retry_feedback = "The previous attempt could not be processed. Return only the required JSON object with supported literal arguments."
             if debug_mode:
                 print(f"[test_gen] Error: {e}")
             continue
@@ -1134,6 +1222,10 @@ def _inject_bug_into_function(
     original_results: dict | None = None,
     debug_mode: bool = False,
     require_internal_change: bool = False,
+    prompt_supplement: str = "",
+    prompt_revision: int | None = None,
+    failure_events: list[dict[str, Any]] | None = None,
+    retry_feedback: str = "",
 ) -> dict | None:
     """
     Inject ONE simple bug into a function.
@@ -1172,6 +1264,10 @@ FUNCTION TO INJECT BUG INTO:
 {test_info}{forbidden_bugs}
 {location_instruction}
 """
+
+    system_prompt = _BUG_INJECTION_SYSTEM_PROMPT
+    if prompt_supplement:
+        system_prompt += "\n\nAPPROVED VERSIONED SUPPLEMENT:\n" + prompt_supplement
     
     for attempt in range(1, 3):
         if debug_mode:
@@ -1179,8 +1275,11 @@ FUNCTION TO INJECT BUG INTO:
         
         try:
             response = llm.invoke([
-                SystemMessage(content=_BUG_INJECTION_SYSTEM_PROMPT),
-                HumanMessage(content=user_content),
+                SystemMessage(content=system_prompt),
+                HumanMessage(content=(
+                    user_content + "\n\nRETRY FEEDBACK:\n" + retry_feedback
+                    if retry_feedback else user_content
+                )),
             ])
             
             content = response.content.strip()
@@ -1198,6 +1297,15 @@ FUNCTION TO INJECT BUG INTO:
             try:
                 ast.parse(buggy_code)
                 if require_internal_change and _has_only_return_value_changes(func_source, buggy_code):
+                    _record_generation_failure(
+                        failure_events,
+                        stage="bug_injection",
+                        failure_code="return_only_change",
+                        prompt_key="bug_injection",
+                        prompt_revision=prompt_revision,
+                        attempt_number=attempt,
+                    )
+                    retry_feedback = "The previous change only modified the return value. Change meaningful intermediate logic while preserving the function signature."
                     if debug_mode:
                         print("[bug_inject] Rejected return-only change; retrying with an intermediate logic change")
                     continue
@@ -1205,12 +1313,42 @@ FUNCTION TO INJECT BUG INTO:
                     print(f"[bug_inject] OK: {data.get('bug_description', 'N/A')}")
                 return data
             except SyntaxError:
+                _record_generation_failure(
+                    failure_events,
+                    stage="bug_injection",
+                    failure_code="syntax_error",
+                    prompt_key="bug_injection",
+                    prompt_revision=prompt_revision,
+                    attempt_number=attempt,
+                )
+                retry_feedback = "The previous function body had invalid Python syntax. Return a complete syntactically valid function."
                 if debug_mode:
                     print(f"[bug_inject] Syntax error in buggy code")
                 continue
+
+        except json.JSONDecodeError:
+            _record_generation_failure(
+                failure_events,
+                stage="bug_injection",
+                failure_code="invalid_json",
+                prompt_key="bug_injection",
+                prompt_revision=prompt_revision,
+                attempt_number=attempt,
+            )
+            retry_feedback = "The previous response was not valid JSON. Return only the required JSON object."
+            continue
         
         except Exception as e:
             raise_if_quota_exhausted(e)
+            _record_generation_failure(
+                failure_events,
+                stage="bug_injection",
+                failure_code="generation_error",
+                prompt_key="bug_injection",
+                prompt_revision=prompt_revision,
+                attempt_number=attempt,
+            )
+            retry_feedback = "The previous attempt could not be processed. Return the required JSON with a complete function body."
             if debug_mode:
                 print(f"[bug_inject] Error: {e}")
             continue
@@ -1349,6 +1487,8 @@ def _sabotage_one_helper(
     target_nesting: int = 3,
     file_path: str | None = None,
     debug_mode: bool = False,
+    prompt_supplements: dict[str, dict[str, Any]] | None = None,
+    failure_events: list[dict[str, Any]] | None = None,
 ) -> tuple[str, dict] | tuple[None, None]:
     """
     TWO-PHASE APPROACH:
@@ -1359,6 +1499,13 @@ def _sabotage_one_helper(
     Returns (buggy_source, data_dict) or (None, None) on failure.
     """
     func_source, start_line, end_line = _extract_function_source(current_source, bug_func_name)
+    prompt_supplements = prompt_supplements or {}
+    test_rule = prompt_supplements.get("test_generation", {})
+    bug_rule = prompt_supplements.get("bug_injection", {})
+    test_instructions = str(test_rule.get("instructions") or "") if isinstance(test_rule, dict) else ""
+    bug_instructions = str(bug_rule.get("instructions") or "") if isinstance(bug_rule, dict) else ""
+    test_revision = test_rule.get("revision") if isinstance(test_rule, dict) else None
+    bug_revision = bug_rule.get("revision") if isinstance(bug_rule, dict) else None
 
     # =====================================================================
     # PHASE 1: GENERATE 25 TESTS ON WORKING CODE
@@ -1373,16 +1520,28 @@ def _sabotage_one_helper(
         surface_source=surface_source,
         llm=llm,
         indirect_mode=indirect_mode,
-        debug_mode=debug_mode
+        debug_mode=debug_mode,
+        prompt_supplement=test_instructions,
+        prompt_revision=test_revision,
+        failure_events=failure_events,
     )
     
     if test_data is None:
+        _record_generation_failure(
+            failure_events, stage="test_generation", failure_code="no_accepted_test_set",
+            prompt_key="test_generation", prompt_revision=test_revision, attempt_number=4,
+        )
         if debug_mode:
             print(f"[saboteur] PHASE 1 FAILED: Could not generate tests")
         return None, None
     
     test_cases = test_data.get("test_cases", [])
     if len(test_cases) < 6:
+        _record_generation_failure(
+            failure_events, stage="test_generation", failure_code="too_few_test_cases",
+            prompt_key="test_generation", prompt_revision=test_revision, attempt_number=4,
+            valid_test_count=len(test_cases), total_test_count=len(test_cases),
+        )
         if debug_mode:
             print(f"[saboteur] PHASE 1 FAILED: Need at least 6 tests, got {len(test_cases)}")
         return None, None
@@ -1411,6 +1570,11 @@ def _sabotage_one_helper(
             valid_original_results[test_args] = result
 
     if len(valid_test_cases) < 6:
+        _record_generation_failure(
+            failure_events, stage="test_execution", failure_code="too_few_runnable_tests",
+            prompt_key="test_generation", prompt_revision=test_revision, attempt_number=1,
+            valid_test_count=len(valid_test_cases), total_test_count=len(test_cases),
+        )
         if debug_mode:
             print(
                 f"[saboteur] PHASE 1 FAILED: Only {len(valid_test_cases)}/{len(test_cases)} "
@@ -1432,6 +1596,7 @@ def _sabotage_one_helper(
     # PHASE 2: INJECT BUG
     # =====================================================================
     attempted_bugs: list[str] = []
+    retry_feedback = ""
     
     for attempt in range(1, 6):  # Increased to 5 attempts to handle rejected bugs
         if debug_mode:
@@ -1447,9 +1612,19 @@ def _sabotage_one_helper(
             original_results=original_results,
             debug_mode=debug_mode,
             require_internal_change=attempt <= 3,
+            prompt_supplement=bug_instructions,
+            prompt_revision=bug_revision,
+            failure_events=failure_events,
+            retry_feedback=retry_feedback,
         )
         
         if buggy_func_dict is None:
+            _record_generation_failure(
+                failure_events, stage="bug_injection", failure_code="no_valid_bug_output",
+                prompt_key="bug_injection", prompt_revision=bug_revision, attempt_number=attempt,
+                valid_test_count=0, total_test_count=len(test_cases),
+            )
+            retry_feedback = "The previous bug proposal was invalid. Return valid JSON containing a complete function that preserves its name and signature."
             if debug_mode:
                 print(f"[saboteur] Bug injection failed on attempt {attempt}")
             continue
@@ -1458,6 +1633,12 @@ def _sabotage_one_helper(
         bug_description = buggy_func_dict.get("bug_description", "")
 
         if _has_only_case_changes(func_source, sabotaged_func):
+            _record_generation_failure(
+                failure_events, stage="bug_validation", failure_code="cosmetic_only_change",
+                prompt_key="bug_injection", prompt_revision=bug_revision, attempt_number=attempt,
+                valid_test_count=0, total_test_count=len(test_cases),
+            )
+            retry_feedback = "The previous change altered only identifier or string casing. Introduce a meaningful behavioral logic defect instead."
             if debug_mode:
                 print(f"[saboteur] REJECT: '{bug_func_name}' changed only letter casing")
             continue
@@ -1473,6 +1654,12 @@ def _sabotage_one_helper(
         try:
             new_tree = ast.parse(candidate_source)
         except SyntaxError as e:
+            _record_generation_failure(
+                failure_events, stage="bug_validation", failure_code="invalid_module_syntax",
+                prompt_key="bug_injection", prompt_revision=bug_revision, attempt_number=attempt,
+                valid_test_count=0, total_test_count=len(test_cases),
+            )
+            retry_feedback = "The previous edit made the module syntactically invalid. Return a complete valid function body."
             if debug_mode:
                 print(f"[saboteur] Syntax error in buggy code: {e}")
             continue
@@ -1483,12 +1670,24 @@ def _sabotage_one_helper(
             if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
         }
         if bug_func_name not in new_names:
+            _record_generation_failure(
+                failure_events, stage="bug_validation", failure_code="function_name_changed",
+                prompt_key="bug_injection", prompt_revision=bug_revision, attempt_number=attempt,
+                valid_test_count=0, total_test_count=len(test_cases),
+            )
+            retry_feedback = f"The previous edit renamed or removed {bug_func_name}. Preserve that exact function name and signature."
             if debug_mode:
                 print(f"[saboteur] Function '{bug_func_name}' was renamed — retrying")
             continue
         
         # Reject if comments reveal the bug
         if _has_revealing_comment(func_source, sabotaged_func):
+            _record_generation_failure(
+                failure_events, stage="bug_validation", failure_code="revealing_comment",
+                prompt_key="bug_injection", prompt_revision=bug_revision, attempt_number=attempt,
+                valid_test_count=0, total_test_count=len(test_cases),
+            )
+            retry_feedback = "The previous edit included a comment that reveals the injected defect. Remove explanatory or revealing comments."
             if debug_mode:
                 print(f"[saboteur] Comment reveals bug — retrying")
             continue
@@ -1519,6 +1718,15 @@ def _sabotage_one_helper(
                 crashed_tests.append(test_args_str)
         
         if crashed_tests:
+            _record_generation_failure(
+                failure_events, stage="bug_validation", failure_code="bug_crashes_tests",
+                prompt_key="bug_injection", prompt_revision=bug_revision, attempt_number=attempt,
+                valid_test_count=len(test_cases) - len(crashed_tests), total_test_count=len(test_cases),
+            )
+            retry_feedback = (
+                f"The previous bug caused {len(crashed_tests)} of {len(test_cases)} tests to raise "
+                "exceptions. Choose a safe logical defect that returns an incorrect value without raising."
+            )
             if debug_mode:
                 print(f"[saboteur] REJECT: Bug causes {len(crashed_tests)} tests to CRASH!")
                 for args in crashed_tests[:3]:  # Show first 3
@@ -1572,6 +1780,16 @@ def _sabotage_one_helper(
             
             return candidate_source, result_data
         else:
+            _record_generation_failure(
+                failure_events, stage="bug_validation", failure_code="insufficient_detection",
+                prompt_key="bug_injection", prompt_revision=bug_revision, attempt_number=attempt,
+                valid_test_count=detecting_count, total_test_count=total_tests,
+            )
+            retry_feedback = (
+                f"The previous bug changed outputs for only {detecting_count} of {total_tests} tests; "
+                f"at least {(total_tests + 1) // 2} must detect it. Choose a different logical defect "
+                "that changes more tested outputs while remaining exception-free."
+            )
             if debug_mode:
                 required = (total_tests + 1) // 2
                 print(f"[saboteur] REJECT: Bug detected by {detecting_count}/{total_tests} tests; need {required}")
@@ -2243,7 +2461,15 @@ def {func_name}({param_str}):
     return updated_source, augmented
 
 
-def _pick_simple_functions(source: str, n_funcs: int, llm, exclude: set[str] | None = None) -> list[str]:
+def _pick_simple_functions(
+    source: str,
+    n_funcs: int,
+    llm,
+    exclude: set[str] | None = None,
+    prompt_supplement: str = "",
+    prompt_revision: int | None = None,
+    failure_events: list[dict[str, Any]] | None = None,
+) -> list[str]:
     """
     Pick n_funcs SIMPLE functions (standalone, doesn't matter if they call others).
     These are depth-1 functions where we'll inject bugs directly.
@@ -2320,6 +2546,9 @@ OUTPUT FORMAT (JSON only, no explanation):
 
 Return EXACTLY {requested_funcs} function names if possible. If fewer candidates are truly suitable, return as many suitable names as you can. Choose functions that would make good challenge candidates."""
 
+        if prompt_supplement:
+            prompt += "\n\nAPPROVED VERSIONED SUPPLEMENT:\n" + prompt_supplement
+
         response = llm.invoke([HumanMessage(content=prompt)])
         response_text = response.content
         
@@ -2337,10 +2566,26 @@ Return EXACTLY {requested_funcs} function names if possible. If fewer candidates
                 print(f"[picker] GPT selected: {selected[:requested_funcs]}")
                 return selected[:requested_funcs]
             else:
+                _record_generation_failure(
+                    failure_events, stage="function_selection", failure_code="no_valid_function_selected",
+                    prompt_key="function_selection", prompt_revision=prompt_revision, attempt_number=1,
+                    valid_test_count=0, total_test_count=len(candidates),
+                )
                 print(f"[picker] GPT returned only {len(selected)} valid functions, falling back to AST scoring...")
+        else:
+            _record_generation_failure(
+                failure_events, stage="function_selection", failure_code="invalid_selection_response",
+                prompt_key="function_selection", prompt_revision=prompt_revision, attempt_number=1,
+                valid_test_count=0, total_test_count=len(candidates),
+            )
     
     except Exception as e:
         raise_if_quota_exhausted(e)
+        _record_generation_failure(
+            failure_events, stage="function_selection", failure_code="selection_error",
+            prompt_key="function_selection", prompt_revision=prompt_revision, attempt_number=1,
+            valid_test_count=0, total_test_count=len(candidates),
+        )
         print(f"[picker] GPT selection failed: {e}, falling back to AST scoring...")
     
     # Step 3: Fallback to rule-based scoring if GPT fails
@@ -2399,6 +2644,10 @@ def saboteur_init(state: ArchitectState) -> ArchitectState:
     target_nesting = state["nesting_level"]
     debug_mode = state.get("debug_mode", False)
     n_bugs = max(1, state.get("num_bugs") or 1)
+    prompt_supplements = state.get("prompt_supplements") or {}
+    failure_events = state.get("generation_failures") or []
+    state["generation_failures"] = failure_events
+    selection_instructions, selection_revision = _prompt_rule(state, "function_selection")
 
     candidate_files = list(state.get("candidate_files") or [state["target_file"]])
     random.shuffle(candidate_files)  # Randomize file selection order
@@ -2447,7 +2696,14 @@ def saboteur_init(state: ArchitectState) -> ArchitectState:
         
         # Pick candidate functions (we may not succeed with all)
         target_candidates = max(remaining_bugs * 6, 8)
-        candidate_funcs = _pick_simple_functions(source, target_candidates, llm)
+        candidate_funcs = _pick_simple_functions(
+            source,
+            target_candidates,
+            llm,
+            prompt_supplement=selection_instructions,
+            prompt_revision=selection_revision,
+            failure_events=failure_events,
+        )
         
         if not candidate_funcs:
             if debug_mode:
@@ -2489,7 +2745,9 @@ def saboteur_init(state: ArchitectState) -> ArchitectState:
                 previous_bugs=[],
                 target_nesting=target_nesting,
                 file_path=current_file,
-                debug_mode=debug_mode
+                debug_mode=debug_mode,
+                prompt_supplements=prompt_supplements,
+                failure_events=failure_events,
             )
             
             if new_source is None:
@@ -2656,6 +2914,25 @@ def saboteur_init(state: ArchitectState) -> ArchitectState:
         print(f"[saboteur_init] Bugs: {successful_funcs}")
         print(f"[saboteur_init] Description: {combined_desc}")
         print(f"[saboteur_init] Tests: {total_tests} total ({len(all_bugs_data)} bugs)")
+
+    if len(all_bugs_data) < n_bugs:
+        _record_generation_failure(
+            failure_events,
+            stage="saboteur_init",
+            failure_code="requested_bug_count_not_met" if all_bugs_data else "no_bug_candidate_succeeded",
+            prompt_key="bug_injection",
+            prompt_revision=_prompt_rule(state, "bug_injection")[1],
+            attempt_number=max(1, len(candidate_files)),
+            valid_test_count=len(all_bugs_data),
+            total_test_count=n_bugs,
+        )
+    state["generation_failures"] = failure_events
+    try:
+        from supabase_generation_prompts import record_generation_failures
+
+        record_generation_failures(state.get("generation_id", ""), failure_events)
+    except Exception:
+        pass
     
     return state
 

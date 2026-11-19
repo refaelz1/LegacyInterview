@@ -96,7 +96,7 @@ def get_instructor_dashboard(
         raise HistoryStoreError("Instructor dashboard requires persistent course storage")
     url, key = configured
     rounds = _get_rows(url, key, "challenge_rounds", {
-        "select": "round_id,repo_url,target_file,status,created_at,opened_at,closed_at,quota_units_per_student",
+        "select": "round_id,repo_url,target_file,status,created_at,opened_at,closed_at,timer_minutes,chat_messages_per_student,quota_units_per_student",
         "course_id": f"eq.{_course_id(course_id)}",
         "published_by": f"eq.{provider}:{user_id}",
         "order": "created_at.desc,round_id.desc",
@@ -162,6 +162,8 @@ def get_instructor_dashboard(
             "created_at": round_row.get("created_at"),
             "opened_at": round_row.get("opened_at"),
             "closed_at": round_row.get("closed_at"),
+            "timer_minutes": round_row.get("timer_minutes", 0),
+            "chat_messages_per_student": round_row.get("chat_messages_per_student", 5),
             "quota_units_per_student": round_row.get("quota_units_per_student"),
             "participants": participants,
         })

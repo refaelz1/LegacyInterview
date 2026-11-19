@@ -44,11 +44,11 @@ advisory review state.
 - Each round has an instructor-selected cap of 0-100 LLM units per student (default
   20), selected at publish time, persisted with the round, and frozen on publication.
   Chat/hint generation costs one unit per provider call; automatic submission grading
-  costs two. Keyed submissions use the LLM grade as the official score before hint and
-  unrelated-function scope penalties. Keyless submissions use deterministic tests;
-  a later-added key can trigger grading, and an unavailable/exhausted quota leaves the
-  deterministic score in place. The complete patch is included in the LLM review for
-  line-level minimality assessment.
+  costs two. The official score uses 90% deterministic test results and 10% LLM grade
+  before hint and unrelated-function scope penalties. Keyless submissions use test
+  results alone; a later-added key adds the LLM component without replacing the test
+  score. An unavailable/exhausted quota leaves deterministic scoring in place. The
+  complete patch is included in the LLM review for line-level minimality assessment.
 - Personal API keys are held per in-memory session when no server key is configured.
   They are not written to progress/submission records. Jobs capture the key at enqueue.
 - Round state transitions compare the requesting instructor identity with the round's

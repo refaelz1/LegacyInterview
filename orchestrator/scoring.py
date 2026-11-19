@@ -2,11 +2,11 @@
 Scoring Engine for the Legacy Code Challenge.
 
 Score breakdown:
-    - Test score   : deterministic pass ratio from public and secret tests
-    - LLM grade    : official 0–100 base score when a model key and quota are available
+    - Test score   : 90% of the weighted score, from public and secret test results
+    - LLM grade    : 10% of the weighted score when a model key and quota are available
     - Hint penalty : cumulative deduction per hint used (−2, −6, −12, −20, −30 max)
     - Scope penalty: 2 points per unrelated function changed/added, capped at 6
-    - Total        : max(0, LLM grade or test score − hint penalty − scope penalty)
+    - Total        : max(0, weighted score − hint penalty − scope penalty)
 """
 
 import ast
@@ -28,6 +28,19 @@ from langchain_core.messages import SystemMessage, HumanMessage
 HINT_PENALTY = [0, 2, 6, 12, 20, 30]
 UNRELATED_FUNCTION_PENALTY = 2
 MAX_UNRELATED_FUNCTION_PENALTY = 6
+TEST_SCORE_WEIGHT = 90
+LLM_SCORE_WEIGHT = 10
+
+
+def combine_scores(test_score: int, llm_score: int | None) -> int:
+    """Blend deterministic tests and the optional LLM assessment on a 0-100 scale."""
+    bounded_test_score = max(0, min(100, int(test_score)))
+    if llm_score is None:
+        return bounded_test_score
+    bounded_llm_score = max(0, min(100, int(llm_score)))
+    return round(
+        (bounded_test_score * TEST_SCORE_WEIGHT + bounded_llm_score * LLM_SCORE_WEIGHT) / 100
+    )
 
 
 # ── Test runner ───────────────────────────────────────────────────────────────
@@ -829,8 +842,8 @@ def evaluate_submission(
     """
     Full evaluation of a student submission.
 
-    Runs public and secret tests, then optionally obtains the LLM grade used as the
-    official score base. Keyless submissions can use the deterministic test score.
+    Runs public and secret tests, then optionally blends the LLM grade into the
+    score at 10%. Without an LLM grade, the deterministic test score is used alone.
 
     Returns a dict with all score components and diagnostic fields:
         test_score        : int  (0-100, deterministic pass ratio)
@@ -924,7 +937,7 @@ def evaluate_submission(
     else:
         before_passed, before_total, per_test_before = 0, combined_total, []
 
-    # LLM review is advisory and may be requested separately after the official score.
+    # LLM review contributes 10% when available; tests remain the primary score.
     if not include_llm_review:
         llm_result = {"score": None, "explanation": "Not requested."}
     elif all_bug_names and not touched_bug_function:
@@ -950,7 +963,13 @@ def evaluate_submission(
     hint_deduction = hint_penalty(hints_used)
     test_score = round((combined_passed / combined_total) * 100) if combined_total > 0 else 0
     total_penalty = hint_deduction + scope_penalty
-    grade_score = llm_result["score"] if include_llm_review and llm_result["score"] is not None else test_score
+    if all_bug_names and not touched_bug_function:
+        grade_score = 0
+    else:
+        grade_score = combine_scores(
+            test_score,
+            llm_result["score"] if include_llm_review else None,
+        )
     total = max(0, grade_score - total_penalty)
     correct_loc = check_fix_location(original_code, student_code, bug_func_name)
 

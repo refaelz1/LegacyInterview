@@ -15,6 +15,8 @@ export type SessionInfo = {
   has_model_key?: boolean;
   workspace_id?: string | null;
   hints_used?: number;
+  chat_messages_used?: number;
+  chat_messages_per_student?: number;
   submission_count?: number;
   submission_locked?: boolean;
   submitted_at?: string | null;
@@ -43,11 +45,13 @@ export type ChallengeData = {
   challenge_summary: string;
   hints_used?: number;
   submission_count?: number;
-  timer_remaining?: number;
+  timer_remaining?: number | null;
   chat_history?: Array<{ role: "user" | "assistant"; content: string; gave_hint?: boolean }>;
   chat_log?: Array<{ question: string; response: string; gave_hint: boolean }>;
   hint_log?: Array<{ question: string; response: string; gave_hint: boolean }>;
   confirmation_pending?: boolean;
+  chat_messages_used?: number;
+  chat_messages_per_student?: number;
   storage_warning?: string;
 };
 
@@ -65,6 +69,8 @@ export type HintResult = {
   response: string;
   gave_hint: boolean;
   hints_used: number;
+  chat_messages_used: number;
+  chat_messages_per_student: number;
   penalty: number;
   confirmation_pending: boolean;
   storage_warning?: string;
@@ -175,6 +181,8 @@ export type InstructorRound = {
   created_at: string | null;
   opened_at: string | null;
   closed_at: string | null;
+  timer_minutes: number;
+  chat_messages_per_student: number;
   quota_units_per_student: number | null;
   participants: Array<{
     student_name: string | null;
@@ -188,6 +196,13 @@ export type InstructorRound = {
     total_tests: number | null;
     submission_outcome: string | null;
   }>;
+};
+
+export type ChallengeRoundSettings = {
+  time_limit_enabled: boolean;
+  timer_minutes: number;
+  chat_messages_per_student: number;
+  quota_units_per_student: number;
 };
 
 export type InstructorDashboard = { rounds: InstructorRound[] };
@@ -261,10 +276,15 @@ export const api = {
   logout: () => request<void>("/api/logout", { method: "POST" }),
   startChallenge: (setup: ChallengeSetup) =>
     request<{ job_id: string; status: string }>("/api/challenges", { method: "POST", body: JSON.stringify(setup) }),
-  publishChallengeRound: (quotaUnitsPerStudent = 20) =>
-    request<{ round_id: string; artifact_hash: string; tests_hash: string; timer_minutes: number; status: "prepared"; quota_units_per_student: number }>("/api/challenge-rounds", {
+  publishChallengeRound: (settings: ChallengeRoundSettings) =>
+    request<{ round_id: string; artifact_hash: string; tests_hash: string; timer_minutes: number; chat_messages_per_student: number; status: "prepared"; quota_units_per_student: number }>("/api/challenge-rounds", {
       method: "POST",
-      body: JSON.stringify({ quota_units_per_student: quotaUnitsPerStudent }),
+      body: JSON.stringify(settings),
+    }),
+  updateRoundSettings: (roundId: string, settings: ChallengeRoundSettings) =>
+    request<{ round_id: string; timer_minutes: number; chat_messages_per_student: number; quota_units_per_student: number; status: "prepared" }>(`/api/challenge-rounds/${encodeURIComponent(roundId)}/settings`, {
+      method: "PATCH",
+      body: JSON.stringify(settings),
     }),
   pollJob: <T>(jobId: string) => request<ApiJob<T>>(`/api/jobs/${encodeURIComponent(jobId)}`),
   challenge: () => request<ChallengeData>("/api/challenge"),

@@ -72,6 +72,9 @@ def save_challenge_round(
     quota_units = manifest.get("quota_units_per_student", 20)
     if isinstance(quota_units, bool) or not isinstance(quota_units, int) or not 0 <= quota_units <= 100:
         raise ChallengeRoundStoreError("Round quota must be an integer between 0 and 100")
+    chat_limit = manifest.get("chat_messages_per_student", 5)
+    if isinstance(chat_limit, bool) or not isinstance(chat_limit, int) or not 0 <= chat_limit <= 100:
+        raise ChallengeRoundStoreError("Round chat message limit must be an integer between 0 and 100")
     storage_path = f"rounds/{round_id}.zip"
     object_url = f"{url}/storage/v1/object/{BUCKET_NAME}/{storage_path}"
     uploaded = False
@@ -92,6 +95,7 @@ def save_challenge_round(
             "artifact_hash": manifest["artifact_hash"],
             "tests_hash": manifest["tests_hash"],
             "timer_minutes": int(manifest.get("timer_minutes", 0)),
+            "chat_messages_per_student": chat_limit,
             "quota_units_per_student": quota_units,
             "status": "prepared",
             "published_by": published_by,
@@ -131,7 +135,7 @@ def load_challenge_round(round_id: str, course_id: str = "local") -> tuple[dict[
     except ValueError as exc:
         raise ChallengeRoundStoreError("Invalid challenge round ID") from exc
     query = urlencode({
-        "select": "round_id,repo_url,target_file,artifact_hash,tests_hash,timer_minutes,storage_path,status,published_by,quota_units_per_student",
+        "select": "round_id,repo_url,target_file,artifact_hash,tests_hash,timer_minutes,chat_messages_per_student,storage_path,status,published_by,quota_units_per_student",
         "round_id": f"eq.{round_id}",
         "course_id": f"eq.{course_id}",
         "limit": "1",
@@ -168,11 +172,69 @@ def load_challenge_round(round_id: str, course_id: str = "local") -> tuple[dict[
         "artifact_hash": row["artifact_hash"],
         "tests_hash": row["tests_hash"],
         "timer_minutes": int(row["timer_minutes"]),
+        "chat_messages_per_student": int(row.get("chat_messages_per_student", 5)),
         "status": row.get("status", "prepared"),
         "published_by": row.get("published_by"),
         "quota_units_per_student": int(row.get("quota_units_per_student", 20)),
     }
     return manifest, archive
+
+
+def update_challenge_round_settings(
+    round_id: str,
+    course_id: str,
+    publisher: str,
+    *,
+    time_limit_enabled: bool,
+    timer_minutes: int,
+    chat_messages_per_student: int,
+    quota_units_per_student: int,
+) -> dict[str, Any] | None:
+    """Update settings only while the creator's round is still prepared."""
+    url, key = _configuration()
+    try:
+        safe_round_id = str(UUID(round_id))
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise ChallengeRoundStoreError("Invalid challenge round ID") from exc
+    if not publisher or not isinstance(time_limit_enabled, bool):
+        raise ChallengeRoundStoreError("Invalid challenge round settings")
+    for value, label, maximum in (
+        (timer_minutes, "Timer", 120),
+        (chat_messages_per_student, "Chat message limit", 100),
+        (quota_units_per_student, "LLM quota", 100),
+    ):
+        if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= maximum:
+            raise ChallengeRoundStoreError(f"{label} is outside the allowed range")
+
+    query = urlencode({
+        "round_id": f"eq.{safe_round_id}",
+        "course_id": f"eq.{course_id}",
+        "published_by": f"eq.{publisher}",
+        "status": "eq.prepared",
+        "select": "round_id,timer_minutes,chat_messages_per_student,quota_units_per_student,status",
+    })
+    payload = {
+        "timer_minutes": timer_minutes if time_limit_enabled else 0,
+        "chat_messages_per_student": chat_messages_per_student,
+        "quota_units_per_student": quota_units_per_student,
+    }
+    try:
+        with urlopen(Request(
+            f"{url}/rest/v1/{TABLE_NAME}?{query}",
+            data=json.dumps(payload).encode("utf-8"),
+            headers=_headers(key, "application/json", prefer="return=representation"),
+            method="PATCH",
+        ), timeout=12) as response:
+            rows = json.loads(response.read().decode("utf-8"))
+    except HTTPError as exc:
+        raise _safe_http_error(exc, "round settings update") from exc
+    except (TimeoutError, URLError, OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise ChallengeRoundStoreError(f"Supabase round settings update failed ({type(exc).__name__})") from exc
+    if not isinstance(rows, list) or not rows:
+        return None
+    if len(rows) != 1 or not isinstance(rows[0], dict):
+        raise ChallengeRoundStoreError("Supabase returned invalid round settings")
+    return rows[0]
 
 
 def get_challenge_round_publisher(round_id: str, course_id: str = "local") -> str | None:

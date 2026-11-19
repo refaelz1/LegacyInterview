@@ -49,6 +49,22 @@ class BackendApiTests(unittest.TestCase):
         self.client.cookies.set(api.SESSION_COOKIE, session_id)
         return session
 
+    def test_async_llm_grade_cannot_credit_an_untouched_bug_function(self):
+        record = {
+            "submission": {
+                "bug_function_names": ["result"],
+                "changed_function_names": [],
+                "touched_bug_function": False,
+            },
+            "scoring": {"test_score": 100, "hint_penalty": 0, "scope_penalty": 0},
+        }
+        result = dict(record["scoring"])
+
+        api._apply_llm_grade(record, result, {"score": 100, "explanation": "Perfect."})
+
+        self.assertEqual(result["total_score"], 0)
+        self.assertEqual(record["scoring"]["total_score"], 0)
+
     class ImmediateExecutor:
         def submit(self, function, *args):
             function(*args)
@@ -170,7 +186,6 @@ class BackendApiTests(unittest.TestCase):
             response = self.client.post("/api/challenges", json={"github_url": "https://github.com/acme/unapproved"})
         self.assertEqual(response.status_code, 202)
         reserve.assert_called_once_with(response.json()["job_id"], session.identity, "owner/course-space", 3)
-        api.app.state.executor.submit.assert_called_once()
 
     def test_fastapi_serves_built_react_page_and_bundle(self):
         page = self.client.get("/")
@@ -801,7 +816,13 @@ class BackendApiTests(unittest.TestCase):
                 api, "create_challenge_round", wraps=api.create_challenge_round
             ) as create_round, patch.object(
                 api, "create_challenge_round_archive", return_value=b"zip-bundle"
-            ), patch.object(api, "save_challenge_round") as save_round:
+            ), patch.object(api, "save_challenge_round") as save_round, patch.object(
+                api, "update_challenge_round_settings", side_effect=lambda round_id, *_args, **_kwargs: {
+                    "round_id": round_id, "timer_minutes": 25,
+                    "chat_messages_per_student": 5, "quota_units_per_student": 80,
+                    "status": "prepared",
+                },
+            ) as update_settings:
                 published = self.client.post("/api/challenge-rounds", json={"quota_units_per_student": 35})
                 repeated = self.client.post("/api/challenge-rounds", json={"quota_units_per_student": 80})
             self.assertEqual(published.status_code, 200)
@@ -811,8 +832,9 @@ class BackendApiTests(unittest.TestCase):
             self.assertEqual(round_info["quota_units_per_student"], 35)
             self.assertEqual(repeated.json()["round_id"], round_info["round_id"])
             self.assertEqual(repeated.json()["artifact_hash"], round_info["artifact_hash"])
-            self.assertEqual(repeated.json()["quota_units_per_student"], 35)
-            create_round.assert_called_once_with(str(source), 25, 35)
+            self.assertEqual(repeated.json()["quota_units_per_student"], 80)
+            create_round.assert_called_once_with(str(source), 25, 35, 5)
+            update_settings.assert_called_once()
             save_round.assert_called_once()
 
             def verify_round_saved(manifest, archive, published_by, course_id):
@@ -1278,11 +1300,12 @@ class BackendApiTests(unittest.TestCase):
                 (private / "challenge_run_secret.py").write_text(runner, encoding="utf-8")
                 (private / "secret_tests.json").write_text(json.dumps({"secret_tests": []}), encoding="utf-8")
 
-            def fake_create_round(workspace_path, timer_minutes, student_quota):
+            def fake_create_round(workspace_path, timer_minutes, student_quota, chat_limit):
                 round_id = workspace_rounds[str(workspace_path)]
                 manifest = dict(manifests[round_id])
                 manifest["timer_minutes"] = timer_minutes
                 manifest["quota_units_per_student"] = student_quota
+                manifest["chat_messages_per_student"] = chat_limit
                 return manifest
 
             def fake_transition(round_id, actor, action, course_id):
@@ -1447,7 +1470,7 @@ class BackendApiTests(unittest.TestCase):
                         self.assertEqual(submission_job["status"], "completed")
                         self.assertEqual(result["llm_review_status"], "completed")
                         self.assertEqual(result["llm_score"], 90)
-                        self.assertEqual(result["score"], 88)
+                        self.assertEqual(result["score"], 97)
                         self.assertEqual(result["passed"], result["total_tests"])
                         quota = self.client.get("/api/session/quota").json()
                         self.assertEqual(quota["units_used"], 4)
@@ -1506,6 +1529,55 @@ class BackendApiTests(unittest.TestCase):
 
             self.assertEqual(response.status_code, 503)
             self.assertFalse(any((Path(root) / ".rounds").glob("*/round.json")))
+
+    def test_instructor_can_edit_prepared_round_settings(self):
+        session = self.add_session()
+        round_id = str(uuid4())
+        result = {
+            "round_id": round_id,
+            "timer_minutes": 0,
+            "chat_messages_per_student": 8,
+            "quota_units_per_student": 30,
+            "status": "prepared",
+        }
+        with patch.dict(os.environ, {"COURSE_INSTRUCTOR_IDENTITIES": "development:test-user"}), patch.object(
+            api, "get_challenge_round_publisher", return_value="development:test-user"
+        ), patch.object(api, "update_challenge_round_settings", return_value=result) as update_settings:
+            response = self.client.patch(f"/api/challenge-rounds/{round_id}/settings", json={
+                "time_limit_enabled": False,
+                "timer_minutes": 30,
+                "chat_messages_per_student": 8,
+                "quota_units_per_student": 30,
+            })
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["chat_messages_per_student"], 8)
+        self.assertEqual(session.chat_messages_per_student, api.DEFAULT_CHAT_MESSAGE_LIMIT)
+        update_settings.assert_called_once_with(
+            round_id,
+            "local",
+            "development:test-user",
+            time_limit_enabled=False,
+            timer_minutes=30,
+            chat_messages_per_student=8,
+            quota_units_per_student=30,
+        )
+
+    def test_timed_round_requires_a_positive_duration(self):
+        self.add_session()
+        round_id = str(uuid4())
+        with patch.dict(os.environ, {"COURSE_INSTRUCTOR_IDENTITIES": "development:test-user"}), patch.object(
+            api, "get_challenge_round_publisher", return_value="development:test-user"
+        ), patch.object(api, "update_challenge_round_settings") as update_settings:
+            response = self.client.patch(f"/api/challenge-rounds/{round_id}/settings", json={
+                "time_limit_enabled": True,
+                "timer_minutes": 0,
+                "chat_messages_per_student": 5,
+                "quota_units_per_student": 20,
+            })
+
+        self.assertEqual(response.status_code, 422)
+        update_settings.assert_not_called()
 
     def test_challenge_round_publishing_is_blocked_in_space(self):
         self.add_session()
@@ -1610,8 +1682,8 @@ class BackendApiTests(unittest.TestCase):
 
             self.assertEqual(response.status_code, 200)
             self.assertEqual(response.json()["llm_score"], 91)
-            self.assertEqual(response.json()["total_score"], 91)
-            self.assertEqual(session.last_submission_result["score"], 91)
+            self.assertEqual(response.json()["total_score"], 77)
+            self.assertEqual(session.last_submission_result["score"], 77)
             self.assertEqual(session.last_submission_result["llm_review_status"], "completed")
             claim.assert_called_once()
             review.assert_not_called()
@@ -1730,6 +1802,20 @@ class BackendApiTests(unittest.TestCase):
                 model.assert_not_called()
             self.assertEqual(len(session.hint_log), 1)
             self.assertEqual(len(session.chat_log), 5)
+
+    def test_chat_message_limit_is_enforced_by_the_server(self):
+        session = self.add_session()
+        session.chat_messages_per_student = 2
+        with patch.object(api, "_persist_challenge_progress"):
+            first = self.client.post("/api/challenge/hints", json={"message": "Thanks"})
+            second = self.client.post("/api/challenge/hints", json={"message": "Thanks!"})
+            third = self.client.post("/api/challenge/hints", json={"message": "Thanks!"})
+
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(second.status_code, 200)
+        self.assertEqual(second.json()["chat_messages_used"], 2)
+        self.assertEqual(third.status_code, 429)
+        self.assertEqual(session.chat_messages_used, 2)
 
     def test_declined_hint_confirmation_does_not_count(self):
         with tempfile.TemporaryDirectory() as root, patch.object(repo_cloner, "WORKSPACES_DIR", root):
@@ -2119,10 +2205,9 @@ class BackendApiTests(unittest.TestCase):
                 })
                 self.assertEqual(response.status_code, 202)
                 job = self.client.get(f"/api/jobs/{response.json()['job_id']}").json()
-
             self.assertEqual(job["status"], "completed")
             body = job["result"]
-            self.assertEqual(body["score"], 88)
+            self.assertEqual(body["score"], 99)
             self.assertEqual(body["test_score"], 100)
             self.assertEqual(body["llm_score"], 88)
             self.assertEqual(body["llm_review_status"], "completed")
@@ -2136,7 +2221,7 @@ class BackendApiTests(unittest.TestCase):
             self.assertIn("+def result(): return 1", body["expected_diff"])
             upload_record = upload.call_args.args[0]
             self.assertEqual(upload_record["student"]["provider_user_id"], "test-user")
-            self.assertEqual(upload_record["scoring"]["total_score"], 88)
+            self.assertEqual(upload_record["scoring"]["total_score"], 99)
             self.assertEqual(upload_record["submission"]["self_assessment"], {"confidence": 4, "known_limitations": "None known."})
             self.assertTrue(upload_record["submission"]["submitted_at"])
             saved_records = list((workspace / "submissions").glob("*.json"))

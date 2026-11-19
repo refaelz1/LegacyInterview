@@ -337,7 +337,7 @@ def test_injector_retries_return_only_candidate_when_internal_change_is_preferre
     ]
     llm = SimpleNamespace(invoke=Mock(side_effect=responses))
 
-    with patch("architect.saboteur.SystemMessage"), patch("architect.saboteur.HumanMessage"):
+    with patch("architect.saboteur.SystemMessage"):
         result = _inject_bug_into_function(
             func_source=original,
             func_name="normalize",
@@ -347,6 +347,8 @@ def test_injector_retries_return_only_candidate_when_internal_change_is_preferre
 
     assert result["sabotaged_function_code"] == intermediate
     assert llm.invoke.call_count == 2
+    retry_messages = llm.invoke.call_args_list[1].args[0]
+    assert "only modified the return value" in retry_messages[1].content
 
 
 def test_test_argument_parser_rejects_executable_expressions():
@@ -408,6 +410,36 @@ def test_test_generation_filters_unsupported_model_arguments():
     assert result is not None
     assert len(result["test_cases"]) == 20
     assert all(_is_supported_test_args(case["args"]) for case in result["test_cases"])
+
+
+def test_test_generation_retry_includes_validation_feedback_and_approved_supplement():
+    incomplete = [{"args": f"({index},)"} for index in range(10)]
+    complete = [{"args": f"({index},)"} for index in range(20)]
+    llm = SimpleNamespace(invoke=Mock(side_effect=[
+        SimpleNamespace(content=json.dumps({"test_cases": incomplete})),
+        SimpleNamespace(content=json.dumps({"test_cases": complete})),
+    ]))
+
+    with patch(
+        "architect.saboteur._test_case_diversity_signature",
+        side_effect=lambda args: f"pattern-{ast.literal_eval(args)[0] % 4}",
+    ):
+        result = _generate_tests_for_function(
+            func_source="def target(value):\n    return value\n",
+            func_name="target",
+            surface_func_name="target",
+            surface_source="",
+            llm=llm,
+            indirect_mode=False,
+            prompt_supplement="Use input collections too.",
+            prompt_revision=3,
+        )
+
+    assert result is not None
+    first_messages = llm.invoke.call_args_list[0].args[0]
+    retry_messages = llm.invoke.call_args_list[1].args[0]
+    assert "Use input collections too." in first_messages[0].content
+    assert "10 supported tests" in retry_messages[1].content
 
 
 def test_bug_detection_requires_at_least_half_of_valid_tests():
