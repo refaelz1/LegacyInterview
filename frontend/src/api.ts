@@ -318,8 +318,11 @@ export const api = {
     request<{ diff: string; has_changes: boolean }>("/api/challenge/diff", { method: "POST", body: JSON.stringify({ file_path: filePath, code }) }),
   runTests: (filePath: string, code: string) =>
     request<TestResult>("/api/challenge/run-tests", { method: "POST", body: JSON.stringify({ file_path: filePath, code }) }),
-  hint: (message: string) =>
-    request<HintResult>("/api/challenge/hints", { method: "POST", body: JSON.stringify({ message }) }),
+  hint: (message: string, filePath: string, code: string) =>
+    request<HintResult>("/api/challenge/hints", {
+      method: "POST",
+      body: JSON.stringify({ message, file_path: filePath, code }),
+    }),
   diagnosis: () => request<DevDiagnosis>("/api/challenge/dev-diagnosis"),
   submit: (filePath: string, code: string, selfAssessment: { confidence: number; known_limitations: string }) =>
     request<{ job_id: string; kind: string; status: string }>("/api/challenge/submit", { method: "POST", body: JSON.stringify({ file_path: filePath, code, self_assessment: selfAssessment }) }),

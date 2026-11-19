@@ -594,5 +594,4 @@ class ChallengeWorkspace:
             "bug_func_names": self.bug_func_names,
             "bug_func_sources_list": self.bug_func_sources_list,
             "original_bug_func_sources_list": self.original_bug_func_sources_list,
-            "original_code": self.original_code,
         }

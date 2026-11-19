@@ -631,7 +631,7 @@ function App() {
     setError("");
     setMessages((current) => [...current, { role: "user", content: text }]);
     try {
-      const result = await api.hint(text);
+      const result = await api.hint(text, selectedFile, code);
       if (result.storage_warning) setError(result.storage_warning);
       setHintResult(result);
       setChallenge((current) => current ? {

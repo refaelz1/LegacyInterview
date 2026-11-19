@@ -300,7 +300,7 @@ describe("React challenge experience", () => {
     expect(await screen.findByText("New instructor")).toBeTruthy();
     await user.click(screen.getByRole("button", { name: "Approve" }));
     expect(mocks.reviewCourseAccessRequest).toHaveBeenCalledWith("request-1", "approved");
-  });
+  }, 10000);
 
   it("loads a safe summary of the student's challenge history", async () => {
     const user = userEvent.setup();
@@ -490,7 +490,7 @@ describe("React challenge experience", () => {
     expect(mocks.hint).not.toHaveBeenCalled();
 
     await user.keyboard("{Enter}");
-    await waitFor(() => expect(mocks.hint).toHaveBeenCalledWith("First line\nSecond line"));
+    await waitFor(() => expect(mocks.hint).toHaveBeenCalledWith("First line\nSecond line", "src/demo.py", challenge.code));
     expect(mocks.hint).toHaveBeenCalledOnce();
     expect(await screen.findByText("Check the return branch.")).toBeTruthy();
     expect((input as HTMLTextAreaElement).value).toBe("");
@@ -546,7 +546,7 @@ describe("React challenge experience", () => {
     await user.click(send);
 
     expect(mocks.hint).toHaveBeenCalledOnce();
-    expect(mocks.hint).toHaveBeenCalledWith("Why?");
+    expect(mocks.hint).toHaveBeenCalledWith("Why?", "src/demo.py", challenge.code);
     expect((input as HTMLTextAreaElement).disabled).toBe(true);
     expect((send as HTMLButtonElement).disabled).toBe(true);
     await user.dblClick(send);

@@ -251,6 +251,8 @@ class DiffRequest(BaseModel):
 
 class HintRequest(BaseModel):
     message: str = Field(min_length=1, max_length=10_000)
+    file_path: str = Field(default="", max_length=500)
+    code: str | None = Field(default=None, max_length=1_000_000)
 
 
 class SelfAssessmentRequest(BaseModel):
@@ -1594,9 +1596,7 @@ def _public_test_preview(value: Any, *, is_repr: bool, workspace: ChallengeWorks
     return rendered
 
 
-@app.get("/api/challenge/public-tests")
-def get_public_test_source(session: UserSession = Depends(require_session)) -> dict[str, Any]:
-    workspace = _workspace(session)
+def _public_test_source(workspace: ChallengeWorkspace) -> dict[str, Any]:
     tests = workspace.public_tests
     lines = ["# Public challenge tests (read-only)", f"# Target: {workspace.target_file}", ""]
     function_names = list(dict.fromkeys(
@@ -1616,6 +1616,11 @@ def get_public_test_source(session: UserSession = Depends(require_session)) -> d
             lines.append(f"# Expected: {_public_test_preview(expected, is_repr=bool(test.get('expected_is_repr')), workspace=workspace)}")
 
     return {"file_path": workspace.target_file, "source": "\n".join(lines), "functions": function_names, "total": len(tests)}
+
+
+@app.get("/api/challenge/public-tests")
+def get_public_test_source(session: UserSession = Depends(require_session)) -> dict[str, Any]:
+    return _public_test_source(_workspace(session))
 
 
 @app.get("/api/challenge/files/{relative_path:path}")
@@ -1806,6 +1811,23 @@ async def send_hint(
 
             _require_model_key(session)
             workspace = _workspace(session)
+            context_file_path = payload.file_path.strip() if payload.file_path.strip() else workspace.target_file
+            try:
+                saved_code = workspace.read_file(context_file_path)
+            except ValueError as exc:
+                raise HTTPException(status_code=403, detail="File path is not available") from exc
+            except FileNotFoundError as exc:
+                raise HTTPException(status_code=404, detail="Python file was not found") from exc
+            student_visible_code = payload.code if payload.code is not None else saved_code
+            if len(student_visible_code) > 60_000:
+                student_visible_code = student_visible_code[:60_000] + "\n# [remaining editor content omitted]"
+            challenge_info = workspace.challenge_info()
+            challenge_info.update({
+                "student_visible_file": context_file_path,
+                "student_visible_code": student_visible_code,
+                "public_test_source": _public_test_source(workspace)["source"],
+            })
+
             def generate_hint() -> dict[str, Any]:
                 with llm_api_key_context(session.api_key or _configured_llm_key() or None):
                     return get_hint(
@@ -1813,7 +1835,7 @@ async def send_hint(
                         history=session.chat_history,
                         hints_used=session.hints_used,
                         submission_attempts=session.submission_count,
-                        challenge_info=workspace.challenge_info(),
+                        challenge_info=challenge_info,
                     )
 
             confirmed = session.confirmation_pending and _is_affirmation(message)
