@@ -978,7 +978,7 @@ def set_model_key(payload: ModelKeyRequest, request: Request, session: UserSessi
     _require_idle_session(session)
     valid, message = validate_api_key(payload.api_key)
     if not valid:
-        raise HTTPException(status_code=401, detail=message)
+        raise HTTPException(status_code=422, detail=message)
     with session.thread_lock:
         if session.active_job_id:
             raise HTTPException(status_code=409, detail="Finish the active operation before changing your API key")

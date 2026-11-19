@@ -666,6 +666,17 @@ class BackendApiTests(unittest.TestCase):
         self.assertEqual(session.api_key, "current-key")
         validate.assert_not_called()
 
+    def test_invalid_model_key_keeps_authenticated_session_active(self):
+        session = self.add_session(api_key="")
+        with patch.object(api, "validate_api_key", return_value=(False, "Invalid model API key")):
+            response = self.client.post("/api/session/model-key", json={"api_key": "invalid-key"})
+
+        self.assertEqual(response.status_code, 422)
+        self.assertEqual(response.json()["detail"], "Invalid model API key")
+        self.assertEqual(self.client.get("/api/session").status_code, 200)
+        self.assertTrue(self.client.get("/api/session").json()["authenticated"])
+        self.assertEqual(session.api_key, "")
+
     def test_queued_submission_scores_with_key_captured_at_enqueue(self):
         from llm_config import _LLM_CREDENTIALS
 

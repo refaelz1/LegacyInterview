@@ -925,7 +925,7 @@ function App() {
       </header>
 
       {error && <div className="global-notice notice-error" role="alert"><AlertCircle size={17} />{error}<button className="notice-dismiss" onClick={() => setError("")} aria-label="Dismiss"><XCircle size={16} /></button></div>}
-      {!hasModelAccess && <div className="global-notice notice-warning keyless-notice" role="status">
+      {!hasModelAccess && <div className="keyless-notice notice notice-warning" role="status">
         <span className="keyless-notice-icon"><KeyRound size={18} /></span>
         <div className="keyless-notice-copy">
           <strong>Limited access without a model key</strong>

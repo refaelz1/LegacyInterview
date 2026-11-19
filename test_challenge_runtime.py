@@ -77,6 +77,7 @@ class ChallengeRuntimeTests(unittest.TestCase):
             (source_private / "challenge_run_public.py").write_text("public runner\n", encoding="utf-8")
             (source_private / "challenge_run_secret.py").write_text("secret runner\n", encoding="utf-8")
             (source_private / "secret_tests.json").write_text('{"secret_tests": []}', encoding="utf-8")
+            (source / "sample.py").write_text("def broken(): return 1\n", encoding="utf-8")
 
             round_info = create_challenge_round(source, timer_minutes=30)
             first_path, first_round = create_challenge_from_round(round_info["round_id"], str(uuid4()))
@@ -89,6 +90,8 @@ class ChallengeRuntimeTests(unittest.TestCase):
             self.assertNotIn("original_bug_func_source", visible_state)
             self.assertFalse((Path(first_path) / "detailed_explanation.txt").exists())
             self.assertEqual(first_workspace.original_code, "def broken(): return 1\n")
+            self.assertEqual((source / "sample.py").read_text(encoding="utf-8"), "def broken(): return 1\n")
+            self.assertEqual(first_workspace.read_file("sample.py"), "def broken(): return None\n")
 
             self.assertEqual(first_round["artifact_hash"], second_round["artifact_hash"])
             self.assertEqual(first_round["tests_hash"], second_round["tests_hash"])

@@ -199,10 +199,16 @@ describe("React challenge experience", () => {
     expect(screen.getByText(/without a key, access is very limited/i)).toBeTruthy();
     await user.click(screen.getByRole("button", { name: /continue with limited access/i }));
     expect(await screen.findByRole("button", { name: /join round/i })).toBeTruthy();
-    expect(screen.getByText("Limited access without a model key")).toBeTruthy();
+    const limitedNoticeTitle = screen.getByText("Limited access without a model key");
+    expect(limitedNoticeTitle.closest(".keyless-notice")?.classList.contains("global-notice")).toBe(false);
     expect(screen.getByText(/you can join existing challenges, run tests and submit/i)).toBeTruthy();
     expect(screen.queryByLabelText(/public github repository/i)).toBeNull();
     expect(screen.getByText(/challenge creation, ai chat\/hints, and ai review are disabled/i)).toBeTruthy();
+
+    await user.click(screen.getByRole("button", { name: /connect model key/i }));
+    expect(await screen.findByLabelText("OpenAI API key")).toBeTruthy();
+    expect(screen.getByPlaceholderText("Paste round code")).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
 
     cleanup();
     render(<App />);
@@ -233,6 +239,23 @@ describe("React challenge experience", () => {
 
     expect(mocks.saveModelKey).toHaveBeenCalledWith("valid-key");
     expect(await screen.findByLabelText(/public github repository/i)).toBeTruthy();
+  });
+
+  it("keeps keyless access active when the entered model key is rejected", async () => {
+    const user = userEvent.setup();
+    mocks.config.mockResolvedValue({ hf_oauth: true, google_oauth: false, dev_login: false, dev_diagnostics: false, model_key_configured: false, course_mode: false, approved_repositories: [] });
+    mocks.session.mockResolvedValue({ authenticated: true, identity, role: "student", has_model_key: false, workspace_id: null });
+    mocks.saveModelKey.mockRejectedValue(new Error("Invalid model API key"));
+    render(<App />);
+
+    await user.click(await screen.findByRole("button", { name: /continue with limited access/i }));
+    await user.click(screen.getByRole("button", { name: /connect model key/i }));
+    await user.type(screen.getByLabelText("OpenAI API key"), "invalid-key");
+    await user.click(screen.getByRole("button", { name: /validate and connect/i }));
+
+    expect((await screen.findByRole("alert")).textContent).toContain("Invalid model API key");
+    expect(screen.getByRole("button", { name: /join round/i })).toBeTruthy();
+    expect(screen.queryByRole("heading", { name: "Enter the lab" })).toBeNull();
   });
 
   it("lets instructors manage rounds and choose only approved repositories", async () => {

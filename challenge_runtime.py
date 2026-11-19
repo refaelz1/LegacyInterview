@@ -246,6 +246,12 @@ def create_challenge_round(
     private_state_path.write_text(json.dumps(private_state, indent=2, ensure_ascii=False), encoding="utf-8")
     private_state_path.chmod(0o600)
     state_path.write_text(json.dumps(_student_visible_state(private_state), indent=2, ensure_ascii=False), encoding="utf-8")
+    round_workspace = ChallengeWorkspace(template)
+    if challenge.sabotaged_files:
+        for relative_path, received_code in challenge.sabotaged_files.items():
+            round_workspace.write_file(relative_path, received_code)
+    else:
+        round_workspace.reset_target()
     (template / "detailed_explanation.txt").unlink(missing_ok=True)
     artifact_hash, tests_hash = _round_hashes(template, private_workspace_dir(template))
     manifest: dict[str, str | int] = {
