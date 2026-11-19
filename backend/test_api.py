@@ -71,6 +71,23 @@ class BackendApiTests(unittest.TestCase):
         self.assertEqual(self.client.get("/api/session").json(), {"authenticated": False})
         self.assertEqual(self.client.get("/api/challenge").status_code, 401)
 
+    def test_job_poll_includes_progress_percentage_and_message(self):
+        session = self.add_session()
+        job_id = str(uuid4())
+        api.app.state.jobs[job_id] = api.ChallengeJob(
+            job_id=job_id,
+            owner_session_id=session.session_id,
+            status="running",
+            progress=50,
+            message="Generating bugs and test cases",
+        )
+
+        response = self.client.get(f"/api/jobs/{job_id}")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["progress"], 50)
+        self.assertEqual(response.json()["message"], "Generating bugs and test cases")
+
     def test_expired_session_is_rejected(self):
         session = self.add_session()
         session.expires_at = 0

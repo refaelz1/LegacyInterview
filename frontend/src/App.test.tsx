@@ -121,6 +121,32 @@ describe("React challenge experience", () => {
     expect(screen.getByRole("button", { name: "Retry connection" })).toBeTruthy();
   });
 
+  it("shows the generation stage and percentage while a challenge job is running", async () => {
+    const user = userEvent.setup();
+    let finishChallenge!: (result: typeof challenge) => void;
+    const pendingChallenge = new Promise<typeof challenge>((resolve) => { finishChallenge = resolve; });
+    mocks.config.mockResolvedValue({ hf_oauth: false, google_oauth: false, dev_login: false, dev_diagnostics: false, model_key_configured: true, course_mode: false, approved_repositories: [] });
+    mocks.session.mockResolvedValue({ authenticated: true, identity, role: "student", has_model_key: true, workspace_id: null });
+    mocks.startChallenge.mockResolvedValue({ job_id: "challenge-job", status: "queued" });
+    mocks.waitForChallenge.mockImplementationOnce((_jobId, onProgress) => {
+      onProgress("running", 50, "Generating bugs and test cases");
+      return pendingChallenge;
+    });
+    render(<App />);
+
+    await user.click(await screen.findByRole("button", { name: /start challenge/i }));
+
+    const progressbar = await screen.findByRole("progressbar", { name: "Challenge setup progress" });
+    expect(progressbar.getAttribute("aria-valuenow")).toBe("50");
+    expect(screen.getByText("Generating bugs and test cases")).toBeTruthy();
+
+    await act(async () => {
+      finishChallenge(challenge);
+      await pendingChallenge;
+    });
+    expect(await screen.findByRole("heading", { name: "src/demo.py" })).toBeTruthy();
+  });
+
   it("shows local diagnosis with the target function and suggested diff", async () => {
     const user = userEvent.setup();
     mocks.config.mockResolvedValue({ hf_oauth: false, google_oauth: false, dev_login: true, dev_diagnostics: false, model_key_configured: true, course_mode: false, approved_repositories: [] });
@@ -157,6 +183,44 @@ describe("React challenge experience", () => {
     await user.click(screen.getByRole("button", { name: /request instructor access/i }));
     expect(mocks.requestInstructorAccess).toHaveBeenCalledWith("");
     expect(await screen.findByText(/request is pending review/i)).toBeTruthy();
+  });
+
+  it("lets a keyless course student join an existing round with AI tools disabled", async () => {
+    const user = userEvent.setup();
+    mocks.config.mockResolvedValue({ hf_oauth: false, google_oauth: true, dev_login: false, dev_diagnostics: false, model_key_configured: false, course_mode: true, approved_repositories: [] });
+    mocks.session.mockResolvedValue({ authenticated: true, identity, role: "student", has_model_key: false, workspace_id: null });
+    mocks.startChallenge.mockResolvedValue({ job_id: "join-job", status: "queued" });
+    mocks.waitForChallenge.mockResolvedValue(challenge);
+    render(<App />);
+
+    expect(await screen.findByRole("button", { name: /join round/i })).toBeTruthy();
+    expect(screen.queryByRole("heading", { name: "Connect a model key" })).toBeNull();
+    expect(screen.queryByLabelText(/public github repository/i)).toBeNull();
+    expect(screen.getByText(/challenge creation, ai chat\/hints, and ai review are disabled/i)).toBeTruthy();
+
+    await user.type(screen.getByPlaceholderText("Paste round code"), "round-123");
+    await user.click(screen.getByRole("button", { name: /join round/i }));
+    expect(await screen.findByRole("heading", { name: "src/demo.py" })).toBeTruthy();
+    expect((screen.getByPlaceholderText(/ask about an unexpected result/i) as HTMLTextAreaElement).disabled).toBe(true);
+    expect(screen.getByText("AI chat and hints are unavailable without a model API key.")).toBeTruthy();
+  });
+
+  it("allows connecting a model key later after choosing keyless access", async () => {
+    const user = userEvent.setup();
+    mocks.config.mockResolvedValue({ hf_oauth: true, google_oauth: false, dev_login: false, dev_diagnostics: false, model_key_configured: false, course_mode: false, approved_repositories: [] });
+    mocks.session
+      .mockResolvedValueOnce({ authenticated: true, identity, role: "student", has_model_key: false, workspace_id: null })
+      .mockResolvedValue({ authenticated: true, identity, role: "student", has_model_key: true, workspace_id: null });
+    mocks.saveModelKey.mockResolvedValue({ status: "saved" });
+    render(<App />);
+
+    await user.click(await screen.findByRole("button", { name: /continue without a key/i }));
+    await user.click(await screen.findByRole("button", { name: /connect model key/i }));
+    await user.type(screen.getByLabelText("OpenAI API key"), "valid-key");
+    await user.click(screen.getByRole("button", { name: /validate and connect/i }));
+
+    expect(mocks.saveModelKey).toHaveBeenCalledWith("valid-key");
+    expect(await screen.findByLabelText(/public github repository/i)).toBeTruthy();
   });
 
   it("lets instructors manage rounds and choose only approved repositories", async () => {
@@ -297,7 +361,7 @@ describe("React challenge experience", () => {
     await user.type(screen.getByPlaceholderText(/ask about an unexpected result/i), "Why does it fail?");
     await user.click(screen.getByRole("button", { name: /send question/i }));
     expect(await screen.findByText("Check the return branch.")).toBeTruthy();
-    expect(screen.getByText("1/5 hints")).toBeTruthy();
+    expect(screen.getAllByText("1/5 hints")).toHaveLength(2);
 
     await user.click(screen.getByRole("button", { name: /submit fix/i }));
     const expectedFix = await screen.findByText("Expected changes");
@@ -405,7 +469,7 @@ describe("React challenge experience", () => {
     });
 
     expect(await screen.findByText(response.response)).toBeTruthy();
-    expect(screen.getByText("1/5 hints")).toBeTruthy();
+    expect(screen.getAllByText("1/5 hints")).toHaveLength(2);
     expect((input as HTMLTextAreaElement).disabled).toBe(false);
     expect(mocks.hint).toHaveBeenCalledOnce();
   }, 10000);

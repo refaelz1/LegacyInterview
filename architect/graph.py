@@ -1,3 +1,5 @@
+from collections.abc import Callable
+
 from langgraph.graph import StateGraph, END
 from langchain_core.runnables import RunnableLambda
 
@@ -17,6 +19,30 @@ from architect.nodes import (
 )
 
 
+_PROGRESS_STEPS = {
+    "clone_repo": (5, "Cloning repository"),
+    "map_files": (14, "Finding Python files and candidate functions"),
+    "sabotage_init": (26, "Generating bugs and test cases"),
+    "inflate_hierarchy": (56, "Building the challenge call chain"),
+    "obfuscation_level_1": (66, "Applying refactoring camouflage"),
+    "obfuscation_level_2": (74, "Applying control-flow transformations"),
+    "verify_sabotage": (84, "Verifying generated tests"),
+    "add_misleading_comments": (91, "Preparing challenge instructions"),
+    "overwrite_file": (95, "Writing challenge files"),
+    "deploy": (97, "Preparing private tests"),
+    "done": (99, "Finalizing challenge"),
+}
+
+
+def _tracked_node(node_name: str, node: Callable, progress_callback: Callable | None) -> RunnableLambda:
+    def run(state):
+        if progress_callback:
+            progress_callback(*_PROGRESS_STEPS[node_name])
+        return node(state)
+
+    return RunnableLambda(run)
+
+
 def _route_after_inflation(state: ArchitectState) -> str:
     """If refactoring enabled, apply obfuscation; otherwise skip to verify."""
     if state["refactoring_enabled"]:
@@ -24,27 +50,27 @@ def _route_after_inflation(state: ArchitectState) -> str:
     return "verify_sabotage"
 
 
-def build_graph() -> StateGraph:
+def build_graph(progress_callback: Callable[[int, str], None] | None = None) -> StateGraph:
     builder = StateGraph(ArchitectState)
 
     # Phase 1: Environment & Discovery
-    builder.add_node("clone_repo",          RunnableLambda(node_clone_repo))
-    builder.add_node("map_files",           RunnableLambda(node_map_files))
+    builder.add_node("clone_repo",          _tracked_node("clone_repo", node_clone_repo, progress_callback))
+    builder.add_node("map_files",           _tracked_node("map_files", node_map_files, progress_callback))
 
     # Phase 2: Sabotage
-    builder.add_node("sabotage_init",       RunnableLambda(node_sabotage_init))
-    builder.add_node("inflate_hierarchy",   RunnableLambda(node_inflate_hierarchy))
+    builder.add_node("sabotage_init",       _tracked_node("sabotage_init", node_sabotage_init, progress_callback))
+    builder.add_node("inflate_hierarchy",   _tracked_node("inflate_hierarchy", node_inflate_hierarchy, progress_callback))
 
     # Phase 3: Optional Refactoring (if enabled)
-    builder.add_node("obfuscation_level_1", RunnableLambda(node_obfuscation_level_1))
-    builder.add_node("obfuscation_level_2", RunnableLambda(node_obfuscation_level_2))
+    builder.add_node("obfuscation_level_1", _tracked_node("obfuscation_level_1", node_obfuscation_level_1, progress_callback))
+    builder.add_node("obfuscation_level_2", _tracked_node("obfuscation_level_2", node_obfuscation_level_2, progress_callback))
 
     # Phase 4: Verification & Deployment
-    builder.add_node("verify_sabotage",     RunnableLambda(node_verify_sabotage))
-    builder.add_node("add_misleading_comments", RunnableLambda(node_add_misleading_comments))
-    builder.add_node("overwrite_file",      RunnableLambda(node_overwrite_file))
-    builder.add_node("deploy",              RunnableLambda(node_deploy))
-    builder.add_node("done",                RunnableLambda(node_done))
+    builder.add_node("verify_sabotage",     _tracked_node("verify_sabotage", node_verify_sabotage, progress_callback))
+    builder.add_node("add_misleading_comments", _tracked_node("add_misleading_comments", node_add_misleading_comments, progress_callback))
+    builder.add_node("overwrite_file",      _tracked_node("overwrite_file", node_overwrite_file, progress_callback))
+    builder.add_node("deploy",              _tracked_node("deploy", node_deploy, progress_callback))
+    builder.add_node("done",                _tracked_node("done", node_done, progress_callback))
 
     # Edges
     builder.set_entry_point("clone_repo")

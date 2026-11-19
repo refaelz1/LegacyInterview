@@ -50,6 +50,7 @@ function App() {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState("");
+  const [progress, setProgress] = useState(0);
   const [challenge, setChallenge] = useState<ChallengeData | null>(null);
   const [selectedFile, setSelectedFile] = useState("");
   const [code, setCode] = useState("");
@@ -78,6 +79,8 @@ function App() {
   const [diagnosis, setDiagnosis] = useState<DevDiagnosis | null>(null);
   const [name, setName] = useState("");
   const [apiKey, setApiKey] = useState("");
+  const [keyEntryOpen, setKeyEntryOpen] = useState(false);
+  const [continueWithoutModelKey, setContinueWithoutModelKey] = useState(false);
   const [editorReady, setEditorReady] = useState(false);
   const editorRef = useRef<EditorHandle | null>(null);
   const [repoUrl, setRepoUrl] = useState("https://github.com/mahmoud/boltons");
@@ -96,6 +99,7 @@ function App() {
   const [reflectionIndependent, setReflectionIndependent] = useState(3);
   const [reflectionExplanation, setReflectionExplanation] = useState("");
   const [reflectionSaved, setReflectionSaved] = useState(false);
+  const hasModelAccess = Boolean(session?.has_model_key || config?.model_key_configured);
 
   const scoreColor = useMemo(() => {
     if (!submission) return "var(--accent)";
@@ -300,6 +304,8 @@ function App() {
       await api.saveModelKey(apiKey);
       const nextSession = await api.session();
       setSession(nextSession);
+      setKeyEntryOpen(false);
+      setContinueWithoutModelKey(false);
       setApiKey("");
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Key validation failed");
@@ -315,6 +321,8 @@ function App() {
       await api.logout();
       setSession({ authenticated: false });
       setIdentity(null);
+      setContinueWithoutModelKey(false);
+      setKeyEntryOpen(false);
       setChallenge(null);
       setSubmission(null);
       setDiagnosis(null);
@@ -370,8 +378,13 @@ function App() {
 
   async function handleStartChallenge(event: React.FormEvent) {
     event.preventDefault();
+    if (!hasModelAccess) {
+      setError("A model API key is required to create a challenge. You can still join an existing round.");
+      return;
+    }
     setError("");
     setBusy(true);
+    setProgress(1);
     setStatus("Preparing challenge");
     try {
       const { job_id: jobId } = await api.startChallenge({
@@ -382,12 +395,18 @@ function App() {
         debug_mode: debugMode,
         timer_minutes: timerMinutes,
       });
-      activateChallenge(await waitForChallenge(jobId, setStatus));
+      const created = await waitForChallenge(jobId, (_jobStatus, nextProgress, message) => {
+        if (typeof nextProgress === "number") setProgress(nextProgress);
+        setStatus(message || "Preparing challenge");
+      });
+      await new Promise((resolve) => window.setTimeout(resolve, 400));
+      activateChallenge(created);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Challenge generation failed");
     } finally {
       setBusy(false);
       setStatus("");
+      setProgress(0);
     }
   }
 
@@ -395,15 +414,22 @@ function App() {
     if (!roundCode.trim()) return;
     setError("");
     setBusy(true);
+    setProgress(1);
     setStatus("Loading shared challenge");
     try {
       const { job_id: jobId } = await api.startChallenge({ round_id: roundCode.trim() });
-      activateChallenge(await waitForChallenge(jobId, setStatus));
+      const created = await waitForChallenge(jobId, (_jobStatus, nextProgress, message) => {
+        if (typeof nextProgress === "number") setProgress(nextProgress);
+        setStatus(message || "Loading shared challenge");
+      });
+      await new Promise((resolve) => window.setTimeout(resolve, 400));
+      activateChallenge(created);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Could not join this challenge round");
     } finally {
       setBusy(false);
       setStatus("");
+      setProgress(0);
     }
   }
 
@@ -698,6 +724,7 @@ function App() {
       const [nextAccess, nextSession] = await Promise.all([api.courseAccess(), api.session()]);
       setCourseAccess(nextAccess);
       setSession(nextSession);
+      setContinueWithoutModelKey(false);
       if (nextAccess.is_course_admin) {
         setCourseAccessRequests((await api.courseAccessRequests()).requests);
       } else {
@@ -829,19 +856,20 @@ function App() {
     );
   }
 
-  if (!session.has_model_key && !config.model_key_configured) {
+  if (!hasModelAccess && !config.course_mode && !continueWithoutModelKey) {
     return (
       <main className="key-screen">
         <div className="key-card">
           <div className="brand-mark"><ShieldCheck size={20} /></div>
           <p className="eyebrow">ONE-TIME SESSION SETUP</p>
           <h1>Connect a model key</h1>
-          <p className="muted-copy">Your Hugging Face identity is connected. Add an OpenAI or Groq key for this session; it will be cleared when you sign out.</p>
+          <p className="muted-copy">Add an OpenAI API key for challenge creation, chat, hints, and AI review. It stays in this session and is cleared when you sign out.</p>
           {error && <div className="notice notice-error" role="alert"><AlertCircle size={17} />{error}</div>}
           <form className="stack-form" onSubmit={handleSaveModelKey}>
             <label>Model API key<input value={apiKey} onChange={(event) => setApiKey(event.target.value)} type="password" autoComplete="off" required /></label>
             <button className="button button-primary" disabled={busy}>{busy ? <LoaderCircle className="spin" size={16} /> : <ShieldCheck size={16} />}Validate for this session</button>
           </form>
+          <button className="text-button" onClick={() => setContinueWithoutModelKey(true)}>Continue without a key to join existing challenges</button>
           <button className="text-button" onClick={() => void handleLogout()}>Sign out</button>
         </div>
       </main>
@@ -857,6 +885,8 @@ function App() {
       </header>
 
       {error && <div className="global-notice notice-error" role="alert"><AlertCircle size={17} />{error}<button className="notice-dismiss" onClick={() => setError("")} aria-label="Dismiss"><XCircle size={16} /></button></div>}
+      {!hasModelAccess && <div className="global-notice notice-warning" role="status">No model key connected. Existing-round access, tests, and submissions are available; AI features are off.<button className="subtle-button" onClick={() => setKeyEntryOpen((open) => !open)}>{keyEntryOpen ? "Close" : "Connect model key"}</button></div>}
+      {keyEntryOpen && !hasModelAccess && <form className="key-entry-form stack-form" onSubmit={handleSaveModelKey}><label>OpenAI API key<input value={apiKey} onChange={(event) => setApiKey(event.target.value)} type="password" autoComplete="off" required /></label><div className="key-entry-actions"><button className="button button-primary" disabled={busy}>{busy ? <LoaderCircle className="spin" size={16} /> : <ShieldCheck size={16} />}Validate and connect</button><button type="button" className="button button-secondary" onClick={() => { setKeyEntryOpen(false); setApiKey(""); }}>Cancel</button></div></form>}
 
       {historyOpen && renderHistoryPanel()}
 
@@ -868,6 +898,8 @@ function App() {
           {config.course_mode && session.is_course_admin && <section className="instructor-dashboard access-review-panel"><div className="panel-heading"><div><p className="eyebrow">ACCESS REVIEW</p><h2>Instructor requests</h2></div><button className="button button-secondary" onClick={() => void handleLoadCourseAccess()} disabled={courseAccessLoading}>Refresh requests</button></div>{courseAccessError && <p className="notice notice-error" role="alert">{courseAccessError}</p>}{courseAccessRequests.length ? courseAccessRequests.map((accessRequest) => <article className="managed-round" key={accessRequest.request_id}><div className="managed-round-heading"><div><strong>{accessRequest.display_name}</strong><span>{accessRequest.auth_provider} · {accessRequest.provider_user_id}</span></div><small>{accessRequest.requested_at ? new Date(accessRequest.requested_at).toLocaleDateString() : ""}</small></div>{accessRequest.reason && <p>{accessRequest.reason}</p>}<div className="managed-round-actions"><button className="button button-secondary" onClick={() => void handleReviewCourseAccessRequest(accessRequest.request_id, "approved")} disabled={courseAccessLoading}>Approve</button><button className="button button-secondary" onClick={() => void handleReviewCourseAccessRequest(accessRequest.request_id, "rejected")} disabled={courseAccessLoading}>Reject</button></div></article>) : <p>No pending instructor requests.</p>}</section>}
           <form className="setup-panel" onSubmit={handleStartChallenge}>
             <div className="round-join-row"><label>Join a shared class challenge<input value={roundCode} onChange={(event) => setRoundCode(event.target.value)} placeholder="Paste round code" /></label><button type="button" className="button button-secondary" onClick={() => void handleJoinRound()} disabled={busy || !roundCode.trim()}>{busy ? <LoaderCircle className="spin" size={16} /> : null}Join round</button></div>
+            {!hasModelAccess && <p className="muted-copy" role="status">Without a model key, you can join existing challenges, run tests, and submit. Challenge creation, AI chat/hints, and AI review are disabled.</p>}
+            {hasModelAccess && <>
             <div className="round-divider">{config.course_mode ? "CREATE A PERSONAL CHALLENGE" : "OR CREATE A NEW CHALLENGE"}</div>
             {config.course_mode && <p className="muted-copy">Personal challenges stay private. Instructors can publish a separate shared round.</p>}
             <label className="field-wide">Public GitHub repository<input value={repoUrl} onChange={(event) => setRepoUrl(event.target.value)} placeholder="https://github.com/owner/repository" required /><small>{config.course_mode ? "Personal and instructor-created shared challenges accept any public GitHub repository." : "Use a public GitHub repository."}</small></label>
@@ -879,7 +911,8 @@ function App() {
             <div className="option-row"><div><strong>Debug mode</strong><small>Show more generation details</small></div><button type="button" className={`switch ${debugMode ? "switch-on" : ""}`} role="switch" aria-checked={debugMode} onClick={() => setDebugMode((value) => !value)}><span /></button></div>
             <label>Time limit in minutes<input type="number" min={0} max={120} step={5} value={timerMinutes} onChange={(event) => setTimerMinutes(Math.min(120, Math.max(0, Number(event.target.value))))} /><small>Set to 0 for no timer</small></label>
             <button className="button button-primary start-button" disabled={busy}>{busy ? <LoaderCircle className="spin" size={17} /> : <Sparkles size={17} />}Start challenge<ChevronRight size={17} /></button>
-            {busy && <div className="progress-copy"><span className="progress-dot" />{status || "Preparing repository and challenge…"}<small>This can take a minute or two.</small></div>}
+            {busy && <div className="progress-copy" role="status"><div className="progress-label"><span>{status || "Preparing challenge"}</span><strong>{progress}%</strong></div><div className="progress-track" role="progressbar" aria-label="Challenge setup progress" aria-valuemin={0} aria-valuemax={100} aria-valuenow={progress}><span style={{ width: `${progress}%` }} /></div><small>Progress updates as each generation step starts.</small></div>}
+            </>}
           </form>
         </main>
       )}
@@ -904,7 +937,7 @@ function App() {
 
           <aside className="side-column">
             <section className="brief-panel"><div className="panel-heading"><div><p className="eyebrow">CHALLENGE BRIEF</p><h2>Mission notes</h2></div><CircleHelp size={17} /></div><div className="brief-content">{challenge.readme.split("\n").slice(0, 25).map((line, index) => line.startsWith("#") ? <h3 key={index}>{line.replace(/^#+\s*/, "")}</h3> : line.startsWith("-") ? <p className="brief-bullet" key={index}>{line.replace(/^-\s*/, "")}</p> : line ? <p key={index}>{line}</p> : null)}</div><details className="summary-details"><summary>Generation summary</summary><pre>{challenge.challenge_summary || "No summary available."}</pre></details></section>
-            <section className="hint-panel"><div className="hint-heading"><div className="hint-icon"><Lightbulb size={17} /></div><div><p className="eyebrow">AI DEBUGGING PARTNER</p><h2>Hints & questions</h2>{challenge.confirmation_pending && <span className="hint-confirmation-status" role="status">Confirmation needed: reply yes or no</span>}</div><span className="hint-count">{session.hints_used ?? challenge.hints_used ?? 0}/5</span></div><div className="hint-messages" aria-live="polite">{messages.length === 0 ? <div className="empty-chat"><MessageSquareText size={23} /><p>Describe what you tried or ask a question about the code.</p><span>Hints count toward your final score.</span></div> : messages.map((item, index) => <div className={`chat-message ${item.role === "user" ? "chat-user" : "chat-assistant"}`} key={`${index}-${item.role}`}><span className="chat-role">{item.role === "user" ? identity.display_name : "CODE PARTNER"}{item.gave_hint && <em>HINT</em>}</span><p>{item.content}</p></div>)}</div>{hintResult && <div className="penalty-note">Cumulative hint penalty: <strong>−{hintResult.penalty} points</strong></div>}<form className="chat-form" onSubmit={handleSendHint}><textarea value={message} onChange={(event) => setMessage(event.target.value)} onKeyDown={handleHintKeyDown} placeholder="Ask about an unexpected result…" rows={2} disabled={busy} /><button className="send-button" type="submit" disabled={busy || !message.trim()} aria-label="Send question">{busy ? <LoaderCircle className="spin" size={17} /> : <Send size={17} />}</button></form></section>
+                      <section className="hint-panel"><div className="hint-heading"><div className="hint-icon"><Lightbulb size={17} /></div><div><p className="eyebrow">AI DEBUGGING PARTNER</p><h2>Hints & questions</h2>{challenge.confirmation_pending && <span className="hint-confirmation-status" role="status">Confirmation needed: reply yes or no</span>}</div><span className="hint-count">{session.hints_used ?? challenge.hints_used ?? 0}/5 hints</span></div><div className="hint-messages" aria-live="polite">{messages.length === 0 ? <div className="empty-chat"><MessageSquareText size={23} /><p>Describe what you tried or ask a question about the code.</p><span>Hints count toward your final score.</span></div> : messages.map((item, index) => <div className={`chat-message ${item.role === "user" ? "chat-user" : "chat-assistant"}`} key={`${index}-${item.role}`}><span className="chat-role">{item.role === "user" ? identity.display_name : "CODE PARTNER"}{item.gave_hint && <em>HINT</em>}</span><p>{item.content}</p></div>)}</div>{hintResult && <div className="penalty-note">Cumulative hint penalty: <strong>−{hintResult.penalty} points</strong></div>}{!hasModelAccess && <p className="muted-copy" role="status">AI chat and hints are unavailable without a model API key.</p>}<form className="chat-form" onSubmit={handleSendHint}><textarea value={message} onChange={(event) => setMessage(event.target.value)} onKeyDown={handleHintKeyDown} placeholder="Ask about an unexpected result…" rows={2} disabled={busy || !hasModelAccess} /><button className="send-button" type="submit" disabled={busy || !hasModelAccess || !message.trim()} aria-label="Send question">{busy ? <LoaderCircle className="spin" size={17} /> : <Send size={17} />}</button></form></section>
           </aside>
         </main>
       )}
@@ -922,7 +955,8 @@ function App() {
               <div><span>Hint penalty</span><strong>−{submission.hint_penalty}</strong></div>
               {(submission.scope_penalty ?? 0) > 0 && <div><span>Unrelated code changes{submission.unrelated_functions?.length ? ` · ${submission.unrelated_functions.join(", ")}` : ""}</span><strong>−{submission.scope_penalty}</strong></div>}
             </div>
-            {submission.llm_review_status === "not_requested" && <div className="score-review-action"><button className="button button-secondary" onClick={() => void handleRequestScoreReview()} disabled={busy}><Sparkles size={16} />Request AI review{quota?.enabled ? " · 2 units" : ""}</button>{quota?.enabled && <small>Optional and advisory only. {quota.units_remaining} units remain; this review uses 2.</small>}</div>}
+                        {submission.llm_review_status === "not_requested" && hasModelAccess && <div className="score-review-action"><button className="button button-secondary" onClick={() => void handleRequestScoreReview()} disabled={busy}><Sparkles size={16} />Request AI review{quota?.enabled ? " · 2 units" : ""}</button>{quota?.enabled && <small>Optional and advisory only. {quota.units_remaining} units remain; this review uses 2.</small>}</div>}
+                        {submission.llm_review_status === "not_requested" && !hasModelAccess && <p className="muted-copy" role="status">AI review is unavailable without a model API key. This score uses deterministic tests only.</p>}
             {submission.llm_review_status === "processing" && <p className="muted-copy" role="status">An advisory review is already processing.</p>}
             {submission.llm_review_status === "failed" && <p className="muted-copy" role="status">The advisory review failed after its usage was reserved and cannot be retried.</p>}
             {submission.llm_review_status === "not_applicable" && <p className="muted-copy">No injected bug function was changed, so no advisory review was needed.</p>}

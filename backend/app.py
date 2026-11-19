@@ -128,6 +128,8 @@ class ChallengeJob:
     kind: str = "challenge"
     status: str = "queued"
     error: str = ""
+    progress: int = 0
+    message: str = "Queued"
     result: dict[str, Any] = field(default_factory=dict)
     created_at: float = field(default_factory=time.time)
 
@@ -538,12 +540,15 @@ def _run_challenge_job(
     if job is None or session is None:
         return
     job.status = "running"
+    _set_challenge_job_progress(job, 2, "Checking challenge setup")
     try:
         if not payload.round_id:
             _require_model_key(session)
         workspace_id = str(uuid4())
         if payload.round_id:
+            _set_challenge_job_progress(job, 12, "Loading shared challenge snapshot")
             workspace_path, round_info = create_challenge_from_round(payload.round_id, workspace_id, _course_id())
+            _set_challenge_job_progress(job, 68, "Preparing your isolated workspace")
             timer_minutes = int(round_info.get("timer_minutes", 0))
         else:
             with llm_api_key_context(captured_api_key):
@@ -554,8 +559,10 @@ def _run_challenge_job(
                     refactoring_enabled=payload.refactoring_enabled,
                     debug_mode=payload.debug_mode,
                     workspace_id=workspace_id,
+                    progress_callback=lambda progress, message: _set_challenge_job_progress(job, progress, message),
                 )
             timer_minutes = payload.timer_minutes
+        _set_challenge_job_progress(job, 98, "Loading challenge into your workspace")
         workspace = ChallengeWorkspace(workspace_path)
         _append_workspace_event_best_effort(
             workspace_path,
@@ -600,14 +607,22 @@ def _run_challenge_job(
             "storage_warning": session.progress_storage_warning,
         }
         job.status = "completed"
+        job.progress = 100
+        job.message = "Challenge ready"
     except Exception as exc:
         logger.exception("Challenge generation failed for job %s", job_id)
         job.error = llm_quota_error_message(exc) or f"Challenge generation failed ({type(exc).__name__}). Check the server logs and try again."
+        job.message = "Challenge setup failed"
         job.status = "failed"
     finally:
         with session.thread_lock:
             if session.active_job_id == job_id:
                 session.active_job_id = None
+
+
+def _set_challenge_job_progress(job: ChallengeJob, progress: int, message: str) -> None:
+    job.progress = max(job.progress, max(0, min(99, int(progress))))
+    job.message = str(message)[:160]
 
 
 def _google_oauth_credentials() -> tuple[str, str]:
@@ -1142,7 +1157,15 @@ def get_job(job_id: str, request: Request, session: UserSession = Depends(requir
     job = request.app.state.jobs.get(job_id)
     if job is None or job.owner_session_id != session.session_id:
         raise HTTPException(status_code=404, detail="Job not found")
-    return {"job_id": job.job_id, "kind": job.kind, "status": job.status, "error": job.error, "result": job.result}
+    return {
+        "job_id": job.job_id,
+        "kind": job.kind,
+        "status": job.status,
+        "error": job.error,
+        "progress": job.progress,
+        "message": job.message,
+        "result": job.result,
+    }
 
 
 @app.get("/api/challenge")

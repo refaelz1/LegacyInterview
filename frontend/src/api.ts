@@ -124,6 +124,8 @@ export type ApiJob<T> = {
   kind: "challenge" | "submission" | "score_review";
   status: "queued" | "running" | "completed" | "failed";
   error: string;
+  progress: number;
+  message: string;
   result: T;
 };
 
@@ -306,16 +308,22 @@ export const api = {
     request<{ status: string }>(`/api/submissions/${encodeURIComponent(submissionId)}/reflection`, { method: "POST", body: JSON.stringify(reflection) }),
 };
 
-export async function waitForJob<T>(jobId: string, onProgress: (status: string) => void): Promise<T> {
+export async function waitForJob<T>(
+  jobId: string,
+  onProgress: (status: string, progress?: number, message?: string) => void,
+): Promise<T> {
   for (;;) {
     const job = await api.pollJob<T>(jobId);
-    onProgress(job.status);
+    onProgress(job.status, job.progress, job.message);
     if (job.status === "completed") return job.result;
     if (job.status === "failed") throw new Error(job.error || "Challenge operation failed");
     await new Promise((resolve) => window.setTimeout(resolve, 1200));
   }
 }
 
-export function waitForChallenge(jobId: string, onProgress: (status: string) => void): Promise<ChallengeData> {
+export function waitForChallenge(
+  jobId: string,
+  onProgress: (status: string, progress?: number, message?: string) => void,
+): Promise<ChallengeData> {
   return waitForJob<ChallengeData>(jobId, onProgress);
 }

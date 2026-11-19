@@ -8,6 +8,7 @@ import io
 import shutil
 import stat
 import zipfile
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 from pathlib import PurePosixPath
@@ -324,6 +325,7 @@ def create_challenge(
     refactoring_enabled: bool = False,
     debug_mode: bool = False,
     workspace_id: str | None = None,
+    progress_callback: Callable[[int, str], None] | None = None,
 ) -> str:
     """Run the architect graph and persist its result into a challenge workspace."""
     from architect.graph import build_graph
@@ -334,8 +336,8 @@ def create_challenge(
         safe_workspace_id = str(UUID(workspace_id))
         clone_path = str(Path(WORKSPACES_DIR) / safe_workspace_id)
 
-    graph = build_graph()
-    result = graph.invoke({
+    graph = build_graph(progress_callback=progress_callback)
+    initial_state = {
         "github_url": github_url,
         "nesting_level": nesting_level,
         "refactoring_enabled": refactoring_enabled,
@@ -359,7 +361,8 @@ def create_challenge(
         "bug_func_name": "",
         "bug_func_source": "",
         "call_chain": {},
-    })
+    }
+    result = graph.invoke(initial_state)
 
     workspace_path = result["clone_path"]
     target_file_rel = result.get("target_file", "")
@@ -408,6 +411,8 @@ def create_challenge(
     private_state_path.chmod(0o600)
     state_path.write_text(json.dumps(_student_visible_state(challenge_state), indent=2, ensure_ascii=False), encoding="utf-8")
     (Path(workspace_path) / "detailed_explanation.txt").unlink(missing_ok=True)
+    if progress_callback:
+        progress_callback(99, "Finalizing challenge workspace")
     return workspace_path
 
 
