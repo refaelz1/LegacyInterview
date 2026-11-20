@@ -208,16 +208,11 @@ def _restore_challenge_round_archive(
 def create_challenge_round(
     workspace_path: str | Path,
     timer_minutes: int = 0,
-    quota_units_per_student: int = 20,
     chat_messages_per_student: int = 5,
 ) -> dict[str, str | int]:
     """Publish the current challenge and private tests as an immutable local round."""
     from architect.repo_cloner import WORKSPACES_DIR
 
-    if isinstance(quota_units_per_student, bool) or not isinstance(quota_units_per_student, int):
-        raise ValueError("Round quota must be an integer")
-    if not 0 <= quota_units_per_student <= 100:
-        raise ValueError("Round quota must be between 0 and 100 units per student")
     if isinstance(chat_messages_per_student, bool) or not isinstance(chat_messages_per_student, int):
         raise ValueError("Round chat message limit must be an integer")
     if not 0 <= chat_messages_per_student <= 100:
@@ -266,7 +261,7 @@ def create_challenge_round(
         "artifact_hash": artifact_hash,
         "tests_hash": tests_hash,
         "timer_minutes": max(0, min(int(timer_minutes), 120)),
-        "quota_units_per_student": quota_units_per_student,
+        "quota_units_per_student": chat_messages_per_student + 2,
         "chat_messages_per_student": chat_messages_per_student,
     }
     (round_dir / "round.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")

@@ -812,42 +812,40 @@ class BackendApiTests(unittest.TestCase):
 
             instructor = self.add_session(workspace_path=str(source))
             instructor.challenge_timer_minutes = 25
+            saved_manifests = []
             with patch.dict(os.environ, {"COURSE_INSTRUCTOR_IDENTITIES": "development:test-user"}), patch.object(
                 api, "create_challenge_round", wraps=api.create_challenge_round
             ) as create_round, patch.object(
                 api, "create_challenge_round_archive", return_value=b"zip-bundle"
-            ), patch.object(api, "save_challenge_round") as save_round, patch.object(
-                api, "update_challenge_round_settings", side_effect=lambda round_id, *_args, **_kwargs: {
+            ), patch.object(api, "save_challenge_round", side_effect=lambda manifest, *_args: saved_manifests.append(dict(manifest))) as save_round, patch.object(
+                api, "update_challenge_round_settings", side_effect=lambda round_id, *_args, **kwargs: {
                     "round_id": round_id, "timer_minutes": 25,
-                    "chat_messages_per_student": 5, "quota_units_per_student": 80,
+                    "chat_messages_per_student": kwargs["chat_messages_per_student"],
                     "status": "prepared",
                 },
             ) as update_settings:
-                published = self.client.post("/api/challenge-rounds", json={"quota_units_per_student": 35})
-                repeated = self.client.post("/api/challenge-rounds", json={"quota_units_per_student": 80})
+                published = self.client.post("/api/challenge-rounds", json={"chat_messages_per_student": 35})
+                repeated = self.client.post("/api/challenge-rounds", json={"chat_messages_per_student": 80})
             self.assertEqual(published.status_code, 200)
             self.assertEqual(repeated.status_code, 200)
             round_info = published.json()
             self.assertEqual(round_info["persistence"], "supabase")
-            self.assertEqual(round_info["quota_units_per_student"], 35)
+            self.assertEqual(round_info["chat_messages_per_student"], 35)
+            self.assertNotIn("quota_units_per_student", round_info)
             self.assertEqual(repeated.json()["round_id"], round_info["round_id"])
             self.assertEqual(repeated.json()["artifact_hash"], round_info["artifact_hash"])
-            self.assertEqual(repeated.json()["quota_units_per_student"], 80)
-            create_round.assert_called_once_with(str(source), 25, 35, 5)
+            self.assertEqual(repeated.json()["chat_messages_per_student"], 80)
+            self.assertNotIn("quota_units_per_student", repeated.json())
+            create_round.assert_called_once_with(str(source), 25, 35)
             update_settings.assert_called_once()
             save_round.assert_called_once()
-
-            def verify_round_saved(manifest, archive, published_by, course_id):
-                self.assertEqual(manifest["round_id"], round_info["round_id"])
-                self.assertEqual(archive, b"zip-bundle")
-                self.assertEqual(published_by, "development:test-user")
-                self.assertEqual(course_id, "local")
-                self.assertEqual(manifest["quota_units_per_student"], 35)
 
             save_round.assert_called_once_with(
                 save_round.call_args.args[0], b"zip-bundle", "development:test-user", "local"
             )
-            verify_round_saved(*save_round.call_args.args)
+            self.assertEqual(saved_manifests[0]["round_id"], round_info["round_id"])
+            self.assertEqual(saved_manifests[0]["quota_units_per_student"], 37)
+            self.assertEqual(saved_manifests[0]["chat_messages_per_student"], 35)
 
             with patch.dict(os.environ, {"COURSE_INSTRUCTOR_IDENTITIES": "development:test-user"}), patch.object(
                 api, "transition_challenge_round", return_value={"updated": True, "status": "open"}
@@ -899,7 +897,7 @@ class BackendApiTests(unittest.TestCase):
         with patch.object(api, "transition_challenge_round") as transition:
             opened = self.client.post(f"/api/challenge-rounds/{uuid4()}/open")
             closed = self.client.post(f"/api/challenge-rounds/{uuid4()}/close")
-            publish = self.client.post("/api/challenge-rounds", json={"quota_units_per_student": 100})
+            publish = self.client.post("/api/challenge-rounds", json={"chat_messages_per_student": 5})
         self.assertEqual(opened.status_code, 403)
         self.assertEqual(closed.status_code, 403)
         self.assertEqual(publish.status_code, 403)
@@ -1120,12 +1118,12 @@ class BackendApiTests(unittest.TestCase):
         self.assertEqual(reviewed.status_code, 200)
         review_request.assert_called_once_with(request_id, "owner/course-space", session.identity, "approved")
 
-    def test_round_publish_rejects_out_of_range_instructor_quota(self):
+    def test_round_publish_rejects_out_of_range_chat_message_limit(self):
         session = self.add_session(workspace_path="unused-workspace")
         with patch.dict(os.environ, {"COURSE_INSTRUCTOR_IDENTITIES": "development:test-user"}), patch.object(
             api, "create_challenge_round"
         ) as create_round:
-            response = self.client.post("/api/challenge-rounds", json={"quota_units_per_student": 101})
+            response = self.client.post("/api/challenge-rounds", json={"chat_messages_per_student": 101})
         self.assertEqual(response.status_code, 422)
         create_round.assert_not_called()
         self.assertEqual(session.active_job_id, None)
@@ -1253,12 +1251,11 @@ class BackendApiTests(unittest.TestCase):
                 "teacher-2": ("google", "teacher-2"),
             }
             round_ids = {teacher_id: str(uuid4()) for teacher_id in teacher_specs}
-            quota_limit = 6
+            chat_limit = 4
             workspace_rounds = {}
             workspace_owners = {}
             manifests = {}
             round_states = {round_id: "prepared" for round_id in round_ids.values()}
-            quota_usage = {}
             joined_students = set()
             submission_rounds = {}
             participations = {index: [] for index in range(10)}
@@ -1300,12 +1297,11 @@ class BackendApiTests(unittest.TestCase):
                 (private / "challenge_run_secret.py").write_text(runner, encoding="utf-8")
                 (private / "secret_tests.json").write_text(json.dumps({"secret_tests": []}), encoding="utf-8")
 
-            def fake_create_round(workspace_path, timer_minutes, student_quota, chat_limit):
+            def fake_create_round(workspace_path, timer_minutes, round_chat_limit):
                 round_id = workspace_rounds[str(workspace_path)]
                 manifest = dict(manifests[round_id])
                 manifest["timer_minutes"] = timer_minutes
-                manifest["quota_units_per_student"] = student_quota
-                manifest["chat_messages_per_student"] = chat_limit
+                manifest["chat_messages_per_student"] = round_chat_limit
                 return manifest
 
             def fake_transition(round_id, actor, action, course_id):
@@ -1328,30 +1324,11 @@ class BackendApiTests(unittest.TestCase):
                 write_workspace(workspace, round_id)
                 return str(workspace), dict(manifests[round_id])
 
-            def fake_reserve(round_id, identity, operation_type, units, operation_id=None):
-                key = (round_id, identity["provider"], identity["user_id"])
-                used = quota_usage.get(key, 0)
-                if used + units > quota_limit:
-                    return {"reserved": False, "reason": "quota_exhausted", "units_limit": quota_limit, "units_used": used}
-                quota_usage[key] = used + units
-                return {"reserved": True, "units_limit": quota_limit, "units_used": used + units}
-
-            def fake_quota(round_id, identity):
-                key = (round_id, identity["provider"], identity["user_id"])
-                used = quota_usage.get(key, 0)
-                return {"round_id": round_id, "units_limit": quota_limit, "units_used": used, "units_remaining": quota_limit - used}
-
             def fake_upload(record):
                 submission_rounds[record["submission_id"]] = record["challenge"]["round_id"]
                 return True, ""
 
             def fake_claim(submission_id, identity, operation_id):
-                round_id = submission_rounds[submission_id]
-                key = (round_id, identity["provider"], identity["user_id"])
-                used = quota_usage.get(key, 0)
-                if used + 2 > quota_limit:
-                    return {"claimed": False, "reason": "quota_exhausted", "units_limit": quota_limit, "units_used": used}
-                quota_usage[key] = used + 2
                 return {"claimed": True, "status": "processing", "units": 2}
 
             def fake_hint(*, user_message, **kwargs):
@@ -1373,9 +1350,9 @@ class BackendApiTests(unittest.TestCase):
                 api, "transition_challenge_round", side_effect=fake_transition
             ), patch.object(api, "admit_challenge_round", side_effect=fake_admit), patch.object(
                 api, "create_challenge_from_round", side_effect=fake_join_round
-            ), patch.object(api, "reserve_round_llm_quota", side_effect=fake_reserve), patch.object(
-                api, "get_round_llm_quota", side_effect=fake_quota
-            ), patch.object(api, "upload_submission_to_supabase", side_effect=fake_upload), patch.object(
+            ), patch.object(
+                api, "upload_submission_to_supabase", side_effect=fake_upload
+            ), patch.object(
                 api, "claim_submission_score_review", side_effect=fake_claim
             ), patch.object(api, "complete_submission_score_review", return_value={"completed": True}), patch.object(
                 api, "get_hint", side_effect=fake_hint
@@ -1396,7 +1373,7 @@ class BackendApiTests(unittest.TestCase):
                         "artifact_hash": "a" * 64,
                         "tests_hash": "b" * 64,
                         "timer_minutes": 15,
-                        "quota_units_per_student": quota_limit,
+                        "chat_messages_per_student": chat_limit,
                         "status": "prepared",
                     }
                     session = self.add_session(api_key="simulation-key", workspace_path=str(workspace))
@@ -1416,7 +1393,7 @@ class BackendApiTests(unittest.TestCase):
                 for teacher_id, (_provider, _user_id) in teacher_specs.items():
                     teacher = next(session for session in api.app.state.sessions.values() if session.identity.get("user_id") == _user_id)
                     self.client.cookies.set(api.SESSION_COOKIE, teacher.session_id)
-                    published = self.client.post("/api/challenge-rounds", json={"quota_units_per_student": quota_limit})
+                    published = self.client.post("/api/challenge-rounds", json={"chat_messages_per_student": chat_limit})
                     self.assertEqual(published.status_code, 200, published.text)
                     self.assertEqual(published.json()["round_id"], round_ids[teacher_id])
                     opened = self.client.post(f"/api/challenge-rounds/{round_ids[teacher_id]}/open")
@@ -1472,15 +1449,11 @@ class BackendApiTests(unittest.TestCase):
                         self.assertEqual(result["llm_score"], 90)
                         self.assertEqual(result["score"], 97)
                         self.assertEqual(result["passed"], result["total_tests"])
-                        quota = self.client.get("/api/session/quota").json()
-                        self.assertEqual(quota["units_used"], 4)
-                        self.assertEqual(quota["units_remaining"], 2)
+                        self.assertEqual(session.chat_messages_used, 2 * len(participations[student_index]))
 
                 self.assertEqual(len([round_id for ids in participations.values() for round_id in ids]), 12)
                 self.assertEqual([len(ids) for ids in participations.values()], [1] * 8 + [2, 2])
                 self.assertEqual(review.call_count, 12)
-                self.assertEqual(len(quota_usage), 12)
-                self.assertTrue(all(used == 4 for used in quota_usage.values()))
 
                 self.client.cookies.set(api.SESSION_COOKIE, student_sessions[0].session_id)
                 repeated_join = self.client.post("/api/challenges", json={"round_id": round_ids["teacher-1"]})
@@ -1537,7 +1510,6 @@ class BackendApiTests(unittest.TestCase):
             "round_id": round_id,
             "timer_minutes": 0,
             "chat_messages_per_student": 8,
-            "quota_units_per_student": 30,
             "status": "prepared",
         }
         with patch.dict(os.environ, {"COURSE_INSTRUCTOR_IDENTITIES": "development:test-user"}), patch.object(
@@ -1547,7 +1519,6 @@ class BackendApiTests(unittest.TestCase):
                 "time_limit_enabled": False,
                 "timer_minutes": 30,
                 "chat_messages_per_student": 8,
-                "quota_units_per_student": 30,
             })
 
         self.assertEqual(response.status_code, 200)
@@ -1560,7 +1531,6 @@ class BackendApiTests(unittest.TestCase):
             time_limit_enabled=False,
             timer_minutes=30,
             chat_messages_per_student=8,
-            quota_units_per_student=30,
         )
 
     def test_timed_round_requires_a_positive_duration(self):
@@ -1573,7 +1543,6 @@ class BackendApiTests(unittest.TestCase):
                 "time_limit_enabled": True,
                 "timer_minutes": 0,
                 "chat_messages_per_student": 5,
-                "quota_units_per_student": 20,
             })
 
         self.assertEqual(response.status_code, 422)
@@ -1631,7 +1600,7 @@ class BackendApiTests(unittest.TestCase):
             self.assertEqual(second["hints_used"], 1)
             self.assertEqual(second["penalty"], 2)
 
-    def test_hint_quota_denial_and_store_failure_never_call_model(self):
+    def test_chat_hint_is_not_limited_by_a_separate_unit_quota(self):
         with tempfile.TemporaryDirectory() as root, patch.object(repo_cloner, "WORKSPACES_DIR", root):
             workspace = Path(root) / "challenge"
             workspace.mkdir()
@@ -1639,19 +1608,16 @@ class BackendApiTests(unittest.TestCase):
             (workspace / "challenge_state.json").write_text(json.dumps({"target_file": "main.py"}), encoding="utf-8")
             session = self.add_session(workspace_path=str(workspace))
             session.challenge_round_id = str(uuid4())
-            with patch.object(api, "reserve_round_llm_quota", return_value={
-                "reserved": False, "reason": "quota_exhausted", "units_limit": 2, "units_used": 2,
-            }), patch.object(api, "get_hint") as get_hint:
-                exhausted = self.client.post("/api/challenge/hints", json={"message": "Help me debug"})
-            self.assertEqual(exhausted.status_code, 429)
-            get_hint.assert_not_called()
+            with patch.object(api, "_persist_challenge_progress"), patch.object(api, "get_hint", return_value={
+                "response": "Check the current code against the public example.",
+                "gave_hint": False,
+                "hint_summary": "",
+            }) as get_hint:
+                response = self.client.post("/api/challenge/hints", json={"message": "Help me debug"})
 
-            with patch.object(api, "reserve_round_llm_quota", side_effect=api.LLMQuotaStoreError("unavailable")), patch.object(
-                api, "get_hint"
-            ) as get_hint:
-                unavailable = self.client.post("/api/challenge/hints", json={"message": "Explain this behavior"})
-            self.assertEqual(unavailable.status_code, 503)
-            get_hint.assert_not_called()
+        self.assertEqual(response.status_code, 200)
+        get_hint.assert_called_once()
+        self.assertEqual(session.chat_messages_used, 1)
 
     def test_completed_score_review_is_returned_without_second_claim(self):
         with tempfile.TemporaryDirectory() as root, patch.object(repo_cloner, "WORKSPACES_DIR", root):
@@ -2384,7 +2350,7 @@ class BackendApiTests(unittest.TestCase):
             self.assertIs(evaluate.call_args.kwargs["include_llm_review"], False)
             review.assert_not_called()
 
-    def test_score_review_quota_exhaustion_never_calls_advisory_model(self):
+    def test_score_review_claim_allows_grading_without_unit_limit(self):
         with tempfile.TemporaryDirectory() as root, patch.object(repo_cloner, "WORKSPACES_DIR", root):
             workspace = Path(root) / "challenge"
             workspace.mkdir()
@@ -2399,15 +2365,27 @@ class BackendApiTests(unittest.TestCase):
             records.mkdir()
             (records / "submission-1.json").write_text(json.dumps({
                 "submission": {"bug_function_names": ["result"], "changed_function_names": ["result"]},
+                "scoring": {"test_score": 80, "hint_penalty": 0, "scope_penalty": 0},
             }), encoding="utf-8")
             with patch.object(api, "claim_submission_score_review", return_value={
-                "claimed": False, "reason": "quota_exhausted", "units_limit": 2, "units_used": 2,
-            }), patch.object(api, "review_submission_record") as review:
+                "claimed": True, "status": "processing",
+            }) as claim, patch.object(api, "review_submission_record", return_value={
+                "score": 90, "explanation": "The fix is correct and focused.",
+            }) as review, patch.object(api, "complete_submission_score_review", return_value={
+                "completed": True,
+            }) as complete, patch.object(api, "upload_submission_to_supabase", return_value=(True, "")), patch.object(
+                api.app.state, "executor", self.ImmediateExecutor()
+            ):
                 response = self.client.post("/api/submissions/submission-1/score-review")
+                job = self.client.get(f"/api/jobs/{response.json()['job_id']}").json()
 
-            self.assertEqual(response.status_code, 429)
-            review.assert_not_called()
-            self.assertEqual(session.last_submission_result["score"], 80)
+            self.assertEqual(response.status_code, 202)
+            self.assertEqual(job["status"], "completed")
+            self.assertEqual(job["result"]["llm_score"], 90)
+            self.assertEqual(job["result"]["status"], "completed")
+            claim.assert_called_once()
+            review.assert_called_once()
+            complete.assert_called_once()
 
     def test_second_submission_while_first_is_queued_cannot_overwrite_code(self):
         with tempfile.TemporaryDirectory() as root, patch.object(repo_cloner, "WORKSPACES_DIR", root):

@@ -70,8 +70,8 @@ def save_challenge_round(
     if not isinstance(archive, bytes) or not archive or len(archive) > MAX_BUNDLE_BYTES:
         raise ChallengeRoundStoreError("Challenge round bundle is empty or exceeds 45 MiB")
     quota_units = manifest.get("quota_units_per_student", 20)
-    if isinstance(quota_units, bool) or not isinstance(quota_units, int) or not 0 <= quota_units <= 100:
-        raise ChallengeRoundStoreError("Round quota must be an integer between 0 and 100")
+    if isinstance(quota_units, bool) or not isinstance(quota_units, int) or not 0 <= quota_units <= 102:
+        raise ChallengeRoundStoreError("Internal round budget must be an integer between 0 and 102")
     chat_limit = manifest.get("chat_messages_per_student", 5)
     if isinstance(chat_limit, bool) or not isinstance(chat_limit, int) or not 0 <= chat_limit <= 100:
         raise ChallengeRoundStoreError("Round chat message limit must be an integer between 0 and 100")
@@ -188,7 +188,6 @@ def update_challenge_round_settings(
     time_limit_enabled: bool,
     timer_minutes: int,
     chat_messages_per_student: int,
-    quota_units_per_student: int,
 ) -> dict[str, Any] | None:
     """Update settings only while the creator's round is still prepared."""
     url, key = _configuration()
@@ -201,7 +200,6 @@ def update_challenge_round_settings(
     for value, label, maximum in (
         (timer_minutes, "Timer", 120),
         (chat_messages_per_student, "Chat message limit", 100),
-        (quota_units_per_student, "LLM quota", 100),
     ):
         if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= maximum:
             raise ChallengeRoundStoreError(f"{label} is outside the allowed range")
@@ -211,12 +209,12 @@ def update_challenge_round_settings(
         "course_id": f"eq.{course_id}",
         "published_by": f"eq.{publisher}",
         "status": "eq.prepared",
-        "select": "round_id,timer_minutes,chat_messages_per_student,quota_units_per_student,status",
+        "select": "round_id,timer_minutes,chat_messages_per_student,status",
     })
     payload = {
         "timer_minutes": timer_minutes if time_limit_enabled else 0,
         "chat_messages_per_student": chat_messages_per_student,
-        "quota_units_per_student": quota_units_per_student,
+        "quota_units_per_student": chat_messages_per_student + 2,
     }
     try:
         with urlopen(Request(

@@ -64,14 +64,14 @@ class SupabaseChallengeRoundTests(unittest.TestCase):
         self.assertEqual(row["chat_messages_per_student"], 4)
         self.assertNotIn("secret_tests", row)
 
-    def test_publish_rejects_invalid_quota_before_network_access(self):
+    def test_publish_rejects_invalid_internal_budget_before_network_access(self):
         manifest = {
             "round_id": str(uuid4()),
             "github_url": "https://github.com/acme/demo",
             "target_file": "main.py",
             "artifact_hash": "a" * 64,
             "tests_hash": "b" * 64,
-            "quota_units_per_student": 101,
+            "quota_units_per_student": 103,
         }
         with patch.object(rounds, "urlopen") as send:
             with self.assertRaises(rounds.ChallengeRoundStoreError):
@@ -108,7 +108,6 @@ class SupabaseChallengeRoundTests(unittest.TestCase):
             "round_id": round_id,
             "timer_minutes": 0,
             "chat_messages_per_student": 7,
-            "quota_units_per_student": 25,
             "status": "prepared",
         }
         with patch.object(rounds, "urlopen", return_value=FakeResponse(json.dumps([row]).encode())) as send:
@@ -119,7 +118,6 @@ class SupabaseChallengeRoundTests(unittest.TestCase):
                 time_limit_enabled=False,
                 timer_minutes=30,
                 chat_messages_per_student=7,
-                quota_units_per_student=25,
             )
 
         request = send.call_args.args[0]
@@ -129,6 +127,8 @@ class SupabaseChallengeRoundTests(unittest.TestCase):
         self.assertEqual(query["published_by"], ["eq.huggingface:teacher-2"])
         self.assertEqual(query["status"], ["eq.prepared"])
         self.assertEqual(payload["timer_minutes"], 0)
+        self.assertEqual(payload["quota_units_per_student"], 9)
+        self.assertNotIn("quota_units_per_student", updated)
         self.assertEqual(updated["chat_messages_per_student"], 7)
 
     def test_round_transition_preserves_non_publisher_denial(self):

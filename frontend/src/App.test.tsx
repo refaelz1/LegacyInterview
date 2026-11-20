@@ -13,7 +13,6 @@ const mocks = vi.hoisted(() => ({
   publishChallengeRound: vi.fn(),
   pollJob: vi.fn(),
   challenge: vi.fn(),
-  quota: vi.fn(),
   history: vi.fn(),
   resume: vi.fn(),
   instructorDashboard: vi.fn(),
@@ -82,7 +81,6 @@ beforeEach(() => {
   mocks.config.mockResolvedValue({ hf_oauth: false, google_oauth: false, dev_login: true, dev_diagnostics: false, model_key_configured: true, course_mode: false, approved_repositories: [] });
   mocks.session.mockResolvedValue({ authenticated: true, identity, role: "student", has_model_key: true, workspace_id: "workspace-1", hints_used: 0, submission_count: 0 });
   mocks.challenge.mockResolvedValue(challenge);
-  mocks.quota.mockResolvedValue({ enabled: true, round_id: "round-1", units_limit: 10, units_used: 1, units_remaining: 9 });
   mocks.history.mockResolvedValue({ attempts: [{ workspace_id: "attempt-1", started_at: "2026-01-01T10:00:00Z", updated_at: "2026-01-01T11:00:00Z", status: "submitted", hints_used: 1, repo_url: "https://github.com/acme/demo", target_file: "src/demo.py", round_id: "round-1", submission_count: 1, reflection_saved: true, submissions: [{ submission_id: "submission-1", submitted_at: "2026-01-01T11:00:00Z", attempt_number: 1, total_score: 90, passed_tests: 3, total_tests: 3, submission_outcome: "full_fix" }] }], limit: 50 });
   mocks.resume.mockResolvedValue(challenge);
   mocks.instructorDashboard.mockResolvedValue({ rounds: [] });
@@ -92,7 +90,7 @@ beforeEach(() => {
   mocks.reviewCourseAccessRequest.mockResolvedValue({ reviewed: true, status: "approved" });
   mocks.openRound.mockResolvedValue({ round_id: "round-prepared", status: "open" });
   mocks.closeRound.mockResolvedValue({ round_id: "round-open", status: "closed" });
-  mocks.updateRoundSettings.mockResolvedValue({ round_id: "round-prepared", timer_minutes: 0, chat_messages_per_student: 5, quota_units_per_student: 20, status: "prepared" });
+  mocks.updateRoundSettings.mockResolvedValue({ round_id: "round-prepared", timer_minutes: 0, chat_messages_per_student: 5, status: "prepared" });
   mocks.publicTests.mockResolvedValue({ file_path: "src/demo.py", functions: ["normalize"], total: 1, source: "# Test 1: normalize(*('value',))\n# Expected: 'value'" });
   mocks.runTests.mockResolvedValue({ passed: 1, total: 2, score: 40, output: "Test 1: PASS", all_passed: false, per_test: [{ num: 1, status: "PASS" }, { num: 2, status: "FAIL" }] });
   mocks.diff.mockResolvedValue({ diff: "-value = 0\n+value = 2", has_changes: true });
@@ -265,7 +263,7 @@ describe("React challenge experience", () => {
     const user = userEvent.setup();
     mocks.config.mockResolvedValue({ hf_oauth: false, google_oauth: true, dev_login: false, dev_diagnostics: false, model_key_configured: true, course_mode: true, approved_repositories: ["https://github.com/acme/approved"] });
     mocks.session.mockResolvedValue({ authenticated: true, identity, role: "instructor", is_course_admin: true, has_model_key: true, workspace_id: null });
-    mocks.instructorDashboard.mockResolvedValue({ rounds: [{ round_id: "round-prepared", repo_url: "https://github.com/acme/approved", target_file: "src/demo.py", status: "prepared", created_at: null, opened_at: null, closed_at: null, timer_minutes: 30, chat_messages_per_student: 20, quota_units_per_student: 20, participants: [{ student_name: "Learner", status: "in_progress", last_activity: null, hints_used: 1, submission_count: 0, reflection_saved: false, latest_score: null, passed_tests: null, total_tests: null, submission_outcome: null }] }] });
+    mocks.instructorDashboard.mockResolvedValue({ rounds: [{ round_id: "round-prepared", repo_url: "https://github.com/acme/approved", target_file: "src/demo.py", status: "prepared", created_at: null, opened_at: null, closed_at: null, timer_minutes: 30, chat_messages_per_student: 20, participants: [{ student_name: "Learner", status: "in_progress", last_activity: null, hints_used: 1, submission_count: 0, reflection_saved: false, latest_score: null, passed_tests: null, total_tests: null, submission_outcome: null }] }] });
     mocks.courseAccess.mockResolvedValue({ role: "instructor", is_course_admin: true, request: null });
     mocks.courseAccessRequests.mockResolvedValue({ requests: [{ request_id: "request-1", auth_provider: "google", provider_user_id: "student-1", display_name: "New instructor", reason: "I teach this course", requested_at: "2026-01-01T10:00:00Z" }] });
     render(<App />);
@@ -293,7 +291,6 @@ describe("React challenge experience", () => {
       time_limit_enabled: false,
       timer_minutes: 30,
       chat_messages_per_student: 5,
-      quota_units_per_student: 20,
     }));
     await user.click(screen.getByRole("button", { name: "Open round" }));
     expect(mocks.openRound).toHaveBeenCalledWith("round-prepared");
@@ -465,7 +462,7 @@ describe("React challenge experience", () => {
     expect(mocks.saveModelKey).toHaveBeenCalledWith("valid-key");
     mocks.waitForJob.mockResolvedValueOnce({ status: "completed", llm_score: 91, total_score: 89, explanation: "The fix is focused and correct." });
 
-    await user.click(await screen.findByRole("button", { name: /request llm grade.*2 units/i }));
+    await user.click(await screen.findByRole("button", { name: /request llm grade/i }));
 
     expect(mocks.requestScoreReview).toHaveBeenCalledWith("submission-1");
     expect(await screen.findByText("91/100")).toBeTruthy();
@@ -770,23 +767,22 @@ describe("React challenge experience", () => {
       artifact_hash: "artifact-hash-123456",
       tests_hash: "tests-hash-123456",
       timer_minutes: 15,
+      chat_messages_per_student: 35,
       status: "prepared",
-      quota_units_per_student: 35,
     });
     render(<App />);
 
-    const quotaInput = await screen.findByRole("spinbutton", { name: /llm units per student/i });
-    await user.clear(quotaInput);
-    await user.type(quotaInput, "35");
+    const messageLimitInput = await screen.findByRole("spinbutton", { name: /chat messages per student/i });
+    await user.clear(messageLimitInput);
+    await user.type(messageLimitInput, "35");
     await user.click(await screen.findByRole("button", { name: /publish round/i }));
     expect(await screen.findByText("round-123")).toBeTruthy();
     expect(screen.getByText(/Artifact artifact-has · Tests tests-hash-1/)).toBeTruthy();
-    expect(screen.getByText(/35 LLM units\/student/)).toBeTruthy();
+    expect(screen.getByText(/35 chat messages\/student/)).toBeTruthy();
     expect(mocks.publishChallengeRound).toHaveBeenCalledWith({
       time_limit_enabled: false,
       timer_minutes: 30,
-      chat_messages_per_student: 5,
-      quota_units_per_student: 35,
+      chat_messages_per_student: 35,
     });
     await user.click(screen.getByRole("button", { name: "Open round" }));
     expect(mocks.openRound).toHaveBeenCalledWith("round-123");

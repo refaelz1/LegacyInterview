@@ -135,14 +135,6 @@ export type ApiJob<T> = {
   result: T;
 };
 
-export type QuotaInfo = {
-  enabled: boolean;
-  round_id?: string;
-  units_limit: number | null;
-  units_used: number;
-  units_remaining: number | null;
-};
-
 export type HistorySubmission = {
   submission_id: string;
   submitted_at: string;
@@ -183,7 +175,6 @@ export type InstructorRound = {
   closed_at: string | null;
   timer_minutes: number;
   chat_messages_per_student: number;
-  quota_units_per_student: number | null;
   participants: Array<{
     student_name: string | null;
     status: string;
@@ -202,7 +193,6 @@ export type ChallengeRoundSettings = {
   time_limit_enabled: boolean;
   timer_minutes: number;
   chat_messages_per_student: number;
-  quota_units_per_student: number;
 };
 
 export type InstructorDashboard = { rounds: InstructorRound[] };
@@ -277,18 +267,17 @@ export const api = {
   startChallenge: (setup: ChallengeSetup) =>
     request<{ job_id: string; status: string }>("/api/challenges", { method: "POST", body: JSON.stringify(setup) }),
   publishChallengeRound: (settings: ChallengeRoundSettings) =>
-    request<{ round_id: string; artifact_hash: string; tests_hash: string; timer_minutes: number; chat_messages_per_student: number; status: "prepared"; quota_units_per_student: number }>("/api/challenge-rounds", {
+    request<{ round_id: string; artifact_hash: string; tests_hash: string; timer_minutes: number; chat_messages_per_student: number; status: "prepared" }>("/api/challenge-rounds", {
       method: "POST",
       body: JSON.stringify(settings),
     }),
   updateRoundSettings: (roundId: string, settings: ChallengeRoundSettings) =>
-    request<{ round_id: string; timer_minutes: number; chat_messages_per_student: number; quota_units_per_student: number; status: "prepared" }>(`/api/challenge-rounds/${encodeURIComponent(roundId)}/settings`, {
+    request<{ round_id: string; timer_minutes: number; chat_messages_per_student: number; status: "prepared" }>(`/api/challenge-rounds/${encodeURIComponent(roundId)}/settings`, {
       method: "PATCH",
       body: JSON.stringify(settings),
     }),
   pollJob: <T>(jobId: string) => request<ApiJob<T>>(`/api/jobs/${encodeURIComponent(jobId)}`),
   challenge: () => request<ChallengeData>("/api/challenge"),
-  quota: () => request<QuotaInfo>("/api/session/quota"),
   history: (limit = 50) => request<StudentHistory>(`/api/me/history?limit=${limit}`),
   resume: (workspaceId: string) => request<ChallengeData>(`/api/challenges/${encodeURIComponent(workspaceId)}/resume`, { method: "POST" }),
   instructorDashboard: () => request<InstructorDashboard>("/api/instructor/dashboard"),

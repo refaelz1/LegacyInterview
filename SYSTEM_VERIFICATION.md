@@ -37,14 +37,13 @@ in-memory session; backend changes require a planned restart before use.
 
 ## Implementation Verification: 2026-11-17
 
-- Durable quota reservation is wired before chat/hint and automatic submission-grade
-  LLM calls. The official score blends 90% deterministic tests and 10% LLM grade;
-  keyed submissions consume two units in a shared round, while keyless submissions
-  retain deterministic scoring without consuming quota. Instructors set a 0–100 per-student cap when publishing (default
-  20); it is stored with and frozen for the round.
+- Shared rounds enforce one instructor-set 0–100 chat-message cap per student
+  (default 5), stored with and frozen for the round. Automatic grading is not gated
+  by a separate LLM-unit cap. The official score blends 90% deterministic tests and
+  10% LLM grade when a model key is available.
 - Shared rounds now follow `prepared` -> `open` -> `closed`; publication stores the
-  publisher and configured course ID. Admission and quota reservation are designed
-  to serialize against close through service-only PostgreSQL RPCs. Re-publishing the
+  publisher and configured course ID. Admission is designed to serialize against
+  close through service-only PostgreSQL RPCs. Re-publishing the
   same workspace in a session returns its existing round code without creating a
   second snapshot or storage upload; a new workspace gets a new code.
 - Roles are resolved server-side from `COURSE_INSTRUCTOR_IDENTITIES` entries in
@@ -68,26 +67,26 @@ in-memory session; backend changes require a planned restart before use.
 - The same Python regression set passed inside the rebuilt image as non-root:
   136 passed, 20 subtests passed.
 - PostgreSQL 16 applied `supabase_schema.sql` twice without errors in a disposable
-  container. Transactional RPC smoke checks passed for quota reserve, idempotent
-  score-review claim/completion, round open/close, and rejection of admission after
-  close. Quota cap boundaries 0 and 100 were accepted and 101 was rejected. The
+  container. Transactional RPC smoke checks passed for the legacy quota-reservation
+  RPC, idempotent score-review claim/completion, round open/close, and rejection of
+  admission after close. The instructor-facing chat-message cap accepts 0–100 and
+  rejects 101; score-review claims do not reserve or check round LLM units. The
   database used local stubs for Supabase roles and `storage.buckets`; it does not
   verify permissions in the user's live project.
-- The user confirmed the earlier SQL revision completed successfully in Supabase.
-  The 0–100 quota-cap constraints were added afterward; the latest SQL revision has
-  been verified against disposable PostgreSQL but has not yet been rerun in the live
-  project. This session has no Supabase server settings to inspect it directly.
+- The user confirmed an earlier SQL revision completed successfully in Supabase.
+  The one-limit revision is verified against disposable PostgreSQL but has not been
+  rerun in the live project. This session has no Supabase settings to inspect it.
 
 ### Remaining Deployment Checks
 
-- Rerun the latest `supabase_schema.sql` in the intended project to install the new
-  quota-cap constraints and confirm the tables, `course_id` columns, and service-only
-  RPC grants are visible. Existing rows default to `course_id='local'`; backfill only
-  after identifying their actual course owner.
+- Rerun the latest `supabase_schema.sql` in the intended project to install the
+  message-cap and score-review RPC updates and confirm the tables, `course_id`
+  columns, and service-only RPC grants are visible. Existing rows default to
+  `course_id='local'`; backfill only after identifying their actual course owner.
 - Configure `COURSE_ID`, `COURSE_INSTRUCTOR_IDENTITIES`, and
   `COURSE_APPROVED_REPOSITORIES` as server-side settings.
   Never put role grants or storage secrets in the frontend.
-- Verify Supabase RPC signatures, concurrent quota reservations, round close races,
+- Verify Supabase RPC signatures, score-review idempotency, round close races,
   private storage access, and history filters in a disposable Supabase project.
 - Verify HF and Google OAuth callbacks in the intended deployment; mocked OAuth
   fixtures do not certify provider configuration.
@@ -112,7 +111,7 @@ mocked OAuth or Supabase call as a live-provider verification.
 | Challenge creation | Unique workspace, initial checkpoint before scoring, timer and options passed through, generation failure releases operation | `backend/test_api.py`, `test_challenge_runtime.py` |
 | Generation and diagnosis | Literal-only generated arguments, changed functions, detectable bugs, refactored solution reconstruction without changing student code | `test_saboteur_generated_test_validation.py`, `backend/test_api.py` |
 | Shared rounds | Durable publish failure, join isolation, artifact hashes, archive restoration across different roots, unchanged source template | `test_challenge_runtime.py`, `test_supabase_challenge_rounds.py`, `backend/test_api.py` |
-| Quotas | Instructor-selected 0–100 per-round cap (default 20), frozen per round; atomic operation ledger, one unit per chat/hint call, two-unit advisory opt-in | `test_supabase_quota.py`, `test_supabase_challenge_rounds.py`, `backend/test_api.py`, `frontend/src/App.test.tsx` |
+| Chat limit | One instructor-selected 0–100 message cap per student (default 5); no separate LLM-unit cap blocks automatic grading | `test_supabase_challenge_rounds.py`, `backend/test_api.py`, `frontend/src/App.test.tsx` |
 | Round lifecycle | Prepared/open/closed transitions, publisher authorization, course-scoped admission, no join after close | `test_supabase_challenge_rounds.py`, `backend/test_api.py`, `frontend/src/App.test.tsx` |
 | Roles and authoring | Exact provider/subject instructor allowlist, invite-code student admission, approved-repository validation | `backend/test_api.py`, `frontend/src/App.test.tsx` |
 | Student history | Owner/course-filtered summaries, secret payload redaction, local unfinished-attempt resume | `test_supabase_history.py`, `backend/test_api.py`, `frontend/src/App.test.tsx` |

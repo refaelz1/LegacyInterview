@@ -11,7 +11,7 @@ advisory review state.
 ## Architecture
 
 - `backend/app.py`: OAuth/session handling, student and instructor authorization,
-  challenge jobs, round publishing/admission, history, submissions, and quota APIs.
+  challenge jobs, round publishing/admission, history, submissions, and usage gates.
 - `architect/`: challenge generation, sabotage, repository cloning, and private test
   artifacts.
 - `challenge_runtime.py`: isolated UUID workspaces and immutable shared-round
@@ -41,14 +41,14 @@ advisory review state.
   snapshot that must be opened.
 - The challenge solution/diagnosis button is instructor-only in the UI and its API
   endpoint also requires the instructor role. Student sessions cannot fetch the diff.
-- Each round has an instructor-selected cap of 0-100 LLM units per student (default
-  20), selected at publish time, persisted with the round, and frozen on publication.
-  Chat/hint generation costs one unit per provider call; automatic submission grading
-  costs two. The official score uses 90% deterministic test results and 10% LLM grade
-  before hint and unrelated-function scope penalties. Keyless submissions use test
-  results alone; a later-added key adds the LLM component without replacing the test
-  score. An unavailable/exhausted quota leaves deterministic scoring in place. The
-  complete patch is included in the LLM review for line-level minimality assessment.
+- Each round has one instructor-selected chat-message cap per student (default 5),
+  selected at publish time and frozen when opened. The server enforces this cap for
+  chat; automatic grading has no separate LLM-unit limit. Score-review claims still
+  enforce ownership, round availability, and idempotency. The official score uses
+  90% deterministic test results and 10% LLM grade before hint and unrelated-function scope penalties.
+  Keyless submissions use test results alone; a later-added key adds the LLM component
+  without replacing the test score. The complete patch is included in LLM review for
+  line-level minimality assessment.
 - Personal API keys are held per in-memory session when no server key is configured.
   They are not written to progress/submission records. Jobs capture the key at enqueue.
 - Round state transitions compare the requesting instructor identity with the round's
@@ -89,12 +89,12 @@ The local `.env` is intentionally not documented here; never print or commit it.
 
 ## Verification
 
-Latest checks after self-service authoring, admin publication, and scoring updates:
-150 Python tests plus 20 subtests passed; 4 opt-in live-LLM tests skipped; 27 React
-tests, the TypeScript/Vite build, Docker build, Render Blueprint parse, and SQL
-migration/rerun plus request, approval, role, and quota smoke tests on local PostgreSQL
-16 passed. The user reports applying the updated schema to live Supabase; it was not
-queried directly during verification. The latest code changes have not been deployed.
+Latest one-limit checks: 186 Python tests passed and 4 opt-in live-LLM tests skipped;
+32 React tests, the TypeScript/Vite build, Docker build, Render Blueprint parse, and
+SQL migration/rerun plus request, approval, role, and quota smoke tests on local
+PostgreSQL 16 passed. An earlier schema revision was applied to live Supabase; the
+one-limit SQL revision still needs to be applied and was not queried directly here.
+The latest code changes have not been deployed.
 Local
 public config reports `course_mode=false`, HF and Google OAuth enabled, and dev login
 disabled; no identity or secret values are stored in this handoff. The local FastAPI
@@ -109,8 +109,8 @@ server is served at `http://localhost:7860/`; Vite is at `http://127.0.0.1:5174/
   sandboxing is still deferred.
 - Student code and private artifacts are still not isolated by an OS/container sandbox;
   filesystem redaction reduces accidental exposure but is not a hostile-code boundary.
-- Round quota metering is persistent for shared rounds; unmetered standalone authoring
-  is intended for instructor/local use.
+- Personal challenge generation retains its separate daily course limit. Shared-round
+  chat and grading do not use a second LLM-unit cap.
 
 ## Working Conventions
 

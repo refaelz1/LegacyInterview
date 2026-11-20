@@ -111,7 +111,7 @@ create table if not exists public.challenge_rounds (
     tests_hash text not null,
     timer_minutes integer not null default 0 check (timer_minutes between 0 and 120),
     chat_messages_per_student integer not null default 5 check (chat_messages_per_student between 0 and 100),
-    quota_units_per_student integer not null default 20 check (quota_units_per_student between 0 and 100),
+    quota_units_per_student integer not null default 7 check (quota_units_per_student between 0 and 102),
     status text not null default 'prepared' check (status in ('prepared', 'open', 'closed')),
     published_by text,
     opened_by text,
@@ -122,13 +122,14 @@ create table if not exists public.challenge_rounds (
 );
 
 alter table public.challenge_rounds
-    add column if not exists quota_units_per_student integer not null default 20 check (quota_units_per_student between 0 and 100);
+    add column if not exists quota_units_per_student integer not null default 7 check (quota_units_per_student between 0 and 102);
+alter table public.challenge_rounds alter column quota_units_per_student set default 7;
 alter table public.challenge_rounds
     add column if not exists chat_messages_per_student integer not null default 5 check (chat_messages_per_student between 0 and 100);
 alter table public.challenge_rounds drop constraint if exists challenge_rounds_quota_units_per_student_check;
 alter table public.challenge_rounds drop constraint if exists challenge_rounds_quota_units_per_student_cap_check;
 alter table public.challenge_rounds
-    add constraint challenge_rounds_quota_units_per_student_cap_check check (quota_units_per_student between 0 and 100);
+    add constraint challenge_rounds_quota_units_per_student_cap_check check (quota_units_per_student between 0 and 102);
 alter table public.challenge_rounds
     add column if not exists status text not null default 'open' check (status in ('prepared', 'open', 'closed'));
 alter table public.challenge_rounds alter column status set default 'prepared';
@@ -149,7 +150,7 @@ create table if not exists public.round_student_quotas (
     round_id uuid not null references public.challenge_rounds(round_id) on delete cascade,
     auth_provider text not null,
     provider_user_id text not null,
-    units_limit integer not null check (units_limit between 0 and 100),
+    units_limit integer not null check (units_limit between 0 and 102),
     units_used integer not null default 0 check (units_used >= 0),
     updated_at timestamptz not null default now(),
     primary key (round_id, auth_provider, provider_user_id),
@@ -160,7 +161,7 @@ create index if not exists round_student_quotas_student_idx
 alter table public.round_student_quotas drop constraint if exists round_student_quotas_units_limit_check;
 alter table public.round_student_quotas drop constraint if exists round_student_quotas_units_limit_cap_check;
 alter table public.round_student_quotas
-    add constraint round_student_quotas_units_limit_cap_check check (units_limit between 0 and 100);
+    add constraint round_student_quotas_units_limit_cap_check check (units_limit between 0 and 102);
 alter table public.round_student_quotas enable row level security;
 revoke all on table public.round_student_quotas from anon, authenticated;
 grant select, insert, update on table public.round_student_quotas to service_role;
@@ -289,9 +290,8 @@ set search_path = public, pg_temp
 as $$
 declare
     v_round_id uuid;
+    v_round_status text;
     v_review public.submission_score_reviews%rowtype;
-    v_limit integer;
-    v_used integer;
 begin
     perform pg_advisory_xact_lock(hashtextextended(p_submission_id, 0));
 
@@ -319,43 +319,15 @@ begin
     end if;
 
     if v_round_id is not null then
-        select quota_units_per_student into v_limit
+        select status into v_round_status
         from public.challenge_rounds
-        where round_id = v_round_id and status = 'open'
+        where round_id = v_round_id and course_id = (
+            select course_id from public.submissions where submission_id = p_submission_id
+        ) and status = 'open'
         for update;
         if not found then
             return jsonb_build_object('claimed', false, 'reason', 'round_unavailable');
         end if;
-
-        insert into public.round_student_quotas(round_id, auth_provider, provider_user_id, units_limit)
-        values (v_round_id, p_auth_provider, p_provider_user_id, v_limit)
-        on conflict (round_id, auth_provider, provider_user_id) do nothing;
-
-        select units_limit, units_used into v_limit, v_used
-        from public.round_student_quotas
-        where round_id = v_round_id
-          and auth_provider = p_auth_provider
-          and provider_user_id = p_provider_user_id
-        for update;
-
-        if exists (select 1 from public.round_quota_operations where operation_id = p_operation_id) then
-            return jsonb_build_object('claimed', false, 'reason', 'duplicate_operation');
-        end if;
-        if v_used + 2 > v_limit then
-            return jsonb_build_object(
-                'claimed', false, 'reason', 'quota_exhausted',
-                'units_limit', v_limit, 'units_used', v_used
-            );
-        end if;
-
-        update public.round_student_quotas
-        set units_used = units_used + 2, updated_at = now()
-        where round_id = v_round_id
-          and auth_provider = p_auth_provider
-          and provider_user_id = p_provider_user_id;
-        insert into public.round_quota_operations(
-            operation_id, round_id, auth_provider, provider_user_id, operation_type, units
-        ) values (p_operation_id, v_round_id, p_auth_provider, p_provider_user_id, 'score_review', 2);
     end if;
 
     insert into public.submission_score_reviews(

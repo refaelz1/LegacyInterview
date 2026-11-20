@@ -48,8 +48,6 @@ from supabase_quota import (
     claim_submission_score_review,
     complete_submission_score_review,
     fail_submission_score_review,
-    get_round_llm_quota,
-    reserve_round_llm_quota,
 )
 from supabase_history import HistoryStoreError, get_instructor_dashboard, get_student_history
 from supabase_course_access import (
@@ -222,7 +220,6 @@ class ChallengeStartRequest(BaseModel):
 
 
 class ChallengeRoundPublishRequest(BaseModel):
-    quota_units_per_student: int = Field(default=20, ge=0, le=100, strict=True)
     time_limit_enabled: bool | None = None
     timer_minutes: int | None = Field(default=None, ge=0, le=120, strict=True)
     chat_messages_per_student: int = Field(default=DEFAULT_CHAT_MESSAGE_LIMIT, ge=0, le=MAX_CHAT_MESSAGE_LIMIT, strict=True)
@@ -232,7 +229,6 @@ class ChallengeRoundSettingsRequest(BaseModel):
     time_limit_enabled: bool
     timer_minutes: int = Field(ge=0, le=120, strict=True)
     chat_messages_per_student: int = Field(ge=0, le=MAX_CHAT_MESSAGE_LIMIT, strict=True)
-    quota_units_per_student: int = Field(ge=0, le=100, strict=True)
 
 
 class FileWriteRequest(BaseModel):
@@ -388,36 +384,6 @@ def require_course_admin(session: UserSession = Depends(require_session)) -> Use
 def _require_model_key(session: UserSession) -> None:
     if not session.api_key and not _configured_llm_key():
         raise HTTPException(status_code=400, detail="Add an OpenAI or Groq API key for this session")
-
-
-def _reserve_session_llm_quota(
-    session: UserSession,
-    operation_id: str,
-    operation_type: str,
-    units: int = 1,
-) -> dict[str, Any] | None:
-    if not session.challenge_round_id:
-        return None
-    try:
-        result = reserve_round_llm_quota(
-            session.challenge_round_id, session.identity, operation_type, units, operation_id
-        )
-    except LLMQuotaStoreError as exc:
-        logger.warning("Round LLM quota reservation failed: %s", type(exc).__name__)
-        raise HTTPException(status_code=503, detail="Round usage limit is temporarily unavailable; no LLM request was sent") from exc
-    if not result.get("reserved"):
-        reason = result.get("reason")
-        if reason == "quota_exhausted":
-            raise HTTPException(
-                status_code=429,
-                detail=f"Round LLM usage limit reached ({result.get('units_used', 0)}/{result.get('units_limit', 0)} units).",
-            )
-        if reason == "duplicate_operation":
-            raise HTTPException(status_code=409, detail="This LLM operation was already charged")
-        if reason == "round_unavailable":
-            raise HTTPException(status_code=410, detail="This challenge round is closed or unavailable for LLM requests")
-        raise HTTPException(status_code=503, detail="Could not reserve round LLM usage")
-    return result
 
 
 def _clear_active_job(session: UserSession, job_id: str) -> None:
@@ -1123,7 +1089,6 @@ def publish_challenge_round(
                         time_limit_enabled=timer_minutes > 0,
                         timer_minutes=timer_minutes,
                         chat_messages_per_student=payload.chat_messages_per_student,
-                        quota_units_per_student=payload.quota_units_per_student,
                     )
                 except ChallengeRoundStoreError as exc:
                     logger.warning("Challenge round settings update failed: %s", type(exc).__name__)
@@ -1131,13 +1096,13 @@ def publish_challenge_round(
                 if updated is None:
                     raise HTTPException(status_code=409, detail="Only a prepared challenge round can be edited")
                 previous.update(updated)
+                previous.pop("quota_units_per_student", None)
                 session.published_round = dict(previous)
                 _persist_challenge_progress(session)
                 return dict(previous)
         manifest = create_challenge_round(
             session.workspace_path,
             timer_minutes,
-            payload.quota_units_per_student,
             payload.chat_messages_per_student,
         )
         try:
@@ -1149,6 +1114,7 @@ def publish_challenge_round(
             logger.warning("Persistent challenge round publish failed: %s", type(exc).__name__)
             detail = str(exc) if isinstance(exc, ChallengeRoundStoreError) else "Could not package this challenge for persistent storage"
             raise HTTPException(status_code=503, detail=detail) from exc
+        manifest.pop("quota_units_per_student", None)
         manifest["persistence"] = "supabase"
         manifest["status"] = "prepared"
         manifest["course_id"] = _course_id()
@@ -1256,7 +1222,6 @@ def edit_challenge_round_settings(
                 time_limit_enabled=payload.time_limit_enabled,
                 timer_minutes=payload.timer_minutes,
                 chat_messages_per_student=payload.chat_messages_per_student,
-                quota_units_per_student=payload.quota_units_per_student,
             )
         except ChallengeRoundStoreError as exc:
             logger.warning("Challenge round settings update failed: %s", type(exc).__name__)
@@ -1266,12 +1231,14 @@ def edit_challenge_round_settings(
         timer_minutes = int(updated["timer_minutes"])
         if session.published_round and session.published_round.get("round_id") == round_id:
             session.published_round.update(updated)
+            session.published_round.pop("quota_units_per_student", None)
         if session.challenge_round_id == round_id:
             session.challenge_timer_minutes = timer_minutes
             session.timer_deadline = time.time() + timer_minutes * 60 if timer_minutes else None
             session.chat_messages_per_student = int(updated["chat_messages_per_student"])
         if session.workspace_path:
             _persist_challenge_progress(session)
+        updated.pop("quota_units_per_student", None)
         return updated
     finally:
         _release_session_operation(session, operation_id)
@@ -1315,17 +1282,6 @@ def get_challenge(session: UserSession = Depends(require_session)) -> dict[str, 
         "chat_messages_used": session.chat_messages_used,
         "chat_messages_per_student": session.chat_messages_per_student,
     }
-
-
-@app.get("/api/session/quota")
-def get_session_quota(session: UserSession = Depends(require_session)) -> dict[str, Any]:
-    if not session.challenge_round_id:
-        return {"enabled": False, "units_limit": None, "units_used": 0, "units_remaining": None}
-    try:
-        return {"enabled": True, **get_round_llm_quota(session.challenge_round_id, session.identity)}
-    except LLMQuotaStoreError as exc:
-        logger.warning("Round LLM quota lookup failed: %s", type(exc).__name__)
-        raise HTTPException(status_code=503, detail="Round usage limit is temporarily unavailable") from exc
 
 
 def _local_student_history(identity: dict[str, str], limit: int) -> dict[str, list[dict[str, Any]]]:
@@ -1485,7 +1441,6 @@ def get_instructor_course_dashboard(
             "created_at": row.get("created_at"),
             "opened_at": row.get("opened_at"),
             "closed_at": row.get("closed_at"),
-            "quota_units_per_student": row.get("quota_units_per_student"),
             "participants": participants,
         })
     return {"rounds": rounds}
@@ -1842,9 +1797,6 @@ async def send_hint(
             if confirmed and session.pending_hint_result is not None:
                 result = session.pending_hint_result
             else:
-                await run_in_threadpool(
-                    _reserve_session_llm_quota, session, operation_id, "chat", 1
-                )
                 result = await asyncio.to_thread(generate_hint)
             session.pending_hint_result = None
             if (result.get("gave_hint") or result.get("hint_summary")) and not confirmed:
@@ -2144,7 +2096,7 @@ def _run_score_review_job(
         with session.thread_lock:
             if session.last_submission_id == submission_id and session.last_submission_result is not None:
                 session.last_submission_result["llm_review_status"] = "failed"
-        job.error = "Advisory review failed after quota was reserved. It will not be retried or charged again."
+        job.error = "Advisory review failed. It will not be retried."
         job.status = "failed"
     finally:
         with session.thread_lock:
@@ -2232,13 +2184,11 @@ def _run_submission_job(
                             record["submission_id"], dict(session.identity), str(uuid4())
                         )
                     except LLMQuotaStoreError as exc:
-                        logger.warning("Automatic score quota claim failed: %s", type(exc).__name__)
+                        logger.warning("Automatic score-review claim failed: %s", type(exc).__name__)
                         review_status = "quota_unavailable"
                     else:
                         if claim.get("claimed"):
                             review_claimed = True
-                        elif claim.get("reason") == "quota_exhausted":
-                            review_status = "quota_exhausted"
                         else:
                             review_status = "quota_unavailable"
 
@@ -2271,10 +2221,8 @@ def _run_submission_job(
         record["scoring"]["llm_review_status"] = review_status
         if review_status == "not_requested":
             result["llm_explanation"] = "No model key was available; the score is based on test results."
-        elif review_status == "quota_exhausted":
-            result["llm_explanation"] = "LLM grading was skipped because the round usage limit is exhausted; the deterministic score is shown."
         elif review_status == "quota_unavailable":
-            result["llm_explanation"] = "LLM grading could not start because round usage could not be verified; the deterministic score is shown."
+            result["llm_explanation"] = "LLM grading could not start because score-review storage is unavailable; the deterministic score is shown."
         elif review_status == "failed":
             result["llm_explanation"] = "LLM grading failed; the deterministic score is shown."
         record["scoring"]["llm_explanation"] = result["llm_explanation"]
@@ -2394,8 +2342,8 @@ def request_submission_score_review(
             try:
                 claim = claim_submission_score_review(submission_id, dict(session.identity), str(uuid4()))
             except LLMQuotaStoreError as exc:
-                logger.warning("Score review quota claim failed: %s", type(exc).__name__)
-                raise HTTPException(status_code=503, detail="Round usage limit is temporarily unavailable; no review was started") from exc
+                logger.warning("Score review claim failed: %s", type(exc).__name__)
+                raise HTTPException(status_code=503, detail="Score-review storage is temporarily unavailable; no review was started") from exc
             if not claim.get("claimed"):
                 status = claim.get("status")
                 if status == "completed":
@@ -2440,7 +2388,7 @@ def request_submission_score_review(
                     return {"status": "processing"}
                 reason = claim.get("reason")
                 if reason == "quota_exhausted":
-                    raise HTTPException(status_code=429, detail=f"Round LLM usage limit reached ({claim.get('units_used', 0)}/{claim.get('units_limit', 0)} units).")
+                    raise HTTPException(status_code=503, detail="The database schema must be updated before LLM grading is available")
                 if reason == "round_unavailable":
                     raise HTTPException(status_code=410, detail="This challenge round is closed or unavailable for LLM reviews")
                 if reason == "submission_not_found":
