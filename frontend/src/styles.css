@@ -374,6 +374,7 @@ button:disabled { cursor: not-allowed; opacity: .58; }
   .keyless-notice-icon { width: 34px; height: 34px; }
   .keyless-connect-button { grid-column: 2; justify-self: start; }
   .setup-layout { width: calc(100% - 28px); margin-top: 42px; }
+  .continue-challenge-panel { align-items: stretch; flex-direction: column; }
   .setup-panel { gap: 22px; padding: 20px 16px; }
   .round-join-row { grid-template-columns: minmax(0, 1fr); }
   .round-join-row > .button { width: 100%; }

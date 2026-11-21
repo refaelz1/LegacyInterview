@@ -311,6 +311,18 @@ describe("React challenge experience", () => {
     expect(mocks.history).toHaveBeenCalledWith();
   });
 
+  it("shows a continue card for an unfinished challenge on the setup page", async () => {
+    const user = userEvent.setup();
+    mocks.session.mockResolvedValueOnce({ authenticated: true, identity, role: "student", has_model_key: true, workspace_id: null, hints_used: 0, submission_count: 0 });
+    mocks.history.mockResolvedValueOnce({ attempts: [{ workspace_id: "attempt-open", started_at: null, updated_at: null, status: "in_progress", hints_used: 2, repo_url: "https://github.com/acme/demo", target_file: "src/demo.py", round_id: null, submission_count: 0, reflection_saved: false, resumable: true, submissions: [] }], limit: 50 });
+    render(<App />);
+
+    await user.click(await screen.findByRole("button", { name: "Continue challenge" }));
+
+    expect(mocks.resume).toHaveBeenCalledWith("attempt-open");
+    expect(await screen.findByRole("heading", { name: "src/demo.py" })).toBeTruthy();
+  });
+
   it("resumes an unfinished attempt from history", async () => {
     const user = userEvent.setup();
     mocks.history.mockResolvedValueOnce({ attempts: [{ workspace_id: "attempt-open", started_at: null, updated_at: null, status: "in_progress", hints_used: 2, repo_url: "https://github.com/acme/demo", target_file: "src/demo.py", round_id: null, submission_count: 0, reflection_saved: false, resumable: true, submissions: [] }], limit: 50 });
@@ -366,7 +378,7 @@ describe("React challenge experience", () => {
 
     await screen.findByRole("heading", { name: "src/demo.py" });
     await user.type(screen.getByPlaceholderText(/note anything you could not verify/i), "Old attempt note");
-    await user.click(screen.getByRole("button", { name: /run public tests/i }));
+    await user.click(screen.getByRole("button", { name: /^public tests$/i }));
     expect(await screen.findByText("1 of 2 passed")).toBeTruthy();
     await user.click(screen.getByRole("button", { name: "Challenge history" }));
     mocks.challenge.mockResolvedValueOnce(nextChallenge);
@@ -384,7 +396,7 @@ describe("React challenge experience", () => {
     render(<App />);
 
     expect(await screen.findByRole("heading", { name: "src/demo.py" })).toBeTruthy();
-    await user.click(screen.getByRole("button", { name: /view public tests/i }));
+    await user.click(screen.getByRole("button", { name: /^public tests$/i }));
     expect(await screen.findByText(/Test 1: normalize/)).toBeTruthy();
     expect(screen.getByText(/Secret tests are not shown/)).toBeTruthy();
     await user.click(screen.getByRole("button", { name: "Go to normalize" }));
@@ -404,7 +416,7 @@ describe("React challenge experience", () => {
     expect(mocks.editor.trigger).toHaveBeenCalledWith("toolbar", "undo", null);
     await user.click(screen.getByRole("button", { name: "Redo" }));
     expect(mocks.editor.trigger).toHaveBeenCalledWith("toolbar", "redo", null);
-    await user.click(screen.getByRole("button", { name: /run public tests/i }));
+    await user.click(screen.getByRole("button", { name: /^public tests$/i }));
     expect(await screen.findByText("Test 2")).toBeTruthy();
     expect(mocks.runTests).toHaveBeenCalledWith("src/demo.py", challenge.code);
     await user.click(screen.getByRole("button", { name: /view changes/i }));
@@ -605,12 +617,12 @@ describe("React challenge experience", () => {
     const editor = screen.getByLabelText("Code editor");
     await user.clear(editor);
     await user.type(editor, "value = 1");
-    await user.click(screen.getByRole("button", { name: /run public tests/i }));
+    await user.click(screen.getByRole("button", { name: /^public tests$/i }));
     await waitFor(() => expect(mocks.runTests).toHaveBeenLastCalledWith("src/demo.py", "value = 1"));
 
     await user.clear(editor);
     await user.type(editor, "value = 2");
-    await user.click(screen.getByRole("button", { name: /run public tests/i }));
+    await user.click(screen.getByRole("button", { name: /^public tests$/i }));
     await waitFor(() => expect(mocks.runTests).toHaveBeenLastCalledWith("src/demo.py", "value = 2"));
   }, 10000);
 
