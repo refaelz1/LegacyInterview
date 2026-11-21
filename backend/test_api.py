@@ -1743,6 +1743,57 @@ class BackendApiTests(unittest.TestCase):
             closed = self.client.post(f"/api/challenges/{workspace_id}/resume")
             self.assertEqual(closed.status_code, 409)
 
+    def test_resume_recreates_missing_shared_workspace_from_cloud_progress(self):
+        with tempfile.TemporaryDirectory() as root, patch.object(api, "WORKSPACES_DIR", Path(root)), patch.object(
+            repo_cloner, "WORKSPACES_DIR", Path(root)
+        ):
+            workspace_id = str(uuid4())
+            round_id = str(uuid4())
+            cloud_progress = {
+                "workspace_id": workspace_id,
+                "course_id": "local",
+                "status": "in_progress",
+                "student": {"provider": "development", "user_id": "test-user"},
+                "round_id": round_id,
+                "challenge": {"repo_url": "https://github.com/acme/demo", "target_file": "main.py"},
+                "files": {"main.py": "value = 2\n"},
+                "hints_used": 3,
+                "chat_history": [{"role": "user", "content": "Where is the bug?"}],
+                "chat_log": [{"question": "Where is the bug?", "response": "Check the result.", "gave_hint": True}],
+                "chat_messages_used": 1,
+                "chat_messages_per_student": 5,
+                "challenge_timer_minutes": 30,
+                "timer_deadline": None,
+            }
+
+            def recreate(_round_id, restored_workspace_id, _course_id):
+                workspace = Path(root) / restored_workspace_id
+                workspace.mkdir()
+                (workspace / "main.py").write_text("value = 0\n", encoding="utf-8")
+                (workspace / "challenge_state.json").write_text(json.dumps({
+                    "workspace_path": str(workspace), "target_file": "main.py",
+                }), encoding="utf-8")
+                private = ensure_private_workspace_dir(workspace)
+                (private / "challenge_state.json").write_text(json.dumps({
+                    "workspace_path": str(workspace), "target_file": "main.py",
+                    "bug_func_names": ["result"], "original_code": "value = 1\n",
+                    "sabotaged_code": "value = 0\n",
+                }), encoding="utf-8")
+                return str(workspace), {"round_id": _round_id}
+
+            session = self.add_session()
+            with patch.object(api, "get_challenge_progress_from_supabase", return_value=cloud_progress), patch.object(
+                api, "create_challenge_from_round", side_effect=recreate
+            ):
+                resumed = self.client.post(f"/api/challenges/{workspace_id}/resume")
+
+            self.assertEqual(resumed.status_code, 200, resumed.text)
+            self.assertEqual(resumed.json()["code"], "value = 2\n")
+            self.assertEqual(resumed.json()["workspace_id"], workspace_id)
+            self.assertEqual(session.hints_used, 3)
+            self.assertEqual(session.chat_history[0]["content"], "Where is the bug?")
+            self.assertEqual((Path(root) / workspace_id / "main.py").read_text(encoding="utf-8"), "value = 2\n")
+
     def test_thanking_after_a_hint_never_consumes_another_hint(self):
         with tempfile.TemporaryDirectory() as root, patch.object(repo_cloner, "WORKSPACES_DIR", root):
             workspace = Path(root) / "challenge"

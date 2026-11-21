@@ -179,6 +179,32 @@ def upload_submission_to_supabase(record: dict[str, Any]) -> tuple[bool, str]:
         return False, f"Submission JSON could not be encoded: {type(exc).__name__}"
 
 
+def get_challenge_progress_from_supabase(workspace_id: str, identity: dict[str, str], course_id: str = "local") -> dict[str, Any] | None:
+    configured, reason = _configuration()
+    if configured is None:
+        return None
+    url, key = configured
+    query = urlencode({
+        "select": "workspace_id,payload",
+        "workspace_id": f"eq.{workspace_id}",
+        "auth_provider": f"eq.{identity.get('provider', '')}",
+        "provider_user_id": f"eq.{identity.get('user_id', '')}",
+        "course_id": f"eq.{course_id}",
+        "status": "eq.in_progress",
+        "limit": "1",
+    })
+    request = Request(f"{url}/rest/v1/challenge_attempts?{query}", headers=_headers(key), method="GET")
+    try:
+        with urlopen(request, timeout=8) as response:
+            rows = json.loads(response.read().decode("utf-8"))
+    except (HTTPError, URLError, TimeoutError, OSError, json.JSONDecodeError, UnicodeDecodeError):
+        return None
+    if not isinstance(rows, list) or len(rows) != 1:
+        return None
+    payload = rows[0].get("payload")
+    return payload if isinstance(payload, dict) else None
+
+
 def upload_challenge_progress_to_supabase(progress: dict[str, Any]) -> tuple[bool, str]:
     configured, reason = _configuration()
     if configured is None:

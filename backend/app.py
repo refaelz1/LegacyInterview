@@ -42,7 +42,11 @@ from challenge_runtime import (
 from llm_config import llm_api_key_context, llm_quota_error_message, validate_api_key
 from orchestrator.hint_graph import MAX_HINTS, courtesy_response, get_hint, is_hint_confirmation
 from orchestrator.scoring import combine_scores, evaluate_submission, review_submission_record, run_tests
-from supabase_submissions_logger import upload_challenge_progress_to_supabase, upload_submission_to_supabase
+from supabase_submissions_logger import (
+    get_challenge_progress_from_supabase,
+    upload_challenge_progress_to_supabase,
+    upload_submission_to_supabase,
+)
 from supabase_quota import (
     LLMQuotaStoreError,
     claim_submission_score_review,
@@ -1399,7 +1403,6 @@ def get_my_history(
             "resumable": (
                 attempt.get("status") == "in_progress"
                 and bool(safe_workspace_id)
-                and (Path(WORKSPACES_DIR) / safe_workspace_id).is_dir()
             ),
             "submissions": safe_submissions,
         })
@@ -1459,13 +1462,81 @@ def resume_challenge(
         raise HTTPException(status_code=404, detail="Challenge attempt not found") from exc
     workspace_root = Path(WORKSPACES_DIR).resolve()
     workspace_path = (workspace_root / safe_workspace_id).resolve()
-    if workspace_path.parent != workspace_root or not workspace_path.is_dir():
-        raise HTTPException(status_code=404, detail="Challenge attempt is no longer available on this server")
+    if workspace_path.parent != workspace_root:
+        raise HTTPException(status_code=404, detail="Challenge attempt not found")
     progress_path = private_workspace_dir(workspace_path) / "progress.json"
-    try:
-        progress = json.loads(progress_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        raise HTTPException(status_code=404, detail="Challenge progress is unavailable") from exc
+    progress = None
+    if progress_path.is_file():
+        try:
+            progress = json.loads(progress_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            progress = None
+    if progress is None:
+        progress = get_challenge_progress_from_supabase(safe_workspace_id, dict(session.identity), _course_id())
+    if progress is None:
+        raise HTTPException(status_code=404, detail="Challenge progress is unavailable")
+
+    if not workspace_path.is_dir():
+        round_id = progress.get("round_id")
+        if round_id:
+            try:
+                reconstructed_path, _ = create_challenge_from_round(str(round_id), safe_workspace_id, _course_id())
+                workspace_path = Path(reconstructed_path).resolve()
+            except (FileNotFoundError, ValueError, ChallengeRoundStoreError) as exc:
+                raise HTTPException(status_code=503, detail="The shared challenge snapshot is unavailable") from exc
+        else:
+            private_artifacts = progress.get("private_artifacts") or {}
+            if not isinstance(private_artifacts, dict):
+                raise HTTPException(status_code=404, detail="The personal challenge snapshot is unavailable")
+            workspace_path.mkdir(parents=True, exist_ok=False)
+            challenge_info = progress.get("challenge") or {}
+            target_file = str(challenge_info.get("target_file") or "main.py")
+            files = progress.get("files") or {}
+            for relative_path, content in files.items():
+                if not isinstance(relative_path, str) or not isinstance(content, str):
+                    continue
+                target = (workspace_path / relative_path).resolve()
+                try:
+                    target.relative_to(workspace_path.resolve())
+                except ValueError:
+                    continue
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(content, encoding="utf-8")
+            private_dir = ensure_private_workspace_dir(workspace_path)
+            for name, content in private_artifacts.items():
+                if name not in {"challenge_state.json", "challenge_run_public.py", "challenge_run_secret.py", "secret_tests.json"}:
+                    continue
+                if not isinstance(content, str):
+                    continue
+                artifact = (private_dir / name).resolve()
+                artifact.write_text(content, encoding="utf-8")
+                artifact.chmod(0o600)
+            if not (private_dir / "challenge_state.json").is_file():
+                bug_names = challenge_info.get("bug_func_names") or []
+                private_state = {
+                    "workspace_path": str(workspace_path),
+                    "github_url": challenge_info.get("repo_url", ""),
+                    "target_file": target_file,
+                    "challenge_summary": challenge_info.get("challenge_summary", ""),
+                    "bug_description": challenge_info.get("bug_description", ""),
+                    "bug_func_names": bug_names,
+                    "bug_func_name": bug_names[0] if bug_names else "",
+                    "original_code": challenge_info.get("original_code", ""),
+                    "sabotaged_code": challenge_info.get("received_code", ""),
+                    "public_tests": [],
+                    "secret_tests": [],
+                }
+                (private_dir / "challenge_state.json").write_text(json.dumps(private_state, ensure_ascii=False), encoding="utf-8")
+                (private_dir / "challenge_state.json").chmod(0o600)
+            visible_state = {
+                "workspace_path": str(workspace_path),
+                "github_url": challenge_info.get("repo_url", ""),
+                "target_file": target_file,
+                "challenge_summary": challenge_info.get("challenge_summary", ""),
+                "public_tests": [],
+                "secret_tests": [],
+            }
+            (workspace_path / "challenge_state.json").write_text(json.dumps(visible_state, ensure_ascii=False), encoding="utf-8")
     owner = progress.get("student") or {}
     if owner.get("provider") != session.identity.get("provider") or owner.get("user_id") != session.identity.get("user_id"):
         raise HTTPException(status_code=404, detail="Challenge attempt not found")
@@ -1875,6 +1946,20 @@ def _persist_challenge_progress(
             if file_path:
                 files[file_path] = workspace.read_file(file_path)
             now = datetime.now(timezone.utc).isoformat()
+            private_dir = ensure_private_workspace_dir(workspace.workspace)
+            private_artifacts = {}
+            for artifact_name in (
+                "challenge_state.json",
+                "challenge_run_public.py",
+                "challenge_run_secret.py",
+                "secret_tests.json",
+            ):
+                artifact_path = private_dir / artifact_name
+                if artifact_path.is_file():
+                    try:
+                        private_artifacts[artifact_name] = artifact_path.read_text(encoding="utf-8")
+                    except OSError:
+                        pass
             progress = {
                 "workspace_id": workspace.workspace.name,
                 "course_id": _course_id(),
@@ -1912,6 +1997,7 @@ def _persist_challenge_progress(
                 "last_submission_result": session.last_submission_result,
                 "reflection_saved": session.reflection_saved,
                 "last_public_test_result": test_result if test_result is not None else previous.get("last_public_test_result"),
+                "private_artifacts": private_artifacts,
             }
             with tempfile.NamedTemporaryFile(
                 mode="w", encoding="utf-8", dir=progress_path.parent,
