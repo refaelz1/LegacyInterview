@@ -312,6 +312,7 @@ def deploy_challenge(state: ArchitectState) -> ArchitectState:
                 f"    print(f'\\n===== Testing Bug #{i}: {func} =====')\n"
                 f"    passed = crashed = 0\n"
                 f"    statuses = []\n"
+                f"    details = []\n"
                 f"    for j, (args, expected, comparison_mode) in enumerate(_BUG{i}_TESTS, 1):\n"
                 f"        try:\n"
                 f"            result = globals()[{func!r}](*args)\n"
@@ -329,7 +330,14 @@ def deploy_challenge(state: ArchitectState) -> ArchitectState:
                 f"            status = '[PASS]' if ok else '[FAIL]'\n"
                 f"            passed += ok\n"
                 f"            statuses.append(status.strip('[]'))\n"
-                f"            print(f'  Test {{j}}: {{status}} (args={{_short_test_value(args, ())}})')\n"
+                f"            args_preview = _short_test_value(args, ())\n"
+                f"            actual_preview = _short_test_value(result, expected)\n"
+                f"            if comparison_mode == 'repr' or profile_comparison:\n"
+                f"                expected_preview = _short_test_value(expected, result)\n"
+                f"            else:\n"
+                f"                expected_preview = _short_test_value(expected, result)\n"
+                f"            details.append({{'num': j, 'status': status.strip('[]'), 'function_name': {func!r}, 'args': args_preview, 'expected': expected_preview, 'actual': actual_preview}})\n"
+                f"            print(f'  Test {{j}}: {{status}} (args={{args_preview}})')\n"
                 f"            if not ok:\n"
                 f"                expected_display = expected\n"
                 f"                if comparison_mode == 'repr' or profile_comparison:\n"
@@ -348,22 +356,25 @@ def deploy_challenge(state: ArchitectState) -> ArchitectState:
                 f"        except Exception as exc:\n"
                 f"            crashed += 1\n"
                 f"            statuses.append('CRASH')\n"
+                f"            args_preview = _short_test_value(args, ())\n"
+                f"            details.append({{'num': j, 'status': 'CRASH', 'function_name': {func!r}, 'args': args_preview, 'expected': _short_test_value(expected, None), 'actual': {{'exception': type(exc).__name__, 'message': str(exc)}}}})\n"
                 f"            print(f'  Test {{j}}: [CRASH] - {{type(exc).__name__}}: {{exc}}')\n"
                 f"            print(f'           args = {{args!r}}')\n"
                 f"    \n"
                 f"    total = len(_BUG{i}_TESTS)\n"
-                f"    return passed, crashed, total, statuses\n"
+                f"    return passed, crashed, total, statuses, details\n"
             )
         
         # Build main runner
         bug_calls = []
         for i in range(1, len(bugs) + 1):
-            bug_calls.append(f"    p{i}, c{i}, t{i}, s{i} = test_bug{i}()")
+            bug_calls.append(f"    p{i}, c{i}, t{i}, s{i}, d{i} = test_bug{i}()")
         
         total_calc = " + ".join([f"t{i}" for i in range(1, len(bugs) + 1)])
         passed_calc = " + ".join([f"p{i}" for i in range(1, len(bugs) + 1)])
         crashed_calc = " + ".join([f"c{i}" for i in range(1, len(bugs) + 1)])
         status_groups = ", ".join([f"s{i}" for i in range(1, len(bugs) + 1)])
+        detail_groups = ", ".join([f"d{i}" for i in range(1, len(bugs) + 1)])
         
         main_runner = (
             "def run_all_tests():\n"
@@ -374,7 +385,13 @@ def deploy_challenge(state: ArchitectState) -> ArchitectState:
             f"    passed = {passed_calc}\n"
             f"    crashed = {crashed_calc}\n"
             f"    statuses = [{status_groups}]\n"
-            f"    per_test = [{{'num': index + 1, 'status': status}} for index, status in enumerate(status for group in statuses for status in group)]\n"
+            f"    detail_groups = [{detail_groups}]\n"
+            f"    per_test = []\n"
+            f"    test_num = 1\n"
+            f"    for group in detail_groups:\n"
+            f"        for detail in group:\n"
+            f"            per_test.append({{'num': test_num, 'status': detail['status'], 'function_name': detail['function_name'], 'args': detail['args'], 'expected': detail['expected'], 'actual': detail['actual']}})\n"
+            f"            test_num += 1\n"
             f"    broken = total - passed\n"
             f"    all_passed = total > 0 and passed == total\n"
             f"    \n"

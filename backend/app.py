@@ -1558,6 +1558,7 @@ def _public_test_source(workspace: ChallengeWorkspace) -> dict[str, Any]:
         str(test.get("function_name") or (workspace.bug_func_names[0] if workspace.bug_func_names else workspace.bug_func_name or workspace.function_name))
         for test in tests
     ))
+    test_details: list[dict[str, Any]] = []
     for index, test in enumerate(tests, 1):
         function_name = str(test.get("function_name") or (function_names[0] if function_names else "target"))
         raw_args = test.get("args", "()")
@@ -1565,12 +1566,19 @@ def _public_test_source(workspace: ChallengeWorkspace) -> dict[str, Any]:
             args = ast.literal_eval(raw_args) if isinstance(raw_args, str) else raw_args
         except (ValueError, SyntaxError, TypeError):
             args = "<invalid test arguments>"
-        lines.append(f"# Test {index}: {function_name}(*{_public_test_preview(args, is_repr=False, workspace=workspace)})")
-        if "expected" in test or "correct_output" in test:
-            expected = test.get("expected", test.get("correct_output"))
-            lines.append(f"# Expected: {_public_test_preview(expected, is_repr=bool(test.get('expected_is_repr')), workspace=workspace)}")
+        expected = test.get("expected", test.get("correct_output"))
+        args_preview = _public_test_preview(args, is_repr=False, workspace=workspace)
+        expected_preview = _public_test_preview(expected, is_repr=bool(test.get("expected_is_repr")), workspace=workspace) if expected is not None else "Not provided"
+        lines.append(f"# Test {index}: {function_name}(*{args_preview})")
+        lines.append(f"# Expected: {expected_preview}")
+        test_details.append({
+            "num": index,
+            "function_name": function_name,
+            "args": args_preview,
+            "expected": expected_preview,
+        })
 
-    return {"file_path": workspace.target_file, "source": "\n".join(lines), "functions": function_names, "total": len(tests)}
+    return {"file_path": workspace.target_file, "source": "\n".join(lines), "functions": function_names, "tests": test_details, "total": len(tests)}
 
 
 @app.get("/api/challenge/public-tests")
@@ -1689,6 +1697,13 @@ async def run_challenge_tests(
         if payload.code is not None:
             workspace.write_file(payload.file_path, payload.code)
         result = await asyncio.to_thread(run_tests, str(workspace.workspace))
+        public_view = _public_test_source(workspace)
+        public_details = public_view.get("tests", [])
+        for test in result.get("per_test", []):
+            num = test.get("num")
+            details = next((item for item in public_details if item["num"] == num), None)
+            if details:
+                test.update(details)
         _log_session_event(session, "public_tests_run", passed=int(result.get("passed", 0)), total=int(result.get("total", 0)))
         await asyncio.to_thread(_persist_challenge_progress, session, payload.file_path, result)
         result["storage_warning"] = session.progress_storage_warning

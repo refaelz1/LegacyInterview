@@ -61,7 +61,7 @@ export type TestResult = {
   score: number;
   output: string;
   all_passed: boolean;
-  per_test?: Array<{ num: number; status: string }>;
+  per_test?: Array<{ num: number; status: string; function_name?: string; args?: string; expected?: string; actual?: unknown }>;
   storage_warning?: string;
 };
 
@@ -122,6 +122,7 @@ export type PublicTestsView = {
   file_path: string;
   source: string;
   functions: string[];
+  tests?: Array<{ num: number; function_name: string; args: string; expected: string }>;
   total: number;
 };
 
