@@ -36,9 +36,32 @@ _PROGRESS_STEPS = {
 
 def _tracked_node(node_name: str, node: Callable, progress_callback: Callable | None) -> RunnableLambda:
     def run(state):
+        start_progress, start_message = _PROGRESS_STEPS[node_name]
         if progress_callback:
-            progress_callback(*_PROGRESS_STEPS[node_name])
-        return node(state)
+            progress_callback(start_progress, start_message)
+
+        from threading import Event, Thread
+        stop_heartbeat = Event()
+
+        def heartbeat() -> None:
+            substeps = {
+                "sabotage_init": ((32, "Selecting target function"), (38, "Generating bug candidates"), (44, "Running test cases"), (50, "Validating the generated bug")),
+                "inflate_hierarchy": ((58, "Mapping call paths"), (61, "Adding helper functions"), (64, "Checking call-chain integrity")),
+                "verify_sabotage": ((86, "Running public tests"), (89, "Running secret tests")),
+            }.get(node_name, ())
+            for subprogress, submessage in substeps:
+                if stop_heartbeat.wait(4):
+                    return
+                if progress_callback:
+                    progress_callback(subprogress, f"{submessage}…")
+
+        heartbeat_thread = Thread(target=heartbeat, name=f"challenge-progress-{node_name}", daemon=True)
+        heartbeat_thread.start()
+        try:
+            return node(state)
+        finally:
+            stop_heartbeat.set()
+            heartbeat_thread.join(timeout=0.1)
 
     return RunnableLambda(run)
 
