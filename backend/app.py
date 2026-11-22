@@ -1128,11 +1128,24 @@ def publish_challenge_round(
         manifest.pop("quota_units_per_student", None)
         manifest["visibility"] = payload.visibility
         manifest["persistence"] = "supabase"
-        manifest["status"] = "prepared"
+        manifest["status"] = "open" if payload.visibility == "public" else "prepared"
         manifest["course_id"] = _course_id()
         manifest["workspace_id"] = session.workspace_id
         session.challenge_timer_minutes = timer_minutes
         session.chat_messages_per_student = payload.chat_messages_per_student
+        if payload.visibility == "public":
+            try:
+                transition_result = transition_challenge_round(
+                    str(manifest["round_id"]),
+                    _course_id(),
+                    actor,
+                    "open",
+                )
+                if not transition_result.get("updated"):
+                    raise ChallengeRoundStoreError("Public round could not be opened")
+            except ChallengeRoundStoreError as exc:
+                logger.warning("Public round could not be opened after publish: %s", type(exc).__name__)
+                raise HTTPException(status_code=503, detail="Challenge was published but could not be opened") from exc
         with session.thread_lock:
             session.published_round = dict(manifest)
         _persist_challenge_progress(session)

@@ -43,7 +43,7 @@ class SupabaseChallengeRoundTests(unittest.TestCase):
             "timer_minutes": 30,
             "quota_units_per_student": 35,
             "chat_messages_per_student": 4,
-            "visibility": "public",
+            "visibility": "private",
         }
         with patch.object(rounds, "urlopen", side_effect=[FakeResponse(), FakeResponse()]) as open_url:
             rounds.save_challenge_round(manifest, b"zip-bundle", "huggingface:teacher-1")
@@ -63,7 +63,7 @@ class SupabaseChallengeRoundTests(unittest.TestCase):
         self.assertEqual(row["course_id"], "local")
         self.assertEqual(row["quota_units_per_student"], 35)
         self.assertEqual(row["chat_messages_per_student"], 4)
-        self.assertEqual(row["visibility"], "public")
+        self.assertEqual(row["visibility"], "private")
         self.assertNotIn("secret_tests", row)
 
     def test_publish_rejects_invalid_internal_budget_before_network_access(self):
@@ -132,6 +132,25 @@ class SupabaseChallengeRoundTests(unittest.TestCase):
         self.assertEqual(payload["quota_units_per_student"], 9)
         self.assertNotIn("quota_units_per_student", updated)
         self.assertEqual(updated["chat_messages_per_student"], 7)
+
+    def test_public_publish_row_is_saved_open(self):
+        round_id = str(uuid4())
+        manifest = {
+            "round_id": round_id,
+            "github_url": "https://github.com/acme/demo",
+            "target_file": "src/main.py",
+            "artifact_hash": "a" * 64,
+            "tests_hash": "b" * 64,
+            "timer_minutes": 30,
+            "quota_units_per_student": 35,
+            "chat_messages_per_student": 4,
+            "visibility": "public",
+        }
+        with patch.object(rounds, "urlopen", side_effect=[FakeResponse(), FakeResponse()]) as open_url:
+            rounds.save_challenge_round(manifest, b"zip-bundle", "huggingface:creator")
+        row = json.loads(open_url.call_args_list[1].args[0].data)
+        self.assertEqual(row["visibility"], "public")
+        self.assertEqual(row["status"], "open")
 
     def test_public_catalog_returns_latest_scores_per_participant(self):
         round_id = str(uuid4())

@@ -98,7 +98,7 @@ def save_challenge_round(
             "chat_messages_per_student": chat_limit,
             "visibility": manifest.get("visibility", "private") if manifest.get("visibility") in {"private", "public"} else "private",
             "quota_units_per_student": quota_units,
-            "status": "prepared",
+            "status": "open" if manifest.get("visibility") == "public" else "prepared",
             "published_by": published_by,
             "storage_path": storage_path,
         }

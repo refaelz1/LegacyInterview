@@ -1141,7 +1141,7 @@ function App() {
               <section className="round-share-panel" aria-live="polite">
                 <div>
                   <p className="eyebrow">SHARED ROUND · {publishedRound.status}</p>
-                  <strong>{publishedRound.visibility === "private" ? publishedRound.round_id : "Public challenge"}</strong>
+                  <strong>{publishedRound.visibility === "private" ? publishedRound.round_id : "Public challenge — open"}</strong>
                   <small>{publishedRound.visibility === "private" ? "Private challenge code" : "Published in public catalog"} · {publishedRound.chat_messages_per_student} chat messages/student · Artifact {publishedRound.artifact_hash.slice(0, 12)} · Tests {publishedRound.tests_hash.slice(0, 12)}</small>
                 </div>
                 {publishedRound.visibility === "private" && publishedRound.status === "prepared" && <button className="button button-secondary" onClick={() => void handleRoundTransition(publishedRound.round_id, "open")} disabled={busy}><Play size={15} />Open round</button>}
