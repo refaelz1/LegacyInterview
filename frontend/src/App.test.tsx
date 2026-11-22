@@ -282,7 +282,6 @@ describe("React challenge experience", () => {
     expect(screen.queryByText("Learner")).toBeNull();
     await user.click(screen.getByRole("button", { name: "Managed rounds" }));
     expect(screen.getByRole("button", { name: "Managed rounds" }).getAttribute("aria-expanded")).toBe("true");
-    await user.click(screen.getByRole("button", { name: "Refresh requests" }));
     expect(await screen.findByText("Learner")).toBeTruthy();
     expect(screen.getByText("round-prepared", { exact: true })).toBeTruthy();
     expect(screen.getByRole("button", { name: "Copy share code" })).toBeTruthy();
@@ -300,6 +299,7 @@ describe("React challenge experience", () => {
     }));
     await user.click(screen.getByRole("button", { name: "Open round" }));
     expect(mocks.openRound).toHaveBeenCalledWith("round-prepared");
+    await user.click(screen.getByRole("button", { name: "Instructor access requests" }));
     expect(await screen.findByText("New instructor")).toBeTruthy();
     await user.click(screen.getByRole("button", { name: "Approve" }));
     expect(mocks.reviewCourseAccessRequest).toHaveBeenCalledWith("request-1", "approved");
@@ -778,11 +778,12 @@ describe("React challenge experience", () => {
   it("shows public challenge scores and lets a student join a catalog challenge", async () => {
     const user = userEvent.setup();
     mocks.session.mockResolvedValue({ authenticated: true, identity, role: "student", has_model_key: true, workspace_id: null, hints_used: 0, submission_count: 0 });
-    mocks.publicChallengeRounds.mockResolvedValueOnce({ rounds: [{ round_id: "public-round-1", repo_url: "https://github.com/acme/demo", target_file: "src/demo.py", status: "open", opened_at: null, timer_minutes: 30, chat_messages_per_student: 5, published_by: "huggingface:creator", participant_count: 4, submission_count: 4, average_score: 82.5 }] });
+    mocks.publicChallengeRounds.mockResolvedValue({ rounds: [{ round_id: "public-round-1", repo_url: "https://github.com/acme/demo", target_file: "src/demo.py", status: "open", opened_at: null, timer_minutes: 30, chat_messages_per_student: 5, published_by: "huggingface:creator", participant_count: 4, submission_count: 4, average_score: 82.5 }] });
     mocks.startChallenge.mockResolvedValue({ job_id: "public-job", status: "queued" });
     mocks.waitForChallenge.mockResolvedValue(challenge);
     render(<App />);
 
+    await user.click(await screen.findByRole("button", { name: "Open public challenges" }));
     expect(await screen.findByText("82.5/100")).toBeTruthy();
     expect(screen.getByText(/4 participants/)).toBeTruthy();
     await user.click(screen.getByRole("button", { name: "Join challenge" }));
