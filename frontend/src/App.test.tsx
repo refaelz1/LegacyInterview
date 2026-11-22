@@ -315,6 +315,10 @@ describe("React challenge experience", () => {
     expect(screen.getAllByText("demo")).toHaveLength(2);
     expect(screen.getByText("90/100")).toBeTruthy();
     expect(mocks.history).toHaveBeenCalledWith();
+
+    await user.click(screen.getByRole("button", { name: "Open public challenges" }));
+    expect(screen.queryByRole("heading", { name: "Challenge history" })).toBeNull();
+    expect(await screen.findByRole("heading", { name: "Open challenges" })).toBeTruthy();
   });
 
   it("shows a continue card for an unfinished challenge on the setup page", async () => {

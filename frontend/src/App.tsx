@@ -102,10 +102,8 @@ function App() {
   const [studentHistory, setStudentHistory] = useState<StudentHistory | null>(null);
   const [publicChallenges, setPublicChallenges] = useState<PublicChallengeRound[]>([]);
   const [publicChallengesLoading, setPublicChallengesLoading] = useState(false);
-  const [publicChallengesOpen, setPublicChallengesOpen] = useState(false);
-  const [historyOpen, setHistoryOpen] = useState(false);
   const [historyLoading, setHistoryLoading] = useState(false);
-  const [topbarView, setTopbarView] = useState<"public" | "requests" | null>(null);
+  const [topbarSurface, setTopbarSurface] = useState<"public" | "history" | "requests" | null>(null);
   const [instructorDashboard, setInstructorDashboard] = useState<InstructorDashboard | null>(null);
   const [roundSettingsDrafts, setRoundSettingsDrafts] = useState<Record<string, RoundSettingsDraft>>({});
   const [editingRoundId, setEditingRoundId] = useState<string | null>(null);
@@ -394,7 +392,7 @@ function App() {
   }
 
   function activateChallenge(created: ChallengeData) {
-    setTopbarView(null);
+    setTopbarSurface(null);
     setError(created.storage_warning || "");
     setChallenge(created);
     setSelectedFile(created.target_file);
@@ -760,8 +758,12 @@ function App() {
   }
 
   async function handleLoadHistory() {
-    setHistoryOpen(true);
+    setTopbarSurface((current) => current === "history" ? null : "history");
     await loadStudentHistorySummary();
+  }
+
+  function toggleTopbarSurface(surface: "public" | "history" | "requests") {
+    setTopbarSurface((current) => current === surface ? null : surface);
   }
 
   async function handleResumeAttempt(workspaceId: string) {
@@ -770,7 +772,7 @@ function App() {
     setError("");
     try {
       await api.resume(workspaceId);
-      setHistoryOpen(false);
+      setTopbarSurface(null);
       await loadChallenge();
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Could not resume this attempt");
@@ -903,7 +905,7 @@ function App() {
       <section className="history-panel" aria-label="Public challenges">
         <div className="panel-heading">
           <div><p className="eyebrow">PUBLIC CHALLENGE CATALOG</p><h2>Open challenges</h2></div>
-          <button className="icon-button" onClick={() => setPublicChallengesOpen(false)} aria-label="Close public challenges"><XCircle size={16} /></button>
+          <button className="icon-button" onClick={() => setTopbarSurface(null)} aria-label="Close public challenges"><XCircle size={16} /></button>
         </div>
         {publicChallengesLoading ? <p role="status">Loading public challenges…</p> : publicChallenges.length ? (
           <div className="history-list">
@@ -921,12 +923,34 @@ function App() {
     );
   }
 
+  function renderInstructorRequestsPanel() {
+    return (
+      <section className="history-panel" aria-label="Instructor requests">
+        <div className="panel-heading">
+          <div><p className="eyebrow">ACCESS REVIEW</p><h2>Instructor requests</h2></div>
+          <button className="icon-button" onClick={() => setTopbarSurface(null)} aria-label="Close instructor requests"><XCircle size={16} /></button>
+        </div>
+        {courseAccessLoading ? <p role="status">Loading instructor requests…</p> : courseAccessError ? <p className="notice notice-error" role="alert">{courseAccessError}</p> : courseAccessRequests.length ? (
+          <div className="history-list">
+            {courseAccessRequests.map((accessRequest) => (
+              <article className="history-entry" key={accessRequest.request_id}>
+                <div className="history-entry-heading"><div><strong>{accessRequest.display_name}</strong><span>{accessRequest.auth_provider} · {accessRequest.provider_user_id}</span></div><span className="history-status">Pending</span></div>
+                {accessRequest.reason && <small>{accessRequest.reason}</small>}
+                <div className="round-divider request-actions"><button className="button button-secondary" onClick={() => void handleReviewCourseAccessRequest(accessRequest.request_id, "approved")} disabled={courseAccessLoading}><Check size={15} />Approve</button><button className="button button-secondary" onClick={() => void handleReviewCourseAccessRequest(accessRequest.request_id, "rejected")} disabled={courseAccessLoading}><XCircle size={15} />Reject</button></div>
+              </article>
+            ))}
+          </div>
+        ) : <p>No pending instructor requests.</p>}
+      </section>
+    );
+  }
+
   function renderHistoryPanel() {
     return (
       <section className="history-panel" aria-label="Challenge history">
         <div className="panel-heading">
           <div><p className="eyebrow">YOUR WORK</p><h2>Challenge history</h2></div>
-          <button className="icon-button" onClick={() => setHistoryOpen(false)} aria-label="Close history"><XCircle size={16} /></button>
+          <button className="icon-button" onClick={() => setTopbarSurface(null)} aria-label="Close history"><XCircle size={16} /></button>
         </div>
         {historyLoading ? <p role="status">Loading history…</p> : studentHistory?.attempts.length ? (
           <div className="history-list">
@@ -1022,7 +1046,7 @@ function App() {
       <header className="topbar">
         <div className="brand-lockup"><span className="brand-mark"><Code2 size={18} /></span><span>FIELDNOTES <i>/ CODE LAB</i></span></div>
         <div className="topbar-context"><span>DEBUGGING WORKSHOP</span>{challenge && <><ChevronRight size={14} /><span className="context-repo">{challenge.repo_url.split("/").slice(-1)[0]}</span></>}</div>
-        <div className="user-menu"><button className="icon-button topbar-badge-button" onClick={() => { setPublicChallengesOpen((open) => !open); setHistoryOpen(false); setTopbarView(null); void handleLoadPublicChallenges(); }} aria-label="Open public challenges" title="Public challenges"><Globe2 size={17} /></button>{session.is_course_admin && <button className="icon-button topbar-badge-button" onClick={() => { setPage("setup"); setTopbarView("requests"); void handleLoadCourseAccess(); }} aria-label="Instructor access requests" title="Instructor access requests"><UserPlus size={17} />{courseAccessRequests.length > 0 && <span className="topbar-badge">{courseAccessRequests.length}</span>}</button>}<span className="user-avatar">{(identity.display_name || identity.username).charAt(0).toUpperCase()}</span><span className="user-name">{identity.display_name || identity.username}</span><button className="icon-button" onClick={() => void handleLoadHistory()} aria-label="Challenge history" title="Challenge history"><History size={17} /></button><button className="icon-button" onClick={() => void handleLogout()} aria-label="Sign out" title="Sign out"><LogOut size={17} /></button></div>
+        <div className="user-menu"><button className="icon-button topbar-badge-button" onClick={() => { toggleTopbarSurface("public"); void handleLoadPublicChallenges(); }} aria-label="Open public challenges" title="Public challenges"><Globe2 size={17} /></button>{session.is_course_admin && <button className="icon-button topbar-badge-button" onClick={() => { toggleTopbarSurface("requests"); void handleLoadCourseAccess(); }} aria-label="Instructor access requests" title="Instructor access requests"><UserPlus size={17} />{courseAccessRequests.length > 0 && <span className="topbar-badge">{courseAccessRequests.length}</span>}</button>}<span className="user-avatar">{(identity.display_name || identity.username).charAt(0).toUpperCase()}</span><span className="user-name">{identity.display_name || identity.username}</span><button className="icon-button" onClick={() => void handleLoadHistory()} aria-label="Challenge history" title="Challenge history"><History size={17} /></button><button className="icon-button" onClick={() => void handleLogout()} aria-label="Sign out" title="Sign out"><LogOut size={17} /></button></div>
       </header>
 
       {error && <div className="global-notice notice-error" role="alert"><AlertCircle size={17} />{error}<button className="notice-dismiss" onClick={() => setError("")} aria-label="Dismiss"><XCircle size={16} /></button></div>}
@@ -1038,23 +1062,11 @@ function App() {
       </div>}
       {keyEntryOpen && !hasModelAccess && <form className="key-entry-form stack-form" onSubmit={handleSaveModelKey}><label>OpenAI API key<input value={apiKey} onChange={(event) => setApiKey(event.target.value)} type="password" autoComplete="off" required /></label><div className="key-entry-actions"><button className="button button-primary" disabled={busy}>{busy ? <LoaderCircle className="spin" size={16} /> : <ShieldCheck size={16} />}Validate and connect</button><button type="button" className="button button-secondary" onClick={() => { setKeyEntryOpen(false); setApiKey(""); }}>Cancel</button></div></form>}
 
-      {publicChallengesOpen && renderPublicChallengesPanel()}
-      {historyOpen && renderHistoryPanel()}
+      {topbarSurface === "public" && renderPublicChallengesPanel()}
+      {topbarSurface === "history" && renderHistoryPanel()}
+      {topbarSurface === "requests" && session.is_course_admin && renderInstructorRequestsPanel()}
 
-      {page === "setup" && topbarView === "requests" && session.is_course_admin && (
-        <main className="setup-layout">
-          <section className="instructor-dashboard access-review-panel" aria-label="Instructor requests">
-            <div className="panel-heading">
-              <div><p className="eyebrow">ACCESS REVIEW</p><h2>Instructor requests</h2></div>
-              <button className="button button-secondary" onClick={() => void handleLoadCourseAccess()} disabled={courseAccessLoading}>{courseAccessLoading ? <LoaderCircle className="spin" size={15} /> : <RefreshCw size={15} />}Refresh requests</button>
-            </div>
-            {courseAccessError && <p className="notice notice-error" role="alert">{courseAccessError}</p>}
-            {courseAccessRequests.length ? courseAccessRequests.map((accessRequest) => <article className="managed-round" key={accessRequest.request_id}><div className="managed-round-heading"><div><strong>{accessRequest.display_name}</strong><span>{accessRequest.auth_provider} · {accessRequest.provider_user_id}</span></div><small>{accessRequest.requested_at ? new Date(accessRequest.requested_at).toLocaleDateString() : ""}</small></div>{accessRequest.reason && <p>{accessRequest.reason}</p>}<div className="managed-round-actions"><button className="button button-secondary" onClick={() => void handleReviewCourseAccessRequest(accessRequest.request_id, "approved")} disabled={courseAccessLoading}><Check size={15} />Approve</button><button className="button button-secondary" onClick={() => void handleReviewCourseAccessRequest(accessRequest.request_id, "rejected")} disabled={courseAccessLoading}><XCircle size={15} />Reject</button></div></article>) : <p>No pending instructor requests.</p>}
-          </section>
-        </main>
-      )}
-
-      {page === "setup" && topbarView === null && (
+      {page === "setup" && (
         <main className="setup-layout">
           <div className="setup-intro"><p className="eyebrow">NEW DEBUGGING SESSION</p><h1>Choose your challenge.</h1><p>Each run starts from a fresh repository copy. Your work and results stay attached to this session.</p></div>
           {(() => { const resumableAttempt = studentHistory?.attempts.find((attempt) => attempt.resumable && attempt.status === "in_progress"); return resumableAttempt ? <section className="continue-challenge-panel" aria-label="Continue started challenge"><div className="continue-challenge-copy"><p className="eyebrow">IN PROGRESS</p><h2>Continue your challenge</h2><p><strong>{resumableAttempt.target_file || "Challenge workspace"}</strong>{resumableAttempt.repo_url ? ` · ${resumableAttempt.repo_url.replace(/^https?:\/\//, "")}` : ""}</p>{resumableAttempt.hints_used > 0 && <small>{resumableAttempt.hints_used} hints used</small>}</div><button className="button button-primary" onClick={() => void handleResumeAttempt(resumableAttempt.workspace_id)} disabled={busy}><History size={16} />Continue challenge</button></section> : historyLoading ? <p className="continue-challenge-loading" role="status">Checking for an unfinished challenge…</p> : null; })()}

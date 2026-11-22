@@ -161,6 +161,9 @@ button:disabled { cursor: not-allowed; opacity: .58; }
 .round-join-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: 14px; }
 .round-join-row label { display: grid; gap: 9px; color: #455668; font-size: 12px; font-weight: 600; line-height: 1.5; }
 .round-join-row input { width: 100%; min-height: 46px; border: 1px solid #cfd9df; border-radius: 6px; padding: 0 13px; color: var(--ink); background: #fff; font-size: 13px; line-height: 1.5; }
+.request-actions { display: flex; align-items: center; gap: 8px; border-top: 0; padding-top: 0; }
+.request-actions .button { flex: 1; }
+
 .round-divider { border-top: 1px solid var(--line); padding-top: 16px; color: #82909c; font-size: 10px; font-weight: 700; }
 .publish-dialog-backdrop { position: fixed; inset: 0; z-index: 50; display: grid; place-items: center; padding: 20px; background: rgb(20 38 58 / 45%); }
 .publish-dialog { width: min(440px, 100%); display: grid; gap: 16px; border: 1px solid var(--line); border-radius: 8px; padding: 18px; background: var(--panel); box-shadow: 0 18px 50px rgb(20 38 58 / 22%); }
