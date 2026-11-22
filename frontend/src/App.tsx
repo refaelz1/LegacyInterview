@@ -31,6 +31,7 @@ import {
   Upload,
   Undo2,
   UserPlus,
+  Globe2,
   XCircle,
 } from "lucide-react";
 import { api, waitForChallenge, waitForJob } from "./api";
@@ -184,9 +185,11 @@ function App() {
         if (nextSession.authenticated && nextSession.role === "instructor" && !nextSession.workspace_id) {
           void handleLoadInstructorDashboard();
         }
+        if (nextSession.authenticated) {
+          void handleLoadPublicChallenges();
+        }
         if (nextSession.authenticated && !nextSession.workspace_id) {
           void loadStudentHistorySummary();
-          void handleLoadPublicChallenges();
         }
         if (nextSession.submission_locked && nextSession.last_submission_result) {
           setSubmission(nextSession.last_submission_result);
@@ -991,7 +994,7 @@ function App() {
       <header className="topbar">
         <div className="brand-lockup"><span className="brand-mark"><Code2 size={18} /></span><span>FIELDNOTES <i>/ CODE LAB</i></span></div>
         <div className="topbar-context"><span>DEBUGGING WORKSHOP</span>{challenge && <><ChevronRight size={14} /><span className="context-repo">{challenge.repo_url.split("/").slice(-1)[0]}</span></>}</div>
-        <div className="user-menu"><span className="user-avatar">{(identity.display_name || identity.username).charAt(0).toUpperCase()}</span><span className="user-name">{identity.display_name || identity.username}</span><button className="icon-button" onClick={() => void handleLoadHistory()} aria-label="Challenge history" title="Challenge history"><History size={17} /></button><button className="icon-button" onClick={() => void handleLogout()} aria-label="Sign out" title="Sign out"><LogOut size={17} /></button></div>
+        <div className="user-menu"><button className="icon-button topbar-badge-button" onClick={() => { setPage("setup"); void handleLoadPublicChallenges(); }} aria-label="Open public challenges" title="Public challenges"><Globe2 size={17} /></button>{session.is_course_admin && <button className="icon-button topbar-badge-button" onClick={() => { setPage("setup"); void handleLoadCourseAccess(); }} aria-label="Instructor access requests" title="Instructor access requests"><UserPlus size={17} />{courseAccessRequests.length > 0 && <span className="topbar-badge">{courseAccessRequests.length}</span>}</button>}<span className="user-avatar">{(identity.display_name || identity.username).charAt(0).toUpperCase()}</span><span className="user-name">{identity.display_name || identity.username}</span><button className="icon-button" onClick={() => void handleLoadHistory()} aria-label="Challenge history" title="Challenge history"><History size={17} /></button><button className="icon-button" onClick={() => void handleLogout()} aria-label="Sign out" title="Sign out"><LogOut size={17} /></button></div>
       </header>
 
       {error && <div className="global-notice notice-error" role="alert"><AlertCircle size={17} />{error}<button className="notice-dismiss" onClick={() => setError("")} aria-label="Dismiss"><XCircle size={16} /></button></div>}

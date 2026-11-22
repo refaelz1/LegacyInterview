@@ -270,6 +270,9 @@ describe("React challenge experience", () => {
     mocks.courseAccessRequests.mockResolvedValue({ requests: [{ request_id: "request-1", auth_provider: "google", provider_user_id: "student-1", display_name: "New instructor", reason: "I teach this course", requested_at: "2026-01-01T10:00:00Z" }] });
     render(<App />);
 
+    expect(await screen.findByRole("button", { name: "Open public challenges" })).toBeTruthy();
+    expect((await screen.findByRole("button", { name: "Instructor access requests" })).textContent).toContain("1");
+
     const repositoryInput = await screen.findByRole("textbox", { name: /public github repository/i });
     expect((repositoryInput as HTMLInputElement).value).toBe("https://github.com/acme/approved");
     await user.clear(repositoryInput);
