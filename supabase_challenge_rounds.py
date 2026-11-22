@@ -96,6 +96,7 @@ def save_challenge_round(
             "tests_hash": manifest["tests_hash"],
             "timer_minutes": int(manifest.get("timer_minutes", 0)),
             "chat_messages_per_student": chat_limit,
+            "visibility": manifest.get("visibility", "private") if manifest.get("visibility") in {"private", "public"} else "private",
             "quota_units_per_student": quota_units,
             "status": "prepared",
             "published_by": published_by,
@@ -173,6 +174,7 @@ def load_challenge_round(round_id: str, course_id: str = "local") -> tuple[dict[
         "tests_hash": row["tests_hash"],
         "timer_minutes": int(row["timer_minutes"]),
         "chat_messages_per_student": int(row.get("chat_messages_per_student", 5)),
+        "visibility": row.get("visibility", "private"),
         "status": row.get("status", "prepared"),
         "published_by": row.get("published_by"),
         "quota_units_per_student": int(row.get("quota_units_per_student", 20)),
@@ -188,6 +190,7 @@ def update_challenge_round_settings(
     time_limit_enabled: bool,
     timer_minutes: int,
     chat_messages_per_student: int,
+    visibility: str = "private",
 ) -> dict[str, Any] | None:
     """Update settings only while the creator's round is still prepared."""
     url, key = _configuration()
@@ -233,6 +236,115 @@ def update_challenge_round_settings(
     if len(rows) != 1 or not isinstance(rows[0], dict):
         raise ChallengeRoundStoreError("Supabase returned invalid round settings")
     return rows[0]
+
+
+def get_public_challenge_rounds(course_id: str = "local") -> list[dict[str, Any]]:
+    url, key = _configuration()
+    query = urlencode({
+        "select": "round_id,repo_url,target_file,status,created_at,opened_at,closed_at,timer_minutes,chat_messages_per_student,published_by",
+        "course_id": f"eq.{course_id}",
+        "visibility": "eq.public",
+        "status": "eq.open",
+        "order": "opened_at.desc,created_at.desc",
+    })
+    try:
+        with urlopen(Request(
+            f"{url}/rest/v1/{TABLE_NAME}?{query}",
+            headers=_headers(key, "application/json"),
+            method="GET",
+        ), timeout=12) as response:
+            rounds = json.loads(response.read().decode("utf-8"))
+    except HTTPError as exc:
+        raise _safe_http_error(exc, "public challenge catalog lookup") from exc
+    except (TimeoutError, URLError, OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise ChallengeRoundStoreError(f"Public challenge catalog lookup failed ({type(exc).__name__})") from exc
+    if not isinstance(rounds, list):
+        raise ChallengeRoundStoreError("Supabase returned an invalid public challenge catalog")
+    if not rounds:
+        return []
+
+    round_ids = [str(row.get("round_id") or "") for row in rounds if row.get("round_id")]
+    latest_scores: dict[str, dict[str, int]] = {}
+    if round_ids:
+        submissions_query = urlencode({
+            "select": "submission_id,round_id,auth_provider,provider_user_id,total_score,submitted_at",
+            "round_id": f"in.({','.join(round_ids)})",
+            "limit": "1000",
+            "order": "submitted_at.desc,submission_id.desc",
+        })
+        try:
+            with urlopen(Request(
+                f"{url}/rest/v1/submissions?{submissions_query}",
+                headers=_headers(key, "application/json"),
+                method="GET",
+            ), timeout=12) as response:
+                submissions = json.loads(response.read().decode("utf-8"))
+        except HTTPError as exc:
+            raise _safe_http_error(exc, "public challenge score lookup") from exc
+        except (TimeoutError, URLError, OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+            raise ChallengeRoundStoreError(f"Public challenge score lookup failed ({type(exc).__name__})") from exc
+        if isinstance(submissions, list):
+            for submission in submissions:
+                round_id = str(submission.get("round_id") or "")
+                provider = str(submission.get("auth_provider") or "")
+                user_id = str(submission.get("provider_user_id") or "")
+                score = submission.get("total_score")
+                if not round_id or not provider or not user_id or isinstance(score, bool):
+                    continue
+                if not isinstance(score, (int, float)):
+                    continue
+                participant_key = f"{provider}:{user_id}"
+                latest_scores.setdefault(round_id, {}).setdefault(participant_key, int(score))
+
+    catalog = []
+    for row in rounds:
+        round_id = str(row.get("round_id") or "")
+        scores = list(latest_scores.get(round_id, {}).values())
+        catalog.append({
+            "round_id": round_id,
+            "repo_url": row.get("repo_url"),
+            "target_file": row.get("target_file"),
+            "status": row.get("status"),
+            "created_at": row.get("created_at"),
+            "opened_at": row.get("opened_at"),
+            "timer_minutes": int(row.get("timer_minutes", 0)),
+            "chat_messages_per_student": int(row.get("chat_messages_per_student", 5)),
+            "published_by": row.get("published_by"),
+            "participant_count": len(scores),
+            "submission_count": len(scores),
+            "average_score": round(sum(scores) / len(scores), 1) if scores else None,
+        })
+    return catalog
+
+
+def claim_public_challenge_submission(
+    round_id: str,
+    identity: dict[str, str],
+    submission_id: str,
+) -> dict[str, Any]:
+    url, key = _configuration()
+    payload = {
+        "p_round_id": str(UUID(round_id)),
+        "p_auth_provider": str(identity.get("provider") or ""),
+        "p_provider_user_id": str(identity.get("user_id") or ""),
+        "p_submission_id": submission_id,
+    }
+    request = Request(
+        f"{url}/rest/v1/rpc/claim_public_challenge_submission",
+        data=json.dumps(payload).encode("utf-8"),
+        headers=_headers(key, "application/json"),
+        method="POST",
+    )
+    try:
+        with urlopen(request, timeout=8) as response:
+            data = json.loads(response.read().decode("utf-8"))
+    except HTTPError as exc:
+        raise ChallengeRoundStoreError(f"Public submission claim failed ({exc.code})") from exc
+    except (TimeoutError, URLError, OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+        raise ChallengeRoundStoreError(f"Public submission claim unavailable ({type(exc).__name__})") from exc
+    if not isinstance(data, dict):
+        raise ChallengeRoundStoreError("Public submission claim returned an invalid response")
+    return data
 
 
 def get_challenge_round_publisher(round_id: str, course_id: str = "local") -> str | None:

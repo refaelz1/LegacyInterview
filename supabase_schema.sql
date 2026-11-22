@@ -111,6 +111,7 @@ create table if not exists public.challenge_rounds (
     tests_hash text not null,
     timer_minutes integer not null default 0 check (timer_minutes between 0 and 120),
     chat_messages_per_student integer not null default 5 check (chat_messages_per_student between 0 and 100),
+    visibility text not null default 'private' check (visibility in ('private', 'public')),
     quota_units_per_student integer not null default 7 check (quota_units_per_student between 0 and 102),
     status text not null default 'prepared' check (status in ('prepared', 'open', 'closed')),
     published_by text,
@@ -126,6 +127,8 @@ alter table public.challenge_rounds
 alter table public.challenge_rounds alter column quota_units_per_student set default 7;
 alter table public.challenge_rounds
     add column if not exists chat_messages_per_student integer not null default 5 check (chat_messages_per_student between 0 and 100);
+alter table public.challenge_rounds
+    add column if not exists visibility text not null default 'private' check (visibility in ('private', 'public'));
 alter table public.challenge_rounds drop constraint if exists challenge_rounds_quota_units_per_student_check;
 alter table public.challenge_rounds drop constraint if exists challenge_rounds_quota_units_per_student_cap_check;
 alter table public.challenge_rounds
@@ -213,6 +216,60 @@ alter table public.submission_score_reviews
 alter table public.submission_score_reviews add column if not exists error_code text;
 revoke all on table public.submission_score_reviews from anon, authenticated;
 grant select, insert, update on table public.submission_score_reviews to service_role;
+
+create table if not exists public.public_challenge_submissions (
+    round_id uuid not null references public.challenge_rounds(round_id) on delete cascade,
+    auth_provider text not null,
+    provider_user_id text not null,
+    submission_id text not null,
+    claimed_at timestamptz not null default now(),
+    primary key (round_id, auth_provider, provider_user_id)
+);
+alter table public.public_challenge_submissions enable row level security;
+revoke all on table public.public_challenge_submissions from public, anon, authenticated;
+grant select, insert, update, delete on table public.public_challenge_submissions to service_role;
+
+create or replace function public.claim_public_challenge_submission(
+    p_round_id uuid,
+    p_auth_provider text,
+    p_provider_user_id text,
+    p_submission_id text
+) returns jsonb
+language plpgsql
+security definer
+set search_path = public, pg_temp
+as $$
+declare
+    v_visibility text;
+    v_status text;
+begin
+    select visibility, status into v_visibility, v_status
+    from public.challenge_rounds
+    where round_id = p_round_id;
+    if not found then
+        return jsonb_build_object('claimed', false, 'reason', 'round_unavailable');
+    end if;
+    if v_status <> 'open' then
+        return jsonb_build_object('claimed', false, 'reason', 'round_unavailable');
+    end if;
+    if v_visibility <> 'public' then
+        return jsonb_build_object('claimed', true, 'public_challenge', false);
+    end if;
+    if exists (
+        select 1 from public.public_challenge_submissions
+        where round_id = p_round_id
+          and auth_provider = p_auth_provider
+          and provider_user_id = p_provider_user_id
+    ) then
+        return jsonb_build_object('claimed', false, 'reason', 'already_submitted');
+    end if;
+    insert into public.public_challenge_submissions(round_id, auth_provider, provider_user_id, submission_id)
+    values (p_round_id, p_auth_provider, p_provider_user_id, p_submission_id);
+    return jsonb_build_object('claimed', true, 'public_challenge', true);
+end;
+$$;
+revoke all on function public.claim_public_challenge_submission(uuid, text, text, text) from public, anon, authenticated;
+grant execute on function public.claim_public_challenge_submission(uuid, text, text, text) to service_role;
 
 create or replace function public.reserve_round_llm_quota(
     p_operation_id uuid,

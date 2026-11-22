@@ -848,8 +848,8 @@ class BackendApiTests(unittest.TestCase):
             self.assertEqual(saved_manifests[0]["chat_messages_per_student"], 35)
 
             with patch.dict(os.environ, {"COURSE_INSTRUCTOR_IDENTITIES": "development:test-user"}), patch.object(
-                api, "transition_challenge_round", return_value={"updated": True, "status": "open"}
-            ):
+                api, "get_challenge_round_publisher", return_value="development:test-user"
+            ), patch.object(api, "transition_challenge_round", return_value={"updated": True, "status": "open"}):
                 opened = self.client.post(f"/api/challenge-rounds/{round_info['round_id']}/open")
             self.assertEqual(opened.status_code, 200)
             self.assertEqual(opened.json()["status"], "open")
@@ -894,7 +894,7 @@ class BackendApiTests(unittest.TestCase):
 
     def test_students_cannot_transition_shared_rounds(self):
         self.add_session()
-        with patch.object(api, "transition_challenge_round") as transition:
+        with patch.object(api, "get_challenge_round_publisher", return_value="development:another-user"), patch.object(api, "transition_challenge_round") as transition:
             opened = self.client.post(f"/api/challenge-rounds/{uuid4()}/open")
             closed = self.client.post(f"/api/challenge-rounds/{uuid4()}/close")
             publish = self.client.post("/api/challenge-rounds", json={"chat_messages_per_student": 5})
@@ -1210,7 +1210,7 @@ class BackendApiTests(unittest.TestCase):
             self.assertEqual(prepared.status_code, 200)
             self.assertEqual(prepared.json()["status"], "prepared")
 
-            with patch.object(api, "transition_challenge_round", return_value={"updated": True, "status": "open"}):
+            with patch.object(api, "get_challenge_round_publisher", return_value="huggingface:teacher-1"), patch.object(api, "transition_challenge_round", return_value={"updated": True, "status": "open"}):
                 opened = self.client.post(f"/api/challenge-rounds/{round_id}/open")
             self.assertEqual(opened.json()["status"], "open")
 
@@ -1235,7 +1235,7 @@ class BackendApiTests(unittest.TestCase):
                 self.assertEqual(job["result"]["challenge_round_id"], round_id)
 
                 self.client.cookies.set(api.SESSION_COOKIE, instructor.session_id)
-                with patch.object(api, "transition_challenge_round", return_value={"updated": True, "status": "closed"}):
+                with patch.object(api, "get_challenge_round_publisher", return_value="huggingface:teacher-1"), patch.object(api, "transition_challenge_round", return_value={"updated": True, "status": "closed"}):
                     closed = self.client.post(f"/api/challenge-rounds/{round_id}/close")
                 self.assertEqual(closed.json()["status"], "closed")
 
@@ -1347,7 +1347,8 @@ class BackendApiTests(unittest.TestCase):
             }, clear=False), patch.object(api, "create_challenge_round", side_effect=fake_create_round), patch.object(
                 api, "create_challenge_round_archive", return_value=b"round snapshot"
             ), patch.object(api, "save_challenge_round"), patch.object(
-                api, "transition_challenge_round", side_effect=fake_transition
+                api, "get_challenge_round_publisher", side_effect=lambda round_id, course_id: workspace_owners[round_id]
+            ), patch.object(api, "transition_challenge_round", side_effect=fake_transition
             ), patch.object(api, "admit_challenge_round", side_effect=fake_admit), patch.object(
                 api, "create_challenge_from_round", side_effect=fake_join_round
             ), patch.object(
@@ -1531,6 +1532,7 @@ class BackendApiTests(unittest.TestCase):
             time_limit_enabled=False,
             timer_minutes=30,
             chat_messages_per_student=8,
+            visibility="private",
         )
 
     def test_timed_round_requires_a_positive_duration(self):

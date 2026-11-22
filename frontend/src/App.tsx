@@ -34,10 +34,10 @@ import {
   XCircle,
 } from "lucide-react";
 import { api, waitForChallenge, waitForJob } from "./api";
-import type { ChallengeData, CourseAccessRequest, CourseAccessStatus, DevDiagnosis, HintResult, Identity, InstructorDashboard, ReflectionAnswers, ScoreReviewRequest, SessionInfo, StudentHistory, SubmissionResult, TestResult } from "./api";
+import type { ChallengeData, CourseAccessRequest, CourseAccessStatus, DevDiagnosis, HintResult, Identity, InstructorDashboard, PublicChallengeRound, ReflectionAnswers, ScoreReviewRequest, SessionInfo, StudentHistory, SubmissionResult, TestResult } from "./api";
 
 type ChatMessage = { role: "user" | "assistant"; content: string; gave_hint?: boolean };
-type RoundSettingsDraft = { time_limit_enabled: boolean; timer_minutes: number; chat_messages_per_student: number };
+type RoundSettingsDraft = { time_limit_enabled: boolean; timer_minutes: number; chat_messages_per_student: number; visibility: "private" | "public" };
 type EditorHandle = {
   trigger: (source: string, handlerId: string, payload: null) => void;
   revealLineInCenter: (lineNumber: number) => void;
@@ -101,6 +101,8 @@ function App() {
   const [chatOpen, setChatOpen] = useState(false);
   const [submission, setSubmission] = useState<SubmissionResult | null>(null);
   const [studentHistory, setStudentHistory] = useState<StudentHistory | null>(null);
+  const [publicChallenges, setPublicChallenges] = useState<PublicChallengeRound[]>([]);
+  const [publicChallengesLoading, setPublicChallengesLoading] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [instructorDashboard, setInstructorDashboard] = useState<InstructorDashboard | null>(null);
@@ -128,8 +130,9 @@ function App() {
   const [debugMode, setDebugMode] = useState(false);
   const [message, setMessage] = useState("");
   const [roundCode, setRoundCode] = useState("");
-  const [publishedRound, setPublishedRound] = useState<{ round_id: string; artifact_hash: string; tests_hash: string; timer_minutes: number; chat_messages_per_student: number; status: "prepared" | "open" | "closed" } | null>(null);
+  const [publishedRound, setPublishedRound] = useState<{ round_id: string; artifact_hash: string; tests_hash: string; timer_minutes: number; chat_messages_per_student: number; visibility: "private" | "public"; status: "prepared" | "open" | "closed" } | null>(null);
   const [roundChatMessageLimit, setRoundChatMessageLimit] = useState(5);
+  const [roundVisibility, setRoundVisibility] = useState<"private" | "public">("public");
   const [roundCopied, setRoundCopied] = useState(false);
   const [selfConfidence, setSelfConfidence] = useState(3);
   const [knownLimitations, setKnownLimitations] = useState("");
@@ -185,6 +188,7 @@ function App() {
         }
         if (nextSession.authenticated && !nextSession.workspace_id) {
           void loadStudentHistorySummary();
+          void handleLoadPublicChallenges();
         }
         if (nextSession.submission_locked && nextSession.last_submission_result) {
           setSubmission(nextSession.last_submission_result);
@@ -456,14 +460,15 @@ function App() {
     }
   }
 
-  async function handleJoinRound() {
-    if (!roundCode.trim()) return;
+  async function handleJoinRound(roundIdOverride?: string) {
+    const roundId = (roundIdOverride ?? roundCode).trim();
+    if (!roundId) return;
     setError("");
     setBusy(true);
     setProgress(1);
     setStatus("Loading shared challenge");
     try {
-      const { job_id: jobId } = await api.startChallenge({ round_id: roundCode.trim() });
+      const { job_id: jobId } = await api.startChallenge({ round_id: roundId });
       const created = await waitForChallenge(jobId, (_jobStatus, nextProgress, message) => {
         if (typeof nextProgress === "number") setProgress(nextProgress);
         setStatus(message || "Loading shared challenge");
@@ -487,6 +492,7 @@ function App() {
         time_limit_enabled: timerEnabled,
         timer_minutes: timerMinutes,
         chat_messages_per_student: roundChatMessageLimit,
+        visibility: session?.role === "instructor" ? roundVisibility : "public",
       }));
       setRoundCopied(false);
     } catch (cause) {
@@ -734,6 +740,18 @@ function App() {
     }
   }
 
+  async function handleLoadPublicChallenges() {
+    setPublicChallengesLoading(true);
+    try {
+      const result = await api.publicChallengeRounds();
+      setPublicChallenges(result.rounds);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not load public challenges");
+    } finally {
+      setPublicChallengesLoading(false);
+    }
+  }
+
   async function handleLoadHistory() {
     setHistoryOpen(true);
     await loadStudentHistorySummary();
@@ -766,6 +784,7 @@ function App() {
           time_limit_enabled: round.timer_minutes > 0,
           timer_minutes: round.timer_minutes || 30,
           chat_messages_per_student: round.chat_messages_per_student,
+          visibility: round.visibility ?? "private",
         },
       ])));
     } catch (cause) {
@@ -851,6 +870,7 @@ function App() {
           ...round,
           timer_minutes: updated.timer_minutes,
           chat_messages_per_student: updated.chat_messages_per_student,
+          visibility: updated.visibility,
           status: updated.status,
         } : round),
       } : current);
@@ -993,6 +1013,7 @@ function App() {
       {page === "setup" && (
         <main className="setup-layout">
           <div className="setup-intro"><p className="eyebrow">NEW DEBUGGING SESSION</p><h1>Choose your challenge.</h1><p>Each run starts from a fresh repository copy. Your work and results stay attached to this session.</p></div>
+          <section className="public-challenges-panel" aria-label="Public challenges"><div className="panel-heading"><div><p className="eyebrow">PUBLIC CHALLENGE CATALOG</p><h2>Open challenges</h2></div><button className="button button-secondary" onClick={() => void handleLoadPublicChallenges()} disabled={publicChallengesLoading}>{publicChallengesLoading ? <LoaderCircle className="spin" size={15} /> : <RefreshCw size={15} />}Refresh</button></div>{publicChallengesLoading ? <p role="status">Loading public challenges…</p> : publicChallenges.length ? <div className="public-challenge-list">{publicChallenges.map((challenge) => <article className="public-challenge-row" key={challenge.round_id}><div><strong>{challenge.repo_url?.split("/").slice(-1)[0] || "Challenge"}</strong><span>{challenge.target_file || "Target unavailable"}</span></div><div className="public-challenge-average"><strong>{challenge.average_score == null ? "No scores yet" : `${challenge.average_score}/100`}</strong><small>{challenge.participant_count} participants · {challenge.submission_count} final submissions</small></div><button className="button button-primary" onClick={() => void handleJoinRound(challenge.round_id)} disabled={busy}>Join challenge</button></article>)}</div> : <p>No public challenges are open yet.</p>}</section>
           {(() => { const resumableAttempt = studentHistory?.attempts.find((attempt) => attempt.resumable && attempt.status === "in_progress"); return resumableAttempt ? <section className="continue-challenge-panel" aria-label="Continue started challenge"><div className="continue-challenge-copy"><p className="eyebrow">IN PROGRESS</p><h2>Continue your challenge</h2><p><strong>{resumableAttempt.target_file || "Challenge workspace"}</strong>{resumableAttempt.repo_url ? ` · ${resumableAttempt.repo_url.replace(/^https?:\/\//, "")}` : ""}</p>{resumableAttempt.hints_used > 0 && <small>{resumableAttempt.hints_used} hints used</small>}</div><button className="button button-primary" onClick={() => void handleResumeAttempt(resumableAttempt.workspace_id)} disabled={busy}><History size={16} />Continue challenge</button></section> : historyLoading ? <p className="continue-challenge-loading" role="status">Checking for an unfinished challenge…</p> : null; })()}
           {config.course_mode && session.role === "student" && <section className="instructor-dashboard course-access-panel"><div className="panel-heading"><div><p className="eyebrow">COURSE ACCESS</p><h2>Instructor access</h2></div><button className="button button-secondary" onClick={() => void handleLoadCourseAccess()} disabled={courseAccessLoading}>{courseAccessLoading ? <LoaderCircle className="spin" size={15} /> : <RefreshCw size={15} />}Refresh access</button></div>{courseAccessError && <p className="notice notice-error" role="alert">{courseAccessError}</p>}{courseAccess?.request?.status === "pending" ? <p role="status">Your instructor access request is pending review.</p> : courseAccess?.request?.status === "approved" ? <p role="status">Your request was approved. Refresh access to activate instructor tools.</p> : <><label>Why do you need instructor access?<textarea value={accessRequestReason} onChange={(event) => setAccessRequestReason(event.target.value)} maxLength={1000} rows={2} placeholder="Optional note for the course administrator." /></label><button className="button button-secondary" onClick={() => void handleRequestInstructorAccess()} disabled={courseAccessLoading}><UserPlus size={16} />Request instructor access</button></>}</section>}
           {session.role === "instructor" && (
@@ -1025,6 +1046,7 @@ function App() {
                           time_limit_enabled: round.timer_minutes > 0,
                           timer_minutes: round.timer_minutes || 30,
                           chat_messages_per_student: round.chat_messages_per_student,
+                          visibility: round.visibility ?? "private",
                         };
                         const isEditing = editingRoundId === round.round_id;
                         return (
@@ -1117,7 +1139,7 @@ function App() {
               <div className="editor-footer"><span><Code2 size={14} />Python</span><span>{code.split("\n").length} lines</span>{dirty && <span className="unsaved-indicator">Not saved</span>}</div>
             </div>
             <section className="self-assessment-panel"><div><p className="eyebrow">BEFORE SUBMITTING</p><h2>Self-assessment</h2></div><label>Confidence in your fix<div className="range-line"><input type="range" min={1} max={5} value={selfConfidence} onChange={(event) => setSelfConfidence(Number(event.target.value))} /><output>{selfConfidence}/5</output></div></label><label>Known limitations<textarea value={knownLimitations} onChange={(event) => setKnownLimitations(event.target.value)} maxLength={4000} rows={2} placeholder="Optional: note anything you could not verify." /></label></section>
-            <div className="editor-cta-row"><button className="button button-secondary" onClick={() => void handleRunAndViewPublicTests()} disabled={busy}><Play size={16} />Public tests</button><button className="button button-secondary" onClick={() => void handleShowDiff()} disabled={busy || selectedFile !== challenge.target_file} title={selectedFile !== challenge.target_file ? "Diff snapshot is available for the challenge target file" : "View changes"}><Code2 size={16} />View changes</button>{session.role === "instructor" && <button className="button button-secondary" onClick={() => void handleShowDiagnosis()} disabled={busy}><CircleHelp size={16} />What to fix and where</button>}{session.role === "instructor" && <label className="round-quota-control">Chat messages per student<input type="number" min={0} max={100} step={1} value={roundChatMessageLimit} onChange={(event) => setRoundChatMessageLimit(Math.min(100, Math.max(0, Number(event.target.value))))} disabled={busy} /></label>}{session.role === "instructor" && <button className="button button-secondary" onClick={() => void handlePublishRound()} disabled={busy}><Share2 size={16} />Publish round</button>}<button className="button button-primary submit-button" onClick={() => void handleSubmit()} disabled={busy || selectedFile !== challenge.target_file} title={selectedFile !== challenge.target_file ? "Select the challenge target file before submitting" : "Submit fix"}><Upload size={16} />Submit fix</button></div>
+            <div className="editor-cta-row"><button className="button button-secondary" onClick={() => void handleRunAndViewPublicTests()} disabled={busy}><Play size={16} />Public tests</button><button className="button button-secondary" onClick={() => void handleShowDiff()} disabled={busy || selectedFile !== challenge.target_file} title={selectedFile !== challenge.target_file ? "Diff snapshot is available for the challenge target file" : "View changes"}><Code2 size={16} />View changes</button>{session.role === "instructor" && <button className="button button-secondary" onClick={() => void handleShowDiagnosis()} disabled={busy}><CircleHelp size={16} />What to fix and where</button>}{session.role === "instructor" && <label className="round-quota-control">Chat messages per student<input type="number" min={0} max={100} step={1} value={roundChatMessageLimit} onChange={(event) => setRoundChatMessageLimit(Math.min(100, Math.max(0, Number(event.target.value))))} disabled={busy} /></label>}<label className="round-quota-control">Challenge visibility<select value={session.role === "instructor" ? roundVisibility : "public"} onChange={(event) => setRoundVisibility(event.target.value === "private" ? "private" : "public")} disabled={busy || session.role !== "instructor"}><option value="public">Public</option>{session.role === "instructor" && <option value="private">Private</option>}</select></label><button className="button button-secondary" onClick={() => void handlePublishRound()} disabled={busy}><Share2 size={16} />Publish {session.role === "instructor" && roundVisibility === "private" ? "private" : "public"} challenge</button><button className="button button-primary submit-button" onClick={() => void handleSubmit()} disabled={busy || selectedFile !== challenge.target_file} title={selectedFile !== challenge.target_file ? "Select the challenge target file before submitting" : "Submit fix"}><Upload size={16} />Submit fix</button></div>
             {publishedRound && <section className="round-share-panel" aria-live="polite"><div><p className="eyebrow">SHARED ROUND · {publishedRound.status}</p><strong>{publishedRound.round_id}</strong><small>{publishedRound.chat_messages_per_student} chat messages/student · Artifact {publishedRound.artifact_hash.slice(0, 12)} · Tests {publishedRound.tests_hash.slice(0, 12)}</small></div>{publishedRound.status === "prepared" && <button className="button button-secondary" onClick={() => void handleRoundTransition(publishedRound.round_id, "open")} disabled={busy}><Play size={15} />Open round</button>}{publishedRound.status === "open" && <button className="button button-secondary" onClick={() => void handleRoundTransition(publishedRound.round_id, "close")} disabled={busy}><XCircle size={15} />Close round</button>}<button className="icon-button" onClick={async () => { try { await navigator.clipboard.writeText(publishedRound.round_id); setRoundCopied(true); } catch { setError("Clipboard access is unavailable. Select and copy the round code."); } }} aria-label="Copy round code" title="Copy round code"><Copy size={16} /></button>{roundCopied && <span className="round-copied">Copied</span>}</section>}
             {publicTestsView && <section className="test-panel public-tests-panel" aria-label="Public tests source"><div className="panel-heading"><div><p className="eyebrow">PUBLIC TESTS · {publicTestsView.file_path}</p><h2>{testResult ? `${testResult.passed} of ${testResult.total} passed` : `Showing ${publicTestsView.total} tests`}</h2></div>{testResult && <span className={`result-pill ${testResult.all_passed ? "pill-success" : "pill-warning"}`}>{testResult.all_passed ? <CheckCircle2 size={15} /> : <AlertCircle size={15} />}{testResult.all_passed ? "All passing" : "Needs work"}</span>}<button className="icon-button" onClick={() => { setPublicTestsView(null); setTestResult(null); }} aria-label="Close public tests"><XCircle size={16} /></button></div><div className="public-test-functions">{publicTestsView.functions.map((functionName) => <button className="button button-secondary" key={functionName} onClick={() => void handleJumpToTestFunction(functionName)}>Go to {functionName}</button>)}</div><details className="output-details"><summary><FileCode2 size={15} />Read-only test source</summary><pre className="public-tests-source" aria-readonly="true">{publicTestsView.source}</pre></details><div className="public-test-table">{((publicTestsView.tests && publicTestsView.tests.length ? publicTestsView.tests : (testResult?.per_test ?? []).map((item) => ({ num: item.num, function_name: item.function_name ?? "target", args: item.args ?? "Not provided", expected: item.expected ?? "Not provided" })))).map((test) => { const result = (testResult?.per_test ?? []).find((item) => item.num === test.num); const actual = result?.actual; return <article className="public-test-row" key={test.num}><div className="public-test-status"><span className={result?.status === "PASS" ? "test-pass" : result?.status ? "test-fail" : "test-pending"}>{result?.status === "PASS" ? <Check size={15} /> : result?.status ? <XCircle size={15} /> : <TerminalSquare size={15} />}</span><strong>Test {test.num}</strong><code>{result?.status ?? "NOT RUN"}</code></div><dl><div><dt>Function</dt><dd><code>{test.function_name}</code></dd></div><div><dt>Input</dt><dd><code>{test.args}</code></dd></div><div><dt>Expected</dt><dd><code>{test.expected}</code></dd></div><div><dt>Actual</dt><dd><code>{actual === undefined ? (result ? "Not returned by runner" : "Run tests to compare") : typeof actual === "object" ? JSON.stringify(actual) : String(actual)}</code></dd></div></dl></article>; })}</div>{!publicTestsView.tests?.length && !testResult?.per_test?.length && <pre className="public-tests-source" aria-readonly="true">{publicTestsView.source}</pre>}<details className="output-details"><summary><TerminalSquare size={15} />Full test output</summary><pre>{testResult?.output || "No test run yet."}</pre></details><p className="muted-copy">Showing {publicTestsView.total} public tests. Secret tests are not shown.</p></section>}
             {diagnosis && <section className="test-panel diagnosis-panel"><div className="panel-heading"><div><p className="eyebrow">LOCAL TEST DIAGNOSIS</p><h2>{diagnosis.file_path}</h2></div><button className="icon-button" onClick={() => setDiagnosis(null)} aria-label="Close diagnosis"><XCircle size={16} /></button></div><p><strong>Function:</strong> {diagnosis.functions.join(", ") || "Target logic"}</p><p>{diagnosis.bug_description}</p><pre className="expected-diff">{diagnosis.diff || "No focused diff is available."}</pre></section>}

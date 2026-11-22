@@ -69,6 +69,8 @@ from supabase_challenge_rounds import (
     ChallengeRoundStoreError,
     admit_challenge_round,
     get_challenge_round_publisher,
+    get_public_challenge_rounds,
+    claim_public_challenge_submission,
     save_challenge_round,
     transition_challenge_round,
     update_challenge_round_settings,
@@ -224,12 +226,14 @@ class ChallengeStartRequest(BaseModel):
 
 
 class ChallengeRoundPublishRequest(BaseModel):
+    visibility: str = Field(default="private", pattern="^(private|public)$")
     time_limit_enabled: bool | None = None
     timer_minutes: int | None = Field(default=None, ge=0, le=120, strict=True)
     chat_messages_per_student: int = Field(default=DEFAULT_CHAT_MESSAGE_LIMIT, ge=0, le=MAX_CHAT_MESSAGE_LIMIT, strict=True)
 
 
 class ChallengeRoundSettingsRequest(BaseModel):
+    visibility: str = Field(default="private", pattern="^(private|public)$")
     time_limit_enabled: bool
     timer_minutes: int = Field(ge=0, le=120, strict=True)
     chat_messages_per_student: int = Field(ge=0, le=MAX_CHAT_MESSAGE_LIMIT, strict=True)
@@ -1060,9 +1064,11 @@ def start_challenge(
 def publish_challenge_round(
     request: Request,
     payload: ChallengeRoundPublishRequest = Body(default=ChallengeRoundPublishRequest()),
-    session: UserSession = Depends(require_instructor),
+    session: UserSession = Depends(require_session),
 ) -> dict[str, str | int]:
     _verify_origin(request)
+    if payload.visibility == "private" and not _is_course_instructor(session.identity):
+        raise HTTPException(status_code=403, detail="Private challenges can be published only by an instructor")
     if not session.workspace_path:
         raise HTTPException(status_code=409, detail="Start a challenge before publishing a round")
     _require_round_creator(session)
@@ -1093,6 +1099,7 @@ def publish_challenge_round(
                         time_limit_enabled=timer_minutes > 0,
                         timer_minutes=timer_minutes,
                         chat_messages_per_student=payload.chat_messages_per_student,
+                        visibility=payload.visibility,
                     )
                 except ChallengeRoundStoreError as exc:
                     logger.warning("Challenge round settings update failed: %s", type(exc).__name__)
@@ -1119,6 +1126,7 @@ def publish_challenge_round(
             detail = str(exc) if isinstance(exc, ChallengeRoundStoreError) else "Could not package this challenge for persistent storage"
             raise HTTPException(status_code=503, detail=detail) from exc
         manifest.pop("quota_units_per_student", None)
+        manifest["visibility"] = payload.visibility
         manifest["persistence"] = "supabase"
         manifest["status"] = "prepared"
         manifest["course_id"] = _course_id()
@@ -1188,19 +1196,31 @@ def _require_round_publisher(round_id: str, session: UserSession) -> str:
     return actor
 
 
+@app.get("/api/challenge-rounds/public")
+def list_public_challenge_rounds(session: UserSession = Depends(require_session)) -> dict[str, Any]:
+    try:
+        rounds = get_public_challenge_rounds(_course_id())
+    except ChallengeRoundStoreError as exc:
+        logger.warning("Public challenge catalog lookup failed: %s", type(exc).__name__)
+        raise HTTPException(status_code=503, detail="Public challenges are temporarily unavailable") from exc
+    return {"rounds": rounds}
+
+
 @app.post("/api/challenge-rounds/{round_id}/open")
 def open_challenge_round(
     round_id: str,
-    session: UserSession = Depends(require_instructor),
+    session: UserSession = Depends(require_session),
 ) -> dict[str, Any]:
+    _require_round_publisher(round_id, session)
     return _transition_round(round_id, "open", session)
 
 
 @app.post("/api/challenge-rounds/{round_id}/close")
 def close_challenge_round(
     round_id: str,
-    session: UserSession = Depends(require_instructor),
+    session: UserSession = Depends(require_session),
 ) -> dict[str, Any]:
+    _require_round_publisher(round_id, session)
     return _transition_round(round_id, "close", session)
 
 
@@ -1209,7 +1229,7 @@ def edit_challenge_round_settings(
     round_id: str,
     payload: ChallengeRoundSettingsRequest,
     request: Request,
-    session: UserSession = Depends(require_instructor),
+    session: UserSession = Depends(require_session),
 ) -> dict[str, Any]:
     _verify_origin(request)
     actor = _require_round_publisher(round_id, session)
@@ -1226,6 +1246,7 @@ def edit_challenge_round_settings(
                 time_limit_enabled=payload.time_limit_enabled,
                 timer_minutes=payload.timer_minutes,
                 chat_messages_per_student=payload.chat_messages_per_student,
+                visibility=payload.visibility,
             )
         except ChallengeRoundStoreError as exc:
             logger.warning("Challenge round settings update failed: %s", type(exc).__name__)

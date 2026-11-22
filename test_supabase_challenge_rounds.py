@@ -43,6 +43,7 @@ class SupabaseChallengeRoundTests(unittest.TestCase):
             "timer_minutes": 30,
             "quota_units_per_student": 35,
             "chat_messages_per_student": 4,
+            "visibility": "public",
         }
         with patch.object(rounds, "urlopen", side_effect=[FakeResponse(), FakeResponse()]) as open_url:
             rounds.save_challenge_round(manifest, b"zip-bundle", "huggingface:teacher-1")
@@ -62,6 +63,7 @@ class SupabaseChallengeRoundTests(unittest.TestCase):
         self.assertEqual(row["course_id"], "local")
         self.assertEqual(row["quota_units_per_student"], 35)
         self.assertEqual(row["chat_messages_per_student"], 4)
+        self.assertEqual(row["visibility"], "public")
         self.assertNotIn("secret_tests", row)
 
     def test_publish_rejects_invalid_internal_budget_before_network_access(self):
@@ -130,6 +132,44 @@ class SupabaseChallengeRoundTests(unittest.TestCase):
         self.assertEqual(payload["quota_units_per_student"], 9)
         self.assertNotIn("quota_units_per_student", updated)
         self.assertEqual(updated["chat_messages_per_student"], 7)
+
+    def test_public_catalog_returns_latest_scores_per_participant(self):
+        round_id = str(uuid4())
+        responses = [
+            FakeResponse(json.dumps([{
+                "round_id": round_id,
+                "repo_url": "https://github.com/acme/demo",
+                "target_file": "src/main.py",
+                "status": "open",
+                "created_at": "2026-11-22T10:00:00Z",
+                "opened_at": "2026-11-22T10:05:00Z",
+                "timer_minutes": 30,
+                "chat_messages_per_student": 5,
+                "published_by": "huggingface:creator",
+            }]).encode()),
+            FakeResponse(json.dumps([
+                {"submission_id": "submission-1", "round_id": round_id, "auth_provider": "huggingface", "provider_user_id": "student-1", "total_score": 80, "submitted_at": "2026-11-22T10:10:00Z"},
+                {"submission_id": "submission-2", "round_id": round_id, "auth_provider": "google", "provider_user_id": "student-2", "total_score": 90, "submitted_at": "2026-11-22T10:11:00Z"},
+            ]).encode()),
+        ]
+        with patch.object(rounds, "urlopen", side_effect=responses):
+            catalog = rounds.get_public_challenge_rounds("local")
+
+        self.assertEqual(catalog[0]["participant_count"], 2)
+        self.assertEqual(catalog[0]["submission_count"], 2)
+        self.assertEqual(catalog[0]["average_score"], 85.0)
+
+    def test_public_submission_claim_rejects_duplicate_in_rpc(self):
+        round_id = str(uuid4())
+        identity = {"provider": "huggingface", "user_id": "student-1"}
+        with patch.object(rounds, "urlopen", return_value=FakeResponse(json.dumps({
+            "claimed": False,
+            "reason": "already_submitted",
+        }).encode())):
+            claim = rounds.claim_public_challenge_submission(round_id, identity, "submission-1")
+
+        self.assertFalse(claim["claimed"])
+        self.assertEqual(claim["reason"], "already_submitted")
 
     def test_round_transition_preserves_non_publisher_denial(self):
         round_id = str(uuid4())

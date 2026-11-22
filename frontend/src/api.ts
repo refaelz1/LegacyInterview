@@ -176,6 +176,7 @@ export type InstructorRound = {
   closed_at: string | null;
   timer_minutes: number;
   chat_messages_per_student: number;
+  visibility: "private" | "public";
   participants: Array<{
     student_name: string | null;
     status: string;
@@ -190,10 +191,25 @@ export type InstructorRound = {
   }>;
 };
 
+export type PublicChallengeRound = {
+  round_id: string;
+  repo_url: string | null;
+  target_file: string | null;
+  status: "open";
+  opened_at: string | null;
+  timer_minutes: number;
+  chat_messages_per_student: number;
+  published_by: string | null;
+  participant_count: number;
+  submission_count: number;
+  average_score: number | null;
+};
+
 export type ChallengeRoundSettings = {
   time_limit_enabled: boolean;
   timer_minutes: number;
   chat_messages_per_student: number;
+  visibility: "private" | "public";
 };
 
 export type InstructorDashboard = { rounds: InstructorRound[] };
@@ -268,16 +284,17 @@ export const api = {
   startChallenge: (setup: ChallengeSetup) =>
     request<{ job_id: string; status: string }>("/api/challenges", { method: "POST", body: JSON.stringify(setup) }),
   publishChallengeRound: (settings: ChallengeRoundSettings) =>
-    request<{ round_id: string; artifact_hash: string; tests_hash: string; timer_minutes: number; chat_messages_per_student: number; status: "prepared" }>("/api/challenge-rounds", {
+    request<{ round_id: string; artifact_hash: string; tests_hash: string; timer_minutes: number; chat_messages_per_student: number; visibility: "private" | "public"; status: "prepared" }>("/api/challenge-rounds", {
       method: "POST",
       body: JSON.stringify(settings),
     }),
   updateRoundSettings: (roundId: string, settings: ChallengeRoundSettings) =>
-    request<{ round_id: string; timer_minutes: number; chat_messages_per_student: number; status: "prepared" }>(`/api/challenge-rounds/${encodeURIComponent(roundId)}/settings`, {
+    request<{ round_id: string; timer_minutes: number; chat_messages_per_student: number; visibility: "private" | "public"; status: "prepared" }>(`/api/challenge-rounds/${encodeURIComponent(roundId)}/settings`, {
       method: "PATCH",
       body: JSON.stringify(settings),
     }),
   pollJob: <T>(jobId: string) => request<ApiJob<T>>(`/api/jobs/${encodeURIComponent(jobId)}`),
+  publicChallengeRounds: () => request<{ rounds: PublicChallengeRound[] }>("/api/challenge-rounds/public"),
   challenge: () => request<ChallengeData>("/api/challenge"),
   history: (limit = 50) => request<StudentHistory>(`/api/me/history?limit=${limit}`),
   resume: (workspaceId: string) => request<ChallengeData>(`/api/challenges/${encodeURIComponent(workspaceId)}/resume`, { method: "POST" }),
