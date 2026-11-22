@@ -810,7 +810,7 @@ describe("React challenge experience", () => {
       round_id: "round-123",
       artifact_hash: "artifact-hash-123456",
       tests_hash: "tests-hash-123456",
-      timer_minutes: 15,
+      timer_minutes: 45,
       chat_messages_per_student: 35,
       visibility: "public",
       status: "prepared",
@@ -822,14 +822,18 @@ describe("React challenge experience", () => {
     const messageLimitInput = await within(dialog).findByRole("spinbutton", { name: /maximum chat messages per student/i });
     await user.clear(messageLimitInput);
     await user.type(messageLimitInput, "35");
+    await user.click(within(dialog).getByRole("switch", { name: "Timed challenge" }));
+    const timerInput = await within(dialog).findByRole("spinbutton", { name: /time limit in minutes/i });
+    await user.clear(timerInput);
+    await user.type(timerInput, "45");
     await user.click(within(dialog).getByRole("button", { name: "Publish challenge" }));
     expect(await screen.findByText("round-123")).toBeTruthy();
     expect(screen.getByRole("button", { name: "Copy round code" })).toBeTruthy();
     expect(screen.getByText(/35 chat messages\/student/)).toBeTruthy();
     expect((screen.getByRole("button", { name: "Publish challenge" }) as HTMLButtonElement).disabled).toBe(true);
     expect(mocks.publishChallengeRound).toHaveBeenCalledWith({
-      time_limit_enabled: false,
-      timer_minutes: 0,
+      time_limit_enabled: true,
+      timer_minutes: 45,
       chat_messages_per_student: 35,
       visibility: "public",
     });
