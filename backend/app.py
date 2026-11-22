@@ -83,7 +83,7 @@ GOOGLE_OAUTH_STATE_COOKIE = "legacy_google_oauth_state"
 SESSION_TTL_SECONDS = 8 * 60 * 60
 OAUTH_STATE_TTL_SECONDS = 10 * 60
 JOB_RETENTION_SECONDS = 24 * 60 * 60
-PERSONAL_CHALLENGE_DAILY_LIMIT = 3
+
 DEFAULT_CHAT_MESSAGE_LIMIT = 5
 MAX_CHAT_MESSAGE_LIMIT = 100
 STATE_CLEANUP_INTERVAL_SECONDS = 5 * 60
@@ -1032,21 +1032,6 @@ def start_challenge(
             raise HTTPException(status_code=409, detail="A challenge operation is already running")
         session.active_job_id = job_id
         captured_api_key = session.api_key or _configured_llm_key() or None
-    if personal_generation:
-        try:
-            reservation = reserve_personal_challenge_generation(
-                job_id, session.identity, _course_id(), PERSONAL_CHALLENGE_DAILY_LIMIT
-            )
-        except CourseAccessStoreError as exc:
-            _release_session_operation(session, job_id)
-            logger.warning("Personal challenge quota reservation failed: %s", type(exc).__name__)
-            raise HTTPException(status_code=503, detail="Personal challenge usage is temporarily unavailable") from exc
-        if not reservation.get("reserved"):
-            _release_session_operation(session, job_id)
-            raise HTTPException(
-                status_code=429,
-                detail=f"Daily personal challenge limit reached ({PERSONAL_CHALLENGE_DAILY_LIMIT} per day)",
-            )
     job = ChallengeJob(job_id=job_id, owner_session_id=session.session_id)
     request.app.state.jobs[job_id] = job
     try:

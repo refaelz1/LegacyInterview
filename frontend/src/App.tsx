@@ -1182,12 +1182,12 @@ function App() {
               <section className="round-share-panel" aria-live="polite">
                 <div>
                   <p className="eyebrow">SHARED ROUND · {publishedRound.status}</p>
-                  <strong>{publishedRound.visibility === "private" ? publishedRound.round_id : "Public challenge — open"}</strong>
+                  <strong>{publishedRound.round_id}</strong>
                   <small>{publishedRound.visibility === "private" ? "Private challenge code" : "Published in public catalog"} · {publishedRound.chat_messages_per_student} chat messages/student · Artifact {publishedRound.artifact_hash.slice(0, 12)} · Tests {publishedRound.tests_hash.slice(0, 12)}</small>
                 </div>
                 {publishedRound.visibility === "private" && publishedRound.status === "prepared" && <button className="button button-secondary" onClick={() => void handleRoundTransition(publishedRound.round_id, "open")} disabled={busy}><Play size={15} />Open round</button>}
                 {publishedRound.visibility === "private" && publishedRound.status === "open" && <button className="button button-secondary" onClick={() => void handleRoundTransition(publishedRound.round_id, "close")} disabled={busy}><XCircle size={15} />Close round</button>}
-                {publishedRound.visibility === "private" && <button className="icon-button" onClick={async () => { try { await navigator.clipboard.writeText(publishedRound.round_id); setRoundCopied(true); } catch { setError("Clipboard access is unavailable. Select and copy the round code."); } }} aria-label="Copy round code" title="Copy round code"><Copy size={16} /></button>}
+                <button className="icon-button" onClick={async () => { try { await navigator.clipboard.writeText(publishedRound.round_id); setRoundCopied(true); } catch { setError("Clipboard access is unavailable. Select and copy the round code."); } }} aria-label="Copy round code" title="Copy round code"><Copy size={16} /></button>
                 {roundCopied && <span className="round-copied">Copied</span>}
               </section>
             )}

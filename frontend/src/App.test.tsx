@@ -823,7 +823,8 @@ describe("React challenge experience", () => {
     await user.clear(messageLimitInput);
     await user.type(messageLimitInput, "35");
     await user.click(within(dialog).getByRole("button", { name: "Publish challenge" }));
-    expect(await screen.findByText("Public challenge — open")).toBeTruthy();
+    expect(await screen.findByText("round-123")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Copy round code" })).toBeTruthy();
     expect(screen.getByText(/35 chat messages\/student/)).toBeTruthy();
     expect((screen.getByRole("button", { name: "Publish challenge" }) as HTMLButtonElement).disabled).toBe(true);
     expect(mocks.publishChallengeRound).toHaveBeenCalledWith({
