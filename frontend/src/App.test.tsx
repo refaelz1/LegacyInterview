@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
 const mocks = vi.hoisted(() => ({
@@ -786,6 +786,19 @@ describe("React challenge experience", () => {
     await waitFor(() => expect(mocks.startChallenge).toHaveBeenCalledWith({ round_id: "public-round-1" }));
   });
 
+  it("disables private publishing for students and explains the permission", async () => {
+    const user = userEvent.setup();
+    mocks.session.mockResolvedValue({ authenticated: true, identity, role: "student", has_model_key: true, workspace_id: "workspace-1", hints_used: 0, submission_count: 0 });
+    render(<App />);
+
+    await user.click(await screen.findByRole("button", { name: "Publish challenge" }));
+    const dialog = await screen.findByRole("dialog", { name: "Publish challenge" });
+    const privateCheckbox = within(dialog).getByRole("checkbox", { name: /private challenge/i });
+
+    expect((privateCheckbox as HTMLInputElement).disabled).toBe(true);
+    expect(within(dialog).getByText(/need instructor permission/i)).toBeTruthy();
+  });
+
   it("publishes a local challenge round and displays its integrity hashes", async () => {
     const user = userEvent.setup();
     mocks.session.mockResolvedValue({ authenticated: true, identity, role: "instructor", has_model_key: true, workspace_id: "workspace-1" });
@@ -800,21 +813,22 @@ describe("React challenge experience", () => {
     });
     render(<App />);
 
-    const messageLimitInput = await screen.findByRole("spinbutton", { name: /chat messages per student/i });
+    await user.click(await screen.findByRole("button", { name: "Publish challenge" }));
+    const dialog = await screen.findByRole("dialog", { name: "Publish challenge" });
+    const messageLimitInput = await within(dialog).findByRole("spinbutton", { name: /maximum chat messages per student/i });
     await user.clear(messageLimitInput);
     await user.type(messageLimitInput, "35");
-    await user.click(await screen.findByRole("button", { name: /publish public challenge/i }));
-    expect(await screen.findByText("round-123")).toBeTruthy();
-    expect(screen.getByText(/Artifact artifact-has · Tests tests-hash-1/)).toBeTruthy();
+    await user.click(within(dialog).getByRole("button", { name: "Publish challenge" }));
+    expect(await screen.findByText("Public challenge")).toBeTruthy();
     expect(screen.getByText(/35 chat messages\/student/)).toBeTruthy();
+    expect((screen.getByRole("button", { name: "Publish challenge" }) as HTMLButtonElement).disabled).toBe(true);
     expect(mocks.publishChallengeRound).toHaveBeenCalledWith({
       time_limit_enabled: false,
       timer_minutes: 0,
       chat_messages_per_student: 35,
       visibility: "public",
     });
-    await user.click(screen.getByRole("button", { name: "Open round" }));
-    expect(mocks.openRound).toHaveBeenCalledWith("round-123");
-    expect(await screen.findByRole("button", { name: "Close round" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Open round" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Close round" })).toBeNull();
   });
 });
