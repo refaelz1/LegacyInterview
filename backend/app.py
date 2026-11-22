@@ -54,6 +54,7 @@ from supabase_quota import (
     fail_submission_score_review,
 )
 from supabase_history import HistoryStoreError, get_instructor_dashboard, get_student_history
+from supabase_generation_prompts import record_generation_event, record_generation_run
 from supabase_course_access import (
     CourseAccessStoreError,
     get_access_request,
@@ -532,6 +533,20 @@ def _run_challenge_job(
     if job is None or session is None:
         return
     job.status = "running"
+    started_monotonic = time.monotonic()
+    record_generation_run(
+        job_id,
+        course_id=_course_id(),
+        source="round" if payload.round_id else "personal",
+        github_url=payload.github_url,
+        nesting_level=payload.nesting_level,
+        num_bugs=payload.num_bugs,
+        refactoring_enabled=payload.refactoring_enabled,
+        timer_minutes=payload.timer_minutes,
+        status="running",
+        progress_max=2,
+    )
+    record_generation_event(job_id, "challenge_job", "started", 2, "Checking challenge setup")
     _set_challenge_job_progress(job, 2, "Checking challenge setup")
     try:
         if not payload.round_id:
@@ -544,6 +559,11 @@ def _run_challenge_job(
             timer_minutes = int(round_info.get("timer_minutes", 0))
         else:
             with llm_api_key_context(captured_api_key):
+                def generation_progress(progress: int, message: str) -> None:
+                    _set_challenge_job_progress(job, progress, message)
+                    record_generation_event(job_id, "architect", "progress", progress, message)
+                    record_generation_run(job_id, status="running", progress_max=max(job.progress, progress))
+
                 workspace_path = create_challenge(
                     github_url=payload.github_url,
                     nesting_level=payload.nesting_level,
@@ -551,7 +571,7 @@ def _run_challenge_job(
                     refactoring_enabled=payload.refactoring_enabled,
                     debug_mode=payload.debug_mode,
                     workspace_id=workspace_id,
-                    progress_callback=lambda progress, message: _set_challenge_job_progress(job, progress, message),
+                    progress_callback=generation_progress,
                     generation_id=job_id,
                 )
             timer_minutes = payload.timer_minutes
@@ -602,11 +622,28 @@ def _run_challenge_job(
         job.status = "completed"
         job.progress = 100
         job.message = "Challenge ready"
+        record_generation_event(job_id, "challenge_job", "completed", 100, "Challenge ready")
+        record_generation_run(
+            job_id,
+            status="completed",
+            duration_ms=max(0, int((time.monotonic() - started_monotonic) * 1000)),
+            progress_max=100,
+            metadata={"workspace_id": workspace_id, "round_id": payload.round_id or ""},
+        )
     except Exception as exc:
         logger.exception("Challenge generation failed for job %s", job_id)
         job.error = llm_quota_error_message(exc) or f"Challenge generation failed ({type(exc).__name__}). Check the server logs and try again."
         job.message = "Challenge setup failed"
         job.status = "failed"
+        record_generation_event(job_id, "challenge_job", "failed", job.progress, job.message, {"error_type": type(exc).__name__})
+        record_generation_run(
+            job_id,
+            status="failed",
+            duration_ms=max(0, int((time.monotonic() - started_monotonic) * 1000)),
+            error_type=type(exc).__name__,
+            error_message=str(exc)[:2000],
+            progress_max=job.progress,
+        )
     finally:
         with session.thread_lock:
             if session.active_job_id == job_id:

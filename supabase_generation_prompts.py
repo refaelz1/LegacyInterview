@@ -14,6 +14,8 @@ from urllib.request import Request, urlopen
 logger = logging.getLogger("legacy_generation_prompts")
 PROMPTS_TABLE = "challenge_generation_prompt_rules"
 FAILURES_TABLE = "challenge_generation_failures"
+RUNS_TABLE = "challenge_generation_runs"
+EVENTS_TABLE = "challenge_generation_events"
 PROMPT_KEYS = {"function_selection", "test_generation", "bug_injection"}
 
 
@@ -118,3 +120,71 @@ def record_generation_failures(generation_id: str, failures: list[dict[str, Any]
             return
     except (HTTPError, TimeoutError, URLError, OSError, TypeError, ValueError) as exc:
         logger.warning("Generation failure telemetry unavailable: %s", type(exc).__name__)
+
+
+def record_generation_run(generation_id: str, **fields: dict) -> None:
+    configured = _configuration()
+    if not configured or not generation_id:
+        return
+    url, key = configured
+    metadata = fields.pop("metadata", {})
+    if not isinstance(metadata, dict):
+        metadata = {}
+    blocked = ("api_key", "secret", "password", "authorization", "token", "source_code", "code")
+    safe_metadata = {}
+    for key_name, value in metadata.items():
+        if any(marker in str(key_name).lower() for marker in blocked):
+            continue
+        safe_metadata[str(key_name)[:80]] = str(value)[:10000]
+    row = {"generation_id": str(generation_id)[:80]}
+    for field in ("course_id", "source", "github_url", "nesting_level", "num_bugs", "refactoring_enabled", "timer_minutes", "status", "duration_ms", "error_type", "error_message", "progress_max"):
+        if field in fields:
+            value = fields[field]
+            if field in {"github_url", "error_type", "error_message", "course_id", "source", "status"}:
+                value = str(value)[:2000] if value is not None else None
+            elif field == "progress_max":
+                value = max(0, min(100, int(value or 0)))
+            row[field] = value
+    if safe_metadata:
+        row["metadata"] = safe_metadata
+    query = urlencode({"on_conflict": "generation_id"})
+    request = Request(
+        f"{url}/rest/v1/{RUNS_TABLE}?{query}",
+        data=json.dumps(row).encode("utf-8"),
+        headers=_headers(key, prefer="resolution=merge-duplicates,return=minimal"),
+        method="POST",
+    )
+    try:
+        with urlopen(request, timeout=5):
+            return
+    except (HTTPError, TimeoutError, URLError, OSError, TypeError, ValueError) as exc:
+        logger.warning("Generation run telemetry unavailable: %s", type(exc).__name__)
+
+
+def record_generation_event(generation_id: str, stage: str, event_type: str, progress: int | None = None, message: str = "", payload: dict | None = None) -> None:
+    configured = _configuration()
+    if not configured or not generation_id:
+        return
+    url, key = configured
+    safe_payload = payload if isinstance(payload, dict) else {}
+    blocked = ("api_key", "secret", "password", "authorization", "token", "source_code", "code")
+    safe_payload = {str(key_name)[:80]: str(value)[:10000] for key_name, value in safe_payload.items() if not any(marker in str(key_name).lower() for marker in blocked)}
+    row = {
+        "generation_id": str(generation_id)[:80],
+        "stage": str(stage)[:60],
+        "event_type": str(event_type)[:40],
+        "progress": max(0, min(100, int(progress))) if progress is not None else None,
+        "message": str(message)[:500] or None,
+        "payload": safe_payload,
+    }
+    request = Request(
+        f"{url}/rest/v1/{EVENTS_TABLE}",
+        data=json.dumps(row).encode("utf-8"),
+        headers=_headers(key),
+        method="POST",
+    )
+    try:
+        with urlopen(request, timeout=5):
+            return
+    except (HTTPError, TimeoutError, URLError, OSError, TypeError, ValueError) as exc:
+        logger.warning("Generation event telemetry unavailable: %s", type(exc).__name__)

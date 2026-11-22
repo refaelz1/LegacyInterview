@@ -816,3 +816,42 @@ create index if not exists challenge_generation_failures_stage_idx
 alter table public.challenge_generation_failures enable row level security;
 revoke all on table public.challenge_generation_failures from public, anon, authenticated;
 grant select, insert on table public.challenge_generation_failures to service_role;
+
+create table if not exists public.challenge_generation_runs (
+    generation_id text primary key,
+    course_id text not null default 'local',
+    source text not null check (source in ('personal', 'round')),
+    github_url text,
+    nesting_level integer,
+    num_bugs integer,
+    refactoring_enabled boolean,
+    timer_minutes integer,
+    status text not null check (status in ('running', 'completed', 'failed')),
+    started_at timestamptz not null default now(),
+    finished_at timestamptz,
+    duration_ms integer,
+    error_type text,
+    error_message text,
+    progress_max integer not null default 0,
+    metadata jsonb not null default '{}'::jsonb,
+    updated_at timestamptz not null default now()
+);
+alter table public.challenge_generation_runs enable row level security;
+revoke all on table public.challenge_generation_runs from public, anon, authenticated;
+grant select, insert, update on table public.challenge_generation_runs to service_role;
+
+create table if not exists public.challenge_generation_events (
+    event_id uuid primary key default gen_random_uuid(),
+    generation_id text not null,
+    stage text not null,
+    event_type text not null,
+    progress integer,
+    message text,
+    payload jsonb not null default '{}'::jsonb,
+    created_at timestamptz not null default now()
+);
+create index if not exists challenge_generation_events_generation_idx
+    on public.challenge_generation_events (generation_id, created_at desc);
+alter table public.challenge_generation_events enable row level security;
+revoke all on table public.challenge_generation_events from public, anon, authenticated;
+grant select, insert on table public.challenge_generation_events to service_role;
