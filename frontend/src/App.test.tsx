@@ -734,7 +734,7 @@ describe("React challenge experience", () => {
     expect(await screen.findByLabelText("0 minutes 0 seconds remaining")).toBeTruthy();
   });
 
-  it("passes the configured timer into challenge generation", async () => {
+  it("creates personal challenges untimed and without debug mode", async () => {
     const user = userEvent.setup();
     mocks.session
       .mockResolvedValueOnce({ authenticated: false })
@@ -745,14 +745,12 @@ describe("React challenge experience", () => {
 
     await user.type(await screen.findByLabelText("Display name"), "Alice");
     await user.click(screen.getByRole("button", { name: /continue/i }));
-    await user.click(screen.getByRole("switch", { name: "Timed challenge" }));
-    const timerInput = await screen.findByLabelText(/time limit in minutes/i);
-    await user.clear(timerInput);
-    await user.type(timerInput, "15");
     await user.click(screen.getByRole("button", { name: /start challenge/i }));
 
     await waitFor(() => expect(mocks.startChallenge).toHaveBeenCalled());
-    expect(mocks.startChallenge).toHaveBeenCalledWith(expect.objectContaining({ timer_minutes: 15 }));
+    expect(mocks.startChallenge).toHaveBeenCalledWith(expect.objectContaining({ timer_minutes: 0, debug_mode: false }));
+    expect(screen.queryByRole("switch", { name: "Timed challenge" })).toBeNull();
+    expect(screen.queryByRole("switch", { name: /debug mode/i })).toBeNull();
     expect(await screen.findByRole("heading", { name: "src/demo.py" })).toBeTruthy();
   });
 
@@ -811,7 +809,7 @@ describe("React challenge experience", () => {
     expect(screen.getByText(/35 chat messages\/student/)).toBeTruthy();
     expect(mocks.publishChallengeRound).toHaveBeenCalledWith({
       time_limit_enabled: false,
-      timer_minutes: 30,
+      timer_minutes: 0,
       chat_messages_per_student: 35,
       visibility: "public",
     });

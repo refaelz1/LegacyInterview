@@ -93,8 +93,6 @@ function App() {
   const [pendingFunctionJump, setPendingFunctionJump] = useState<string | null>(null);
   const [diffResult, setDiffResult] = useState<{ diff: string; has_changes: boolean } | null>(null);
   const [diffOpen, setDiffOpen] = useState(false);
-  const [timerEnabled, setTimerEnabled] = useState(false);
-  const [timerMinutes, setTimerMinutes] = useState(30);
   const [timerRemaining, setTimerRemaining] = useState<number | null>(null);
   const [hintResult, setHintResult] = useState<HintResult | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
@@ -127,7 +125,6 @@ function App() {
   const [nestingLevel, setNestingLevel] = useState(3);
   const [numBugs, setNumBugs] = useState(1);
   const [refactoring, setRefactoring] = useState(false);
-  const [debugMode, setDebugMode] = useState(false);
   const [message, setMessage] = useState("");
   const [roundCode, setRoundCode] = useState("");
   const [publishedRound, setPublishedRound] = useState<{ round_id: string; artifact_hash: string; tests_hash: string; timer_minutes: number; chat_messages_per_student: number; visibility: "private" | "public"; status: "prepared" | "open" | "closed" } | null>(null);
@@ -442,8 +439,8 @@ function App() {
         nesting_level: nestingLevel,
         num_bugs: numBugs,
         refactoring_enabled: refactoring,
-        debug_mode: debugMode,
-        timer_minutes: timerEnabled ? timerMinutes : 0,
+        debug_mode: false,
+        timer_minutes: 0,
       });
       const created = await waitForChallenge(jobId, (_jobStatus, nextProgress, message) => {
         if (typeof nextProgress === "number") setProgress(nextProgress);
@@ -489,8 +486,8 @@ function App() {
     setBusy(true);
     try {
       setPublishedRound(await api.publishChallengeRound({
-        time_limit_enabled: timerEnabled,
-        timer_minutes: timerMinutes,
+        time_limit_enabled: false,
+        timer_minutes: 0,
         chat_messages_per_student: roundChatMessageLimit,
         visibility: session?.role === "instructor" ? roundVisibility : "public",
       }));
@@ -1119,9 +1116,6 @@ function App() {
               <label>Injected bugs<div className="range-line"><input type="range" min={1} max={3} value={numBugs} onChange={(event) => setNumBugs(Number(event.target.value))} /><output>{numBugs}</output></div><small>Independent faults to locate</small></label>
             </div>
             <div className="option-row"><div><strong>Refactoring camouflage</strong><small>Obfuscate names and inflate control flow</small></div><button type="button" className={`switch ${refactoring ? "switch-on" : ""}`} role="switch" aria-checked={refactoring} onClick={() => setRefactoring((value) => !value)}><span /></button></div>
-            <div className="option-row"><div><strong>Debug mode</strong><small>Show more generation details</small></div><button type="button" className={`switch ${debugMode ? "switch-on" : ""}`} role="switch" aria-checked={debugMode} onClick={() => setDebugMode((value) => !value)}><span /></button></div>
-            <div className="option-row"><div><strong>Timed challenge</strong><small>Off means students can work without a countdown.</small></div><button type="button" className={`switch ${timerEnabled ? "switch-on" : ""}`} role="switch" aria-label="Timed challenge" aria-checked={timerEnabled} onClick={() => setTimerEnabled((enabled) => !enabled)}><span /></button></div>
-            {timerEnabled && <label>Time limit in minutes<input type="number" min={1} max={120} step={1} value={timerMinutes} onChange={(event) => setTimerMinutes(Number(event.target.value))} /></label>}
             <button className="button button-primary start-button" disabled={busy}>{busy ? <LoaderCircle className="spin" size={17} /> : <Sparkles size={17} />}Start challenge<ChevronRight size={17} /></button>
             {busy && <div className="progress-copy" role="status"><div className="progress-label"><span>{status || "Preparing challenge"}</span><strong>{progress}%</strong></div><div className="progress-track" role="progressbar" aria-label="Challenge setup progress" aria-valuemin={0} aria-valuemax={100} aria-valuenow={progress}><span style={{ width: `${progress}%` }} /></div><small>Progress updates as each generation step starts.</small></div>}
             </>}
