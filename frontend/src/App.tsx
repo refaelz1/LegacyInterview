@@ -102,6 +102,7 @@ function App() {
   const [studentHistory, setStudentHistory] = useState<StudentHistory | null>(null);
   const [publicChallenges, setPublicChallenges] = useState<PublicChallengeRound[]>([]);
   const [publicChallengesLoading, setPublicChallengesLoading] = useState(false);
+  const [publicChallengesOpen, setPublicChallengesOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [topbarView, setTopbarView] = useState<"public" | "requests" | null>(null);
@@ -895,6 +896,29 @@ function App() {
     }
   }
 
+  function renderPublicChallengesPanel() {
+    return (
+      <section className="history-panel" aria-label="Public challenges">
+        <div className="panel-heading">
+          <div><p className="eyebrow">PUBLIC CHALLENGE CATALOG</p><h2>Open challenges</h2></div>
+          <button className="icon-button" onClick={() => setPublicChallengesOpen(false)} aria-label="Close public challenges"><XCircle size={16} /></button>
+        </div>
+        {publicChallengesLoading ? <p role="status">Loading public challenges…</p> : publicChallenges.length ? (
+          <div className="history-list">
+            {publicChallenges.map((challenge) => (
+              <article className="history-entry" key={challenge.round_id}>
+                <div className="history-entry-heading"><div><strong>{challenge.repo_url?.split("/").slice(-1)[0] || "Challenge"}</strong><span>{challenge.target_file || "Target unavailable"}</span></div><span className="history-status">Open</span></div>
+                <small>{challenge.participant_count} participants · {challenge.submission_count} final submissions</small>
+                <div className="history-submission"><span>Average score</span><strong>{challenge.average_score == null ? "No scores yet" : `${challenge.average_score}/100`}</strong></div>
+                <button className="button button-secondary" onClick={() => void handleJoinRound(challenge.round_id)} disabled={busy}><LogIn size={15} />Join challenge</button>
+              </article>
+            ))}
+          </div>
+        ) : <p>No public challenges are open yet.</p>}
+      </section>
+    );
+  }
+
   function renderHistoryPanel() {
     return (
       <section className="history-panel" aria-label="Challenge history">
@@ -996,7 +1020,7 @@ function App() {
       <header className="topbar">
         <div className="brand-lockup"><span className="brand-mark"><Code2 size={18} /></span><span>FIELDNOTES <i>/ CODE LAB</i></span></div>
         <div className="topbar-context"><span>DEBUGGING WORKSHOP</span>{challenge && <><ChevronRight size={14} /><span className="context-repo">{challenge.repo_url.split("/").slice(-1)[0]}</span></>}</div>
-        <div className="user-menu"><button className="icon-button topbar-badge-button" onClick={() => { setPage("setup"); setTopbarView("public"); void handleLoadPublicChallenges(); }} aria-label="Open public challenges" title="Public challenges"><Globe2 size={17} /></button>{session.is_course_admin && <button className="icon-button topbar-badge-button" onClick={() => { setPage("setup"); setTopbarView("requests"); void handleLoadCourseAccess(); }} aria-label="Instructor access requests" title="Instructor access requests"><UserPlus size={17} />{courseAccessRequests.length > 0 && <span className="topbar-badge">{courseAccessRequests.length}</span>}</button>}<span className="user-avatar">{(identity.display_name || identity.username).charAt(0).toUpperCase()}</span><span className="user-name">{identity.display_name || identity.username}</span><button className="icon-button" onClick={() => void handleLoadHistory()} aria-label="Challenge history" title="Challenge history"><History size={17} /></button><button className="icon-button" onClick={() => void handleLogout()} aria-label="Sign out" title="Sign out"><LogOut size={17} /></button></div>
+        <div className="user-menu"><button className="icon-button topbar-badge-button" onClick={() => { setPublicChallengesOpen((open) => !open); setHistoryOpen(false); setTopbarView(null); void handleLoadPublicChallenges(); }} aria-label="Open public challenges" title="Public challenges"><Globe2 size={17} /></button>{session.is_course_admin && <button className="icon-button topbar-badge-button" onClick={() => { setPage("setup"); setTopbarView("requests"); void handleLoadCourseAccess(); }} aria-label="Instructor access requests" title="Instructor access requests"><UserPlus size={17} />{courseAccessRequests.length > 0 && <span className="topbar-badge">{courseAccessRequests.length}</span>}</button>}<span className="user-avatar">{(identity.display_name || identity.username).charAt(0).toUpperCase()}</span><span className="user-name">{identity.display_name || identity.username}</span><button className="icon-button" onClick={() => void handleLoadHistory()} aria-label="Challenge history" title="Challenge history"><History size={17} /></button><button className="icon-button" onClick={() => void handleLogout()} aria-label="Sign out" title="Sign out"><LogOut size={17} /></button></div>
       </header>
 
       {error && <div className="global-notice notice-error" role="alert"><AlertCircle size={17} />{error}<button className="notice-dismiss" onClick={() => setError("")} aria-label="Dismiss"><XCircle size={16} /></button></div>}
@@ -1012,21 +1036,8 @@ function App() {
       </div>}
       {keyEntryOpen && !hasModelAccess && <form className="key-entry-form stack-form" onSubmit={handleSaveModelKey}><label>OpenAI API key<input value={apiKey} onChange={(event) => setApiKey(event.target.value)} type="password" autoComplete="off" required /></label><div className="key-entry-actions"><button className="button button-primary" disabled={busy}>{busy ? <LoaderCircle className="spin" size={16} /> : <ShieldCheck size={16} />}Validate and connect</button><button type="button" className="button button-secondary" onClick={() => { setKeyEntryOpen(false); setApiKey(""); }}>Cancel</button></div></form>}
 
+      {publicChallengesOpen && renderPublicChallengesPanel()}
       {historyOpen && renderHistoryPanel()}
-
-      {page === "setup" && topbarView === "public" && (
-        <main className="setup-layout">
-          <section className="public-challenges-panel" aria-label="Public challenges">
-            <div className="panel-heading">
-              <div><p className="eyebrow">PUBLIC CHALLENGE CATALOG</p><h2>Open challenges</h2></div>
-              <button className="button button-secondary" onClick={() => void handleLoadPublicChallenges()} disabled={publicChallengesLoading}>
-                {publicChallengesLoading ? <LoaderCircle className="spin" size={15} /> : <RefreshCw size={15} />}Refresh
-              </button>
-            </div>
-            {publicChallengesLoading ? <p role="status">Loading public challenges…</p> : publicChallenges.length ? <div className="public-challenge-list">{publicChallenges.map((challenge) => <article className="public-challenge-row" key={challenge.round_id}><div><strong>{challenge.repo_url?.split("/").slice(-1)[0] || "Challenge"}</strong><span>{challenge.target_file || "Target unavailable"}</span></div><div className="public-challenge-average"><strong>{challenge.average_score == null ? "No scores yet" : `${challenge.average_score}/100`}</strong><small>{challenge.participant_count} participants · {challenge.submission_count} final submissions</small></div><button className="button button-primary" onClick={() => void handleJoinRound(challenge.round_id)} disabled={busy}>Join challenge</button></article>)}</div> : <p>No public challenges are open yet.</p>}
-          </section>
-        </main>
-      )}
 
       {page === "setup" && topbarView === "requests" && session.is_course_admin && (
         <main className="setup-layout">
