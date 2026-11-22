@@ -1101,6 +1101,7 @@ def publish_challenge_round(
             timer_minutes,
             payload.chat_messages_per_student,
         )
+        manifest["visibility"] = payload.visibility
         try:
             archive = create_challenge_round_archive(str(manifest["round_id"]))
             actor = f"{session.identity.get('provider', '')}:{session.identity.get('user_id', '')}"
