@@ -557,6 +557,19 @@ def _run_challenge_job(
             workspace_path, round_info = create_challenge_from_round(payload.round_id, workspace_id, _course_id())
             _set_challenge_job_progress(job, 68, "Preparing your isolated workspace")
             timer_minutes = int(round_info.get("timer_minutes", 0))
+            publisher = get_challenge_round_publisher(payload.round_id, _course_id())
+            actor = f"{session.identity.get('provider', '')}:{session.identity.get('user_id', '')}"
+            owned_published_round = None
+            if publisher == actor:
+                owned_published_round = {
+                    "round_id": payload.round_id,
+                    "artifact_hash": str(round_info.get("artifact_hash") or ""),
+                    "tests_hash": str(round_info.get("tests_hash") or ""),
+                    "timer_minutes": timer_minutes,
+                    "chat_messages_per_student": int(round_info.get("chat_messages_per_student", 5)),
+                    "visibility": str(round_info.get("visibility") or "private"),
+                    "status": str(round_info.get("status") or "open"),
+                }
         else:
             with llm_api_key_context(captured_api_key):
                 def generation_progress(progress: int, message: str) -> None:
@@ -586,7 +599,7 @@ def _run_challenge_job(
             session.workspace_id = workspace_id
             session.workspace_path = workspace_path
             session.challenge_round_id = payload.round_id
-            session.published_round = None
+            session.published_round = owned_published_round if payload.round_id else None
             session.timer_deadline = (
                 time.time() + timer_minutes * 60 if timer_minutes else None
             )

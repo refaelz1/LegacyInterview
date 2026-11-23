@@ -856,9 +856,11 @@ class BackendApiTests(unittest.TestCase):
             saved_progress = json.loads((private_dir / "progress.json").read_text(encoding="utf-8"))
             self.assertEqual(saved_progress["published_round"]["status"], "open")
 
-            self.add_session(api_key="")
+            join_session = self.add_session(api_key="")
             api.app.state.executor = self.ImmediateExecutor()
-            with patch.object(api, "admit_challenge_round", return_value={"admitted": True}):
+            with patch.object(api, "admit_challenge_round", return_value={"admitted": True}), patch.object(
+                api, "get_challenge_round_publisher", return_value="development:test-user"
+            ):
                 joined = self.client.post("/api/challenges", json={"round_id": round_info["round_id"]})
             self.assertEqual(joined.status_code, 202)
             job = self.client.get(f"/api/jobs/{joined.json()['job_id']}").json()
@@ -867,6 +869,11 @@ class BackendApiTests(unittest.TestCase):
             self.assertEqual(job["result"]["challenge_round_id"], round_info["round_id"])
             self.assertEqual(job["result"]["timer_remaining"], 1500)
             self.assertNotEqual(job["result"]["workspace_id"], instructor.workspace_id)
+            self.assertIsNotNone(join_session.published_round)
+            self.assertEqual(join_session.published_round["round_id"], round_info["round_id"])
+            challenge_response = self.client.get("/api/challenge")
+            self.assertEqual(challenge_response.status_code, 200)
+            self.assertEqual(challenge_response.json()["published_round"]["round_id"], round_info["round_id"])
             self.assertEqual(job["result"]["code"], "def broken(): return None\n")
             self.assertEqual(job["result"]["files"], ["main.py"])
 
