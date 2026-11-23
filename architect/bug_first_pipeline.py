@@ -6,8 +6,6 @@ import ast
 import os
 from collections.abc import Callable
 
-from architect.graph import build_graph
-
 
 PIPELINE_ENV = "CHALLENGE_PIPELINE"
 LEGACY_PIPELINE = "legacy"
@@ -20,9 +18,11 @@ def get_challenge_pipeline_variant() -> str:
 
 
 def build_selected_graph(progress_callback: Callable[[int, str], None] | None = None):
+    from architect.graph import build_graph
+
     variant = get_challenge_pipeline_variant()
     if variant == BUG_FIRST_PIPELINE:
-        # Bug-first implementation is added separately after replay coverage.
+        # Bug-first behavior is selected inside architect nodes from the environment flag.
         return build_graph(progress_callback=progress_callback)
     return build_graph(progress_callback=progress_callback)
 

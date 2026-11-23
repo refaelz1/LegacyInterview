@@ -60,13 +60,18 @@ class ChallengeRuntimeTests(unittest.TestCase):
             self.assertEqual(workspace_path.parent, Path(root))
             self.assertTrue((workspace_path / "challenge_state.json").is_file())
             state = json.loads((workspace_path / "challenge_state.json").read_text(encoding="utf-8"))
+            self.assertEqual(state["target_file"], "sample.py")
             self.assertEqual(state["sabotaged_code"], "def broken(): return None\n")
             self.assertNotIn("original_code", state)
             self.assertNotIn("public_tests", state)
             with patch.object(repo_cloner, "WORKSPACES_DIR", root):
                 private_state = json.loads((private_workspace_dir(workspace_path) / "challenge_state.json").read_text(encoding="utf-8"))
+            self.assertEqual(private_state["target_file"], "sample.py")
             self.assertEqual(private_state["original_code"], "def broken(): return 1\n")
             self.assertEqual(private_state["public_tests"], [{"args": "()", "expected": "1"}])
+            with patch.object(repo_cloner, "WORKSPACES_DIR", root):
+                workspace = ChallengeWorkspace(str(workspace_path))
+            self.assertEqual(workspace.target_file, "sample.py")
 
     def test_round_creates_identical_isolated_workspaces_and_verifies_hashes(self):
         with tempfile.TemporaryDirectory() as root, patch.object(repo_cloner, "WORKSPACES_DIR", root):

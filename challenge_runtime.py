@@ -380,7 +380,18 @@ def create_challenge(
     result = graph.invoke(initial_state)
 
     workspace_path = result["clone_path"]
-    target_file_rel = result.get("target_file", "")
+    workspace_root = Path(workspace_path).resolve()
+    target_file_rel = ""
+    target_file_value = str(result.get("target_file") or "")
+    if target_file_value:
+        target_path = Path(target_file_value)
+        if not target_path.is_absolute():
+            target_path = workspace_root / target_path
+        try:
+            target_path = target_path.resolve(strict=True)
+            target_file_rel = target_path.relative_to(workspace_root).as_posix()
+        except (FileNotFoundError, OSError, ValueError) as exc:
+            raise ValueError("Generated challenge target file is outside the workspace or unavailable") from exc
     actual_sabotaged_code = result.get("sabotaged_code", "")
     workspace_root = Path(workspace_path).resolve()
     if target_file_rel:
