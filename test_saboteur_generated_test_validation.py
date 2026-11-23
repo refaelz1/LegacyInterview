@@ -529,6 +529,7 @@ def test_test_generation_retry_includes_validation_feedback_and_approved_supplem
     retry_messages = llm.invoke.call_args_list[1].args[0]
     assert "Use input collections too." in first_messages[0].content
     assert "10 supported tests" in retry_messages[1].content
+    assert "at least 4 different input-shape families" in retry_messages[1].content
 
 
 def test_test_generation_never_retries_more_than_twice():
@@ -581,6 +582,7 @@ def test_test_generation_reports_progress_while_generating_and_validating():
     system_prompt = llm.invoke.call_args.args[0][0].content
     assert "EXACTLY 16 test cases" in system_prompt
     assert "EXACTLY 25" not in system_prompt
+    assert "at least 4 different input-shape families" in llm.invoke.call_args_list[0].args[0][0].content
     assert messages[0] == "Generating test candidates (attempt 1/2)"
     assert "Checking test response" in messages[1]
     assert messages[-1] == "Accepted 16 candidate tests"

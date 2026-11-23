@@ -97,6 +97,8 @@ PROJECT-SPECIFIC TEST DESIGN RULES:
 - Prefer inputs that make multi-step behavioral mistakes visible rather than cosmetic differences.
 
 DIVERSITY REQUIREMENTS:
+- Generate cases from at least 4 different input-shape families, not 4 variations of the same shape.
+- Include one simple happy-path case, one boundary/empty case, one mixed or longer-input case, and one unusual-but-valid case.
 - All {target_test_count} test cases must be DISTINCT. Do not repeat the same args.
 - Avoid near-duplicate tests that only change one number while keeping the same overall shape.
 - Vary both the VALUES and the STRUCTURE of inputs whenever the function allows it.
@@ -1210,8 +1212,9 @@ def _generate_tests_for_function(
                 f"{len(unique_args)} unique argument tuples, and {len(diversity_signatures)} "
                 f"input-shape patterns; the validator requires at least {required_patterns} "
                 f"patterns and {minimum_unique_count} unique tuples. "
-                f"Return valid JSON with at least {minimum_test_count} supported tests and do not repeat the "
-                "previous arguments."
+                f"This retry must cover at least 4 different input-shape families: "
+                "a simple happy path, an empty or boundary case, a longer or mixed case, "
+                "and an unusual-but-valid case. Do not repeat the previous arguments."
             )
         
         except json.JSONDecodeError as e:
