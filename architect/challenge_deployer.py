@@ -249,6 +249,14 @@ def deploy_challenge(state: ArchitectState) -> ArchitectState:
         for bug in bugs_with_tests
         for test_case in bug.get("secret_tests", [])
     ]
+
+    if os.getenv("CHALLENGE_PIPELINE", "legacy").strip().lower() == "bug_first":
+        public_count = len(state["public_tests"])
+        secret_count = len(state["secret_tests"])
+        if public_count < 5:
+            raise RuntimeError(f"Bug-first pipeline requires at least 5 public tests; got {public_count}")
+        if secret_count < 5:
+            raise RuntimeError(f"Bug-first pipeline requires at least 5 secret tests; got {secret_count}")
     
     def _build_multi_bug_test_file(bugs: list, test_type: str = "public") -> str:
         """Build a test file with separate sections for each bug."""

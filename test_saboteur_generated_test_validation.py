@@ -360,6 +360,64 @@ def test_injector_retries_return_only_candidate_when_internal_change_is_preferre
     assert "only modified the return value" in retry_messages[1].content
 
 
+def test_bug_first_variant_flags_fail_closed_and_validates_contract():
+    import os
+    from unittest.mock import patch
+    from architect.bug_first_pipeline import get_challenge_pipeline_variant, validate_challenge_contract
+
+    with patch.dict(os.environ, {"CHALLENGE_PIPELINE": "unknown"}, clear=False):
+        assert get_challenge_pipeline_variant() == "legacy"
+
+    valid_result = {
+        "target_file": "sample.py",
+        "sabotaged_code": "def target(value):\n    return 0\n",
+        "public_tests": [{"args": f"({i},)"} for i in range(5)],
+        "secret_tests": [{"args": f"({i + 5},)"} for i in range(5)],
+    }
+    assert validate_challenge_contract(valid_result) == (True, "")
+
+    missing_secret = {**valid_result, "secret_tests": valid_result["secret_tests"][:4]}
+    valid, reason = validate_challenge_contract(missing_secret)
+    assert not valid
+    assert "5 secret" in reason
+
+
+def test_bug_first_helper_requires_ten_detecting_tests():
+    from architect.saboteur import _bug_first_sabotage_one_helper
+
+    current = "def target(value):\n    return value\n"
+    buggy = "def target(value):\n    return 0\n"
+    test_cases = [{"args": f"({i},)", "correct_output": str(i)} for i in range(16)]
+
+    with patch(
+        "architect.saboteur._inject_bug_into_function",
+        return_value={"sabotaged_function_code": buggy, "bug_description": "Returns zero."},
+    ), patch(
+        "architect.saboteur._generate_tests_for_function",
+        return_value={"test_cases": test_cases},
+    ), patch(
+        "architect.saboteur._execute_tests_on_source",
+        side_effect=lambda source, _name, _data, **_kwargs: {
+            case["args"]: (True, "0" if "return 0" in source else str(ast.literal_eval(case["args"])[0]))
+            for case in test_cases
+        },
+    ):
+        candidate, data = _bug_first_sabotage_one_helper(
+            bug_func_name="target",
+            current_source=current,
+            surface_func_name="target",
+            surface_source="",
+            instructions="",
+            llm=object(),
+            indirect_mode=False,
+        )
+
+    assert candidate is not None
+    assert data is not None
+    assert len(data["public_tests"]) == 5
+    assert len(data["secret_tests"]) == 5
+
+
 def test_test_argument_parser_rejects_executable_expressions():
     import tempfile
     from pathlib import Path

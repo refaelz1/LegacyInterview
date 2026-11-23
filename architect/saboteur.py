@@ -1487,6 +1487,127 @@ def _meets_bug_detection_threshold(total_tests: int, detecting_tests: int) -> bo
     return total_tests > 0 and detecting_tests >= (total_tests + 1) // 2
 
 
+def _bug_first_sabotage_one_helper(
+    bug_func_name: str,
+    current_source: str,
+    surface_func_name: str,
+    surface_source: str,
+    instructions: str,
+    llm,
+    indirect_mode: bool,
+    call_chain: list[str] | None = None,
+    previous_bugs: list[str] | None = None,
+    target_nesting: int = 3,
+    file_path: str | None = None,
+    debug_mode: bool = False,
+    prompt_supplements: dict[str, dict[str, Any]] | None = None,
+    failure_events: list[dict[str, Any]] | None = None,
+) -> tuple[str, dict] | tuple[None, None]:
+    """Bug-first variant: propose one bug, then generate 12-16 cases and require 5/5 public/secret detection."""
+    func_source, start_line, end_line = _extract_function_source(current_source, bug_func_name)
+    prompt_supplements = prompt_supplements or {}
+    bug_rule = prompt_supplements.get("bug_injection", {})
+    bug_instructions = str(bug_rule.get("instructions") or "") if isinstance(bug_rule, dict) else ""
+    bug_revision = bug_rule.get("revision") if isinstance(bug_rule, dict) else None
+    test_rule = prompt_supplements.get("test_generation", {})
+    test_instructions = str(test_rule.get("instructions") or "") if isinstance(test_rule, dict) else ""
+    test_revision = test_rule.get("revision") if isinstance(test_rule, dict) else None
+
+    attempted_bugs: list[str] = []
+    for bug_attempt in range(1, 4):
+        buggy_func_dict = _inject_bug_into_function(
+            func_source=func_source,
+            func_name=bug_func_name,
+            llm=llm,
+            attempted_bugs=attempted_bugs,
+            test_cases=[],
+            original_results={},
+            debug_mode=debug_mode,
+            require_internal_change=bug_attempt <= 2,
+            prompt_supplement=bug_instructions,
+            prompt_revision=bug_revision,
+            failure_events=failure_events,
+            retry_feedback="Generate a complete function with one meaningful behavioral logic defect.",
+        )
+        if buggy_func_dict is None:
+            _record_generation_failure(failure_events, stage="bug_injection", failure_code="no_valid_bug_output", prompt_key="bug_injection", prompt_revision=bug_revision, attempt_number=bug_attempt)
+            continue
+
+        sabotaged_func = buggy_func_dict["sabotaged_function_code"]
+        bug_description = buggy_func_dict.get("bug_description", "")
+        if bug_description:
+            attempted_bugs.append(bug_description)
+        if _has_only_case_changes(func_source, sabotaged_func):
+            _record_generation_failure(failure_events, stage="bug_validation", failure_code="cosmetic_only_change", prompt_key="bug_injection", prompt_revision=bug_revision, attempt_number=bug_attempt)
+            continue
+
+        lines = current_source.splitlines(keepends=True)
+        candidate_source = "".join(lines[:start_line]) + sabotaged_func + "\n" + "".join(lines[end_line:])
+        try:
+            ast.parse(candidate_source)
+        except SyntaxError as exc:
+            _record_generation_failure(failure_events, stage="bug_validation", failure_code="invalid_module_syntax", prompt_key="bug_injection", prompt_revision=bug_revision, attempt_number=bug_attempt, error_detail=str(exc))
+            continue
+
+        test_data = _generate_tests_for_function(
+            func_source=func_source,
+            func_name=bug_func_name,
+            surface_func_name=surface_func_name,
+            surface_source=surface_source,
+            llm=llm,
+            indirect_mode=indirect_mode,
+            debug_mode=debug_mode,
+            prompt_supplement=test_instructions,
+            prompt_revision=test_revision,
+            failure_events=failure_events,
+        )
+        test_cases = test_data.get("test_cases", []) if test_data else []
+        if len(test_cases) < 10:
+            _record_generation_failure(failure_events, stage="test_generation", failure_code="too_few_test_cases", prompt_key="test_generation", prompt_revision=test_revision, attempt_number=bug_attempt, valid_test_count=len(test_cases), total_test_count=10)
+            continue
+
+        original_results = _execute_tests_on_source(current_source, surface_func_name, test_data, file_path=file_path, debug_mode=debug_mode)
+        buggy_results = _execute_tests_on_source(candidate_source, surface_func_name, test_data, file_path=file_path, debug_mode=debug_mode)
+
+        valid_cases = []
+        detecting_cases = []
+        for test in test_cases:
+            args_text = test.get("args", "") or test.get("test_args", "")
+            original = original_results.get(args_text)
+            buggy = buggy_results.get(args_text)
+            if not args_text or not original or not buggy:
+                continue
+            original_ok, original_value = original
+            buggy_ok, buggy_value = buggy
+            if not original_ok or not buggy_ok:
+                continue
+            valid_cases.append({**test, "expected": original_value, "expected_is_repr": True})
+            if original_value != buggy_value:
+                detecting_cases.append({**test, "expected": original_value, "expected_is_repr": True})
+
+        if len(detecting_cases) < 10:
+            _record_generation_failure(failure_events, stage="bug_validation", failure_code="insufficient_detection", prompt_key="bug_injection", prompt_revision=bug_revision, attempt_number=bug_attempt, valid_test_count=len(detecting_cases), total_test_count=10)
+            continue
+
+        public_tests = detecting_cases[:5]
+        secret_tests = detecting_cases[5:10]
+        return candidate_source, {
+            "test_cases": valid_cases,
+            "detecting_tests": detecting_cases,
+            "public_tests": public_tests,
+            "secret_tests": secret_tests,
+            "bug_description": bug_description,
+            "_debug_func_name": bug_func_name,
+            "_debug_start_line": start_line,
+            "_debug_end_line": end_line,
+            "_debug_func_source": func_source,
+            "_debug_sabot_func": sabotaged_func,
+            "_debug_tests_summary": f"{len(detecting_cases)} tests detect bug",
+        }
+
+    return None, None
+
+
 def _sabotage_one_helper(
     bug_func_name: str,
     current_source: str,
@@ -1511,6 +1632,24 @@ def _sabotage_one_helper(
     
     Returns (buggy_source, data_dict) or (None, None) on failure.
     """
+    if os.getenv("CHALLENGE_PIPELINE", "legacy").strip().lower() == "bug_first":
+        return _bug_first_sabotage_one_helper(
+            bug_func_name=bug_func_name,
+            current_source=current_source,
+            surface_func_name=surface_func_name,
+            surface_source=surface_source,
+            instructions=instructions,
+            llm=llm,
+            indirect_mode=indirect_mode,
+            call_chain=call_chain,
+            previous_bugs=previous_bugs,
+            target_nesting=target_nesting,
+            file_path=file_path,
+            debug_mode=debug_mode,
+            prompt_supplements=prompt_supplements,
+            failure_events=failure_events,
+        )
+
     func_source, start_line, end_line = _extract_function_source(current_source, bug_func_name)
     prompt_supplements = prompt_supplements or {}
     test_rule = prompt_supplements.get("test_generation", {})

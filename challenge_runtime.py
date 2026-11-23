@@ -336,7 +336,7 @@ def create_challenge(
     generation_id: str | None = None,
 ) -> str:
     """Run the architect graph and persist its result into a challenge workspace."""
-    from architect.graph import build_graph
+    from architect.bug_first_pipeline import build_selected_graph, get_challenge_pipeline_variant
     from architect.repo_cloner import WORKSPACES_DIR
 
     clone_path = ""
@@ -346,7 +346,8 @@ def create_challenge(
 
     from supabase_generation_prompts import load_generation_prompt_supplements
 
-    graph = build_graph(progress_callback=progress_callback)
+    pipeline_variant = get_challenge_pipeline_variant()
+    graph = build_selected_graph(progress_callback=progress_callback)
     initial_state = {
         "github_url": github_url,
         "nesting_level": nesting_level,
@@ -414,6 +415,7 @@ def create_challenge(
         "nesting_level": nesting_level,
         "refactoring_enabled": refactoring_enabled,
         "debug_mode": debug_mode,
+        "pipeline_variant": pipeline_variant,
         "bug_description": result.get("bug_description", ""),
         "detailed_explanation": result.get("detailed_explanation", ""),
         "challenge_summary": result.get("challenge_summary", ""),
