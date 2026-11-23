@@ -9,6 +9,7 @@ import re
 import signal
 import sys
 import textwrap
+import threading
 import tokenize
 import types
 import uuid
@@ -826,7 +827,11 @@ def _try_exec(full_source: str, func_name: str, test_args_str: str,
                 "__file__": str(source_path),
             }
     old_alarm_handler = None
-    if hasattr(signal, "SIGALRM"):
+    use_alarm = (
+        threading.current_thread() is threading.main_thread()
+        and hasattr(signal, "SIGALRM")
+    )
+    if use_alarm:
         def _test_timeout_handler(_signum, _frame):
             raise TimeoutError("Challenge test execution exceeded 3 seconds")
         old_alarm_handler = signal.signal(signal.SIGALRM, _test_timeout_handler)
@@ -849,7 +854,7 @@ def _try_exec(full_source: str, func_name: str, test_args_str: str,
             error_message = "<exception message unavailable>"
         return False, f"ERROR:{type(e).__name__}: {error_message}"
     finally:
-        if hasattr(signal, "SIGALRM"):
+        if use_alarm:
             signal.alarm(0)
             if old_alarm_handler is not None:
                 signal.signal(signal.SIGALRM, old_alarm_handler)

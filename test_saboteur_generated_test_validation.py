@@ -127,6 +127,22 @@ def test_function_execution_times_out_for_infinite_loop():
     assert result.startswith("ERROR:TimeoutError:")
 
 
+def test_function_execution_is_safe_in_worker_thread():
+    import threading
+
+    outcome = []
+
+    def run_in_worker():
+        outcome.append(_try_exec("def target():\n    return 42\n", "target", "()"))
+
+    worker = threading.Thread(target=run_in_worker)
+    worker.start()
+    worker.join(timeout=5)
+
+    assert not worker.is_alive()
+    assert outcome == [(True, "42")]
+
+
 def test_function_execution_normalizes_process_specific_object_addresses():
     source = "def target():\n    return object()\n"
 
