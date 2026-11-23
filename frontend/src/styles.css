@@ -250,6 +250,13 @@ round-share-panel { display: flex; align-items: center; gap: 12px; margin-top: 1
 .test-panel { padding: 16px 18px; }
 .public-test-functions { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0; }
 .public-test-table { display: grid; gap: 8px; }
+.simple-test-table { gap: 0; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
+.public-test-table-header, .simple-test-row { display: grid; grid-template-columns: 72px minmax(120px, .8fr) minmax(180px, 1fr) minmax(180px, 1fr) minmax(180px, 1fr); align-items: center; }
+.public-test-table-header { min-height: 34px; background: #f1f4f4; color: #65778a; font-size: 10px; font-weight: 700; text-transform: uppercase; }
+.public-test-table-header span, .simple-test-row > code, .simple-test-row > .simple-test-status { padding: 8px 10px; }
+.simple-test-row { min-height: 44px; border-top: 1px solid var(--line); }
+.simple-test-row > code { min-width: 0; overflow-wrap: anywhere; color: #304558; font-size: 11px; }
+.simple-test-status { display: flex; align-items: center; gap: 7px; }
 .public-test-row { border: 1px solid var(--line); border-radius: 6px; padding: 10px 12px; }
 .public-test-status { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
 .public-test-status code { margin-left: auto; }
@@ -261,6 +268,7 @@ round-share-panel { display: flex; align-items: center; gap: 12px; margin-top: 1
 .test-pending { color: #65778a; }
 .public-tests-source { max-height: 420px; overflow: auto; margin: 0; border-radius: 5px; padding: 12px; color: #d2dce4; background: #152334; font: 11px/1.6 'IBM Plex Mono', monospace; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
 @media (max-width: 720px) { .public-test-row dl { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 900px) { .simple-test-table { overflow-x: auto; } .public-test-table-header, .simple-test-row { min-width: 760px; } }
 .public-tests-panel > .muted-copy { margin-bottom: 0; }
 .panel-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .panel-heading h2, .hint-heading h2 { margin: 0; color: var(--ink); font-size: 16px; font-weight: 600; }

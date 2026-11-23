@@ -291,7 +291,6 @@ function App() {
       setHintResult(null);
       setTestResult(null);
       setPublicTestsView(null);
-      setPendingFunctionJump(null);
       setDiffResult(null);
       setDiffOpen(false);
       setDiagnosis(null);
@@ -403,7 +402,6 @@ function App() {
     setChatOpen(false);
     setTestResult(null);
     setPublicTestsView(null);
-    setPendingFunctionJump(null);
     setDiffResult(null);
     setDiffOpen(false);
     setSubmission(null);
@@ -521,15 +519,6 @@ function App() {
       setError(cause instanceof Error ? cause.message : "Could not open file");
       return false;
     }
-  }
-
-  async function handleJumpToTestFunction(functionName: string) {
-    if (!challenge) return;
-    if (selectedFile !== challenge.target_file) {
-      const loaded = await handleFileChange(challenge.target_file);
-      if (!loaded) return;
-    }
-    setPendingFunctionJump(functionName);
   }
 
   async function handleSave() {
@@ -1205,7 +1194,7 @@ function App() {
                 {roundCopied && <span className="round-copied">Copied</span>}
               </section>
             )}
-            {publicTestsView && <section className="test-panel public-tests-panel" aria-label="Public tests source"><div className="panel-heading"><div><p className="eyebrow">PUBLIC TESTS · {publicTestsView.file_path}</p><h2>{testResult ? `${testResult.passed} of ${testResult.total} passed` : `Showing ${publicTestsView.total} tests`}</h2></div>{testResult && <span className={`result-pill ${testResult.all_passed ? "pill-success" : "pill-warning"}`}>{testResult.all_passed ? <CheckCircle2 size={15} /> : <AlertCircle size={15} />}{testResult.all_passed ? "All passing" : "Needs work"}</span>}<button className="icon-button" onClick={() => { setPublicTestsView(null); setTestResult(null); }} aria-label="Close public tests"><XCircle size={16} /></button></div><div className="public-test-functions">{publicTestsView.functions.map((functionName) => <button className="button button-secondary" key={functionName} onClick={() => void handleJumpToTestFunction(functionName)}>Go to {functionName}</button>)}</div><details className="output-details"><summary><FileCode2 size={15} />Read-only test source</summary><pre className="public-tests-source" aria-readonly="true">{publicTestsView.source}</pre></details><div className="public-test-table">{((publicTestsView.tests && publicTestsView.tests.length ? publicTestsView.tests : (testResult?.per_test ?? []).map((item) => ({ num: item.num, function_name: item.function_name ?? "target", args: item.args ?? "Not provided", expected: item.expected ?? "Not provided" })))).map((test) => { const result = (testResult?.per_test ?? []).find((item) => item.num === test.num); const actual = result?.actual; return <article className="public-test-row" key={test.num}><div className="public-test-status"><span className={result?.status === "PASS" ? "test-pass" : result?.status ? "test-fail" : "test-pending"}>{result?.status === "PASS" ? <Check size={15} /> : result?.status ? <XCircle size={15} /> : <TerminalSquare size={15} />}</span><strong>Test {test.num}</strong><code>{result?.status ?? "NOT RUN"}</code></div><dl><div><dt>Function</dt><dd><code>{test.function_name}</code></dd></div><div><dt>Input</dt><dd><code>{test.args}</code></dd></div><div><dt>Expected</dt><dd><code>{test.expected}</code></dd></div><div><dt>Actual</dt><dd><code>{actual === undefined ? (result ? "Not returned by runner" : "Run tests to compare") : typeof actual === "object" ? JSON.stringify(actual) : String(actual)}</code></dd></div></dl></article>; })}</div>{!publicTestsView.tests?.length && !testResult?.per_test?.length && <pre className="public-tests-source" aria-readonly="true">{publicTestsView.source}</pre>}<details className="output-details"><summary><TerminalSquare size={15} />Full test output</summary><pre>{testResult?.output || "No test run yet."}</pre></details><p className="muted-copy">Showing {publicTestsView.total} public tests. Secret tests are not shown.</p></section>}
+            {publicTestsView && <section className="test-panel public-tests-panel" aria-label="Public tests source"><div className="panel-heading"><div><p className="eyebrow">PUBLIC TESTS · {publicTestsView.file_path}</p><h2>{testResult ? `${testResult.passed} of ${testResult.total} passed` : `Showing ${publicTestsView.total} tests`}</h2></div>{testResult && <span className={`result-pill ${testResult.all_passed ? "pill-success" : "pill-warning"}`}>{testResult.all_passed ? <CheckCircle2 size={15} /> : <AlertCircle size={15} />}{testResult.all_passed ? "All passing" : "Needs work"}</span>}<button className="icon-button" onClick={() => { setPublicTestsView(null); setTestResult(null); }} aria-label="Close public tests"><XCircle size={16} /></button></div><div className="public-test-table simple-test-table"><div className="public-test-table-header"><span>Test</span><span>Function</span><span>Input</span><span>Expected</span><span>Actual</span></div>{((publicTestsView.tests && publicTestsView.tests.length ? publicTestsView.tests : (testResult?.per_test ?? []).map((item) => ({ num: item.num, function_name: item.function_name ?? "target", args: item.args ?? "Not provided", expected: item.expected ?? "Not provided" })))).map((test) => { const result = (testResult?.per_test ?? []).find((item) => item.num === test.num); const actual = result?.actual; return <article className="simple-test-row" key={test.num}><div className="simple-test-status"><span className={result?.status === "PASS" ? "test-pass" : result?.status ? "test-fail" : "test-pending"}>{result?.status === "PASS" ? <Check size={15} /> : result?.status ? <XCircle size={15} /> : <TerminalSquare size={15} />}</span><strong>Test {test.num}</strong></div><code>{test.function_name}</code><code>{test.args}</code><code>{test.expected}</code><code>{actual === undefined ? (result ? "Not returned" : "—") : typeof actual === "object" ? JSON.stringify(actual) : String(actual)}</code></article>; })}</div><p className="muted-copy">Showing {publicTestsView.total} public tests. Secret tests are not shown.</p></section>}
             {diagnosis && <section className="test-panel diagnosis-panel"><div className="panel-heading"><div><p className="eyebrow">LOCAL TEST DIAGNOSIS</p><h2>{diagnosis.file_path}</h2></div><button className="icon-button" onClick={() => setDiagnosis(null)} aria-label="Close diagnosis"><XCircle size={16} /></button></div><p><strong>Function:</strong> {diagnosis.functions.join(", ") || "Target logic"}</p><p>{diagnosis.bug_description}</p><pre className="expected-diff">{diagnosis.diff || "No focused diff is available."}</pre></section>}
             {diffOpen && diffResult && <section className="test-panel diff-panel"><div className="panel-heading"><div><p className="eyebrow">WORKSPACE DIFF</p><h2>{diffResult.has_changes ? "Your changes" : "No changes yet"}</h2></div><button className="icon-button" onClick={() => setDiffOpen(false)} aria-label="Close diff"><XCircle size={16} /></button></div><pre className="diff-content">{diffResult.diff || "The file is unchanged from the buggy version."}</pre></section>}
           </section>

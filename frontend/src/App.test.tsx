@@ -401,18 +401,17 @@ describe("React challenge experience", () => {
     expect((screen.getByPlaceholderText(/note anything you could not verify/i) as HTMLTextAreaElement).value).toBe("");
   });
 
-  it("shows a read-only public test source and jumps to its function", async () => {
+  it("shows public tests in one simple function input expected actual table", async () => {
     const user = userEvent.setup();
     render(<App />);
 
     expect(await screen.findByRole("heading", { name: "src/demo.py" })).toBeTruthy();
     await user.click(screen.getByRole("button", { name: /^public tests$/i }));
-    expect(await screen.findByText(/Test 1: normalize/)).toBeTruthy();
+    expect(await screen.findByText("Function")).toBeTruthy();
+    expect(screen.getByText("Input")).toBeTruthy();
+    expect(screen.getByText("Expected")).toBeTruthy();
+    expect(screen.getByText("Actual")).toBeTruthy();
     expect(screen.getByText(/Secret tests are not shown/)).toBeTruthy();
-    await user.click(screen.getByRole("button", { name: "Go to normalize" }));
-    expect(mocks.editor.revealLineInCenter).toHaveBeenCalledWith(1);
-    expect(mocks.editor.setPosition).toHaveBeenCalledWith({ lineNumber: 1, column: 1 });
-    expect(mocks.editor.focus).toHaveBeenCalledOnce();
   });
 
   it("loads a challenge, runs tests, requests a hint and shows submission results", async () => {
