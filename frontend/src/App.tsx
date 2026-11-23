@@ -296,7 +296,7 @@ function App() {
       setDiffOpen(false);
       setDiagnosis(null);
       setSubmission(null);
-      setPublishedRound(null);
+      setPublishedRound(current.published_round ?? null);
       setRoundCopied(false);
       if (current.storage_warning) setError(current.storage_warning);
       setSelectedFile(current.target_file);
@@ -912,7 +912,7 @@ function App() {
             {publicChallenges.map((challenge) => (
               <article className="history-entry" key={challenge.round_id}>
                 <div className="history-entry-heading"><div><strong>{challenge.repo_url?.split("/").slice(-1)[0] || "Challenge"}</strong><span>{challenge.target_file || "Target unavailable"}</span></div><span className="history-status">Open</span></div>
-                <small>{challenge.participant_count} participants · {challenge.submission_count} final submissions</small>
+                <small>{challenge.timer_minutes > 0 ? `${challenge.timer_minutes} min time limit` : "No time limit"} · {challenge.participant_count} participants · {challenge.submission_count} final submissions</small>
                 <div className="history-submission"><span>Average score</span><strong>{challenge.average_score == null ? "No scores yet" : `${challenge.average_score}/100`}</strong></div>
                 <button className="button button-secondary" onClick={() => void handleJoinRound(challenge.round_id)} disabled={busy}><LogIn size={15} />Join challenge</button>
               </article>
@@ -1197,7 +1197,7 @@ function App() {
                 <div>
                   <p className="eyebrow">SHARED ROUND · {publishedRound.status}</p>
                   <strong>{publishedRound.round_id}</strong>
-                  <small>{publishedRound.visibility === "private" ? "Private challenge code" : "Published in public catalog"} · {publishedRound.chat_messages_per_student} chat messages/student · Artifact {publishedRound.artifact_hash.slice(0, 12)} · Tests {publishedRound.tests_hash.slice(0, 12)}</small>
+                  <small>{publishedRound.visibility === "private" ? "Private challenge code" : "Published in public catalog"} · {publishedRound.timer_minutes > 0 ? `${publishedRound.timer_minutes} min time limit` : "No time limit"} · {publishedRound.chat_messages_per_student} chat messages/student · Artifact {publishedRound.artifact_hash.slice(0, 12)} · Tests {publishedRound.tests_hash.slice(0, 12)}</small>
                 </div>
                 {publishedRound.visibility === "private" && publishedRound.status === "prepared" && <button className="button button-secondary" onClick={() => void handleRoundTransition(publishedRound.round_id, "open")} disabled={busy}><Play size={15} />Open round</button>}
                 {publishedRound.visibility === "private" && publishedRound.status === "open" && <button className="button button-secondary" onClick={() => void handleRoundTransition(publishedRound.round_id, "close")} disabled={busy}><XCircle size={15} />Close round</button>}

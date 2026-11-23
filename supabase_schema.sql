@@ -809,6 +809,7 @@ create table if not exists public.challenge_generation_failures (
     attempt_number integer not null default 1 check (attempt_number > 0),
     valid_test_count integer,
     total_test_count integer,
+    error_detail text,
     created_at timestamptz not null default now()
 );
 create index if not exists challenge_generation_failures_stage_idx

@@ -308,6 +308,7 @@ def _record_generation_failure(
     attempt_number: int,
     valid_test_count: int | None = None,
     total_test_count: int | None = None,
+    error_detail: str | None = None,
 ) -> None:
     if failures is None:
         return
@@ -319,6 +320,7 @@ def _record_generation_failure(
         "attempt_number": attempt_number,
         "valid_test_count": valid_test_count,
         "total_test_count": total_test_count,
+        "error_detail": str(error_detail or "")[:2000] or None,
     })
 
 _SYSTEM_PROMPT = """

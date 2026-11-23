@@ -53,6 +53,15 @@ export type ChallengeData = {
   chat_messages_used?: number;
   chat_messages_per_student?: number;
   storage_warning?: string;
+  published_round?: {
+    round_id: string;
+    artifact_hash: string;
+    tests_hash: string;
+    timer_minutes: number;
+    chat_messages_per_student: number;
+    visibility: "private" | "public";
+    status: "prepared" | "open" | "closed";
+  } | null;
 };
 
 export type TestResult = {
