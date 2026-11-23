@@ -18,6 +18,12 @@ from challenge_runtime import ChallengeWorkspace
 
 
 class BackendApiTests(unittest.TestCase):
+    def test_value_error_job_message_exposes_safe_generation_detail(self):
+        self.assertEqual(
+            api._challenge_job_error_message(ValueError("Generated challenge target file is unavailable")),
+            "Challenge generation failed: Generated challenge target file is unavailable",
+        )
+
     def setUp(self):
         self.progress_upload = self.enterContext(patch.object(api, "upload_challenge_progress_to_supabase", return_value=(True, "")))
         self.course_role_lookup = self.enterContext(patch.object(api, "get_course_role", return_value=None))

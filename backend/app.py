@@ -645,7 +645,7 @@ def _run_challenge_job(
         )
     except Exception as exc:
         logger.exception("Challenge generation failed for job %s", job_id)
-        job.error = llm_quota_error_message(exc) or f"Challenge generation failed ({type(exc).__name__}). Check the server logs and try again."
+        job.error = llm_quota_error_message(exc) or _challenge_job_error_message(exc)
         job.message = "Challenge setup failed"
         job.status = "failed"
         record_generation_event(job_id, "challenge_job", "failed", job.progress, job.message, {"error_type": type(exc).__name__})
@@ -661,6 +661,14 @@ def _run_challenge_job(
         with session.thread_lock:
             if session.active_job_id == job_id:
                 session.active_job_id = None
+
+
+def _challenge_job_error_message(exc: Exception) -> str:
+    if isinstance(exc, ValueError):
+        detail = str(exc).strip()
+        if detail:
+            return f"Challenge generation failed: {detail[:500]}"
+    return f"Challenge generation failed ({type(exc).__name__}). Check the server logs and try again."
 
 
 def _set_challenge_job_progress(job: ChallengeJob, progress: int, message: str) -> None:
