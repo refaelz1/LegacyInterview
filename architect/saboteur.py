@@ -1082,6 +1082,7 @@ def _generate_tests_for_function(
     prompt_supplement: str = "",
     prompt_revision: int | None = None,
     failure_events: list[dict[str, Any]] | None = None,
+    target_test_count: int = 25,
 ) -> dict | None:
     """
     Generate 25 test cases for a function WITHOUT injecting any bugs.
@@ -1106,7 +1107,9 @@ def _generate_tests_for_function(
     if prompt_supplement:
         system_prompt += "\n\nAPPROVED VERSIONED SUPPLEMENT:\n" + prompt_supplement
     retry_feedback = ""
-    for attempt in range(1, 5):  # Try up to 4 times to get 25 tests
+    minimum_test_count = max(10, int(target_test_count * 0.8))
+    minimum_unique_count = max(8, int(minimum_test_count * 0.8))
+    for attempt in range(1, 5):
         if debug_mode:
             print(f"[test_gen] Generating 25 tests for '{func_name}' (attempt {attempt})...")
         
@@ -1152,8 +1155,8 @@ def _generate_tests_for_function(
                 required_patterns = min(4, len(unique_args))
             
             if (
-                len(test_cases) >= 20
-                and len(unique_args) >= max(18, int(len(test_cases) * 0.8))
+                len(test_cases) >= minimum_test_count
+                and len(unique_args) >= minimum_unique_count
                 and len(diversity_signatures) >= required_patterns
             ):
                 if debug_mode:
@@ -1169,9 +1172,9 @@ def _generate_tests_for_function(
                     f"[test_gen] Insufficient diversity: count={len(test_cases)}, "
                     f"unique={len(unique_args)}, patterns={len(diversity_signatures)}. Retrying..."
                 )
-            if len(test_cases) < 20:
+            if len(test_cases) < minimum_test_count:
                 failure_code = "insufficient_test_count"
-            elif len(unique_args) < max(18, int(len(test_cases) * 0.8)):
+            elif len(unique_args) < minimum_unique_count:
                 failure_code = "insufficient_unique_arguments"
             else:
                 failure_code = "insufficient_input_diversity"
@@ -1189,8 +1192,8 @@ def _generate_tests_for_function(
                 f"The previous response yielded {len(test_cases)} supported tests, "
                 f"{len(unique_args)} unique argument tuples, and {len(diversity_signatures)} "
                 f"input-shape patterns; the validator requires at least {required_patterns} "
-                f"patterns and {max(18, int(len(test_cases) * 0.8))} unique tuples. "
-                "Return valid JSON with at least 20 supported tests and do not repeat the "
+                f"patterns and {minimum_unique_count} unique tuples. "
+                f"Return valid JSON with at least {minimum_test_count} supported tests and do not repeat the "
                 "previous arguments."
             )
         
@@ -1557,9 +1560,10 @@ def _bug_first_sabotage_one_helper(
             llm=llm,
             indirect_mode=indirect_mode,
             debug_mode=debug_mode,
-            prompt_supplement=test_instructions,
+            prompt_supplement=(test_instructions + "\nPIPELINE OVERRIDE: Generate EXACTLY 16 distinct test cases.").strip(),
             prompt_revision=test_revision,
             failure_events=failure_events,
+            target_test_count=16,
         )
         test_cases = test_data.get("test_cases", []) if test_data else []
         if len(test_cases) < 10:
@@ -2941,7 +2945,15 @@ def saboteur_init(state: ArchitectState) -> ArchitectState:
             if debug_mode:
                 print(f"[saboteur_init] Bug in '{func_name}': {num_detecting}/{len(test_cases)} tests detect it")
             
-            # Validate: need at least 6 detecting tests (to have enough for 5 public + at least 1 secret)
+            # Bug-first mode requires exactly enough detection coverage for 5 public and 5 secret tests.
+            if os.getenv("CHALLENGE_PIPELINE", "legacy").strip().lower() == "bug_first":
+                public_tests = data.get("public_tests") or []
+                secret_tests = data.get("secret_tests") or []
+                if len(public_tests) < 5 or len(secret_tests) < 5:
+                    if debug_mode:
+                        print(f"[saboteur_init] Bug-first split incomplete: public={len(public_tests)}, secret={len(secret_tests)}")
+                    continue
+
             if num_detecting < 6:
                 if debug_mode:
                     print(f"[saboteur_init] Only {num_detecting} tests detect this bug, need at least 6, skipping")
@@ -2971,7 +2983,12 @@ def saboteur_init(state: ArchitectState) -> ArchitectState:
                     }
                     all_tests_with_expected.append(test_entry)
             
-            bug_specific_tests[func_name] = all_tests_with_expected
+            if os.getenv("CHALLENGE_PIPELINE", "legacy").strip().lower() == "bug_first":
+                public_tests = data.get("public_tests") or []
+                secret_tests = data.get("secret_tests") or []
+                bug_specific_tests[func_name] = public_tests + secret_tests
+            else:
+                bug_specific_tests[func_name] = all_tests_with_expected
             baseline_pass_candidates.extend((func_name, test) for test in passing_tests)
             successful_funcs.append(func_name)
             
