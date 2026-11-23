@@ -365,6 +365,12 @@ def test_bug_first_variant_flags_fail_closed_and_validates_contract():
     from unittest.mock import patch
     from architect.bug_first_pipeline import get_challenge_pipeline_variant, validate_challenge_contract
 
+    with patch.dict(os.environ, {}, clear=True):
+        assert get_challenge_pipeline_variant() == "bug_first"
+
+    with patch.dict(os.environ, {"CHALLENGE_PIPELINE": "legacy"}, clear=False):
+        assert get_challenge_pipeline_variant() == "legacy"
+
     with patch.dict(os.environ, {"CHALLENGE_PIPELINE": "unknown"}, clear=False):
         assert get_challenge_pipeline_variant() == "legacy"
 

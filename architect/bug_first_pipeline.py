@@ -13,7 +13,7 @@ BUG_FIRST_PIPELINE = "bug_first"
 
 
 def get_challenge_pipeline_variant() -> str:
-    variant = os.getenv(PIPELINE_ENV, LEGACY_PIPELINE).strip().lower()
+    variant = os.getenv(PIPELINE_ENV, BUG_FIRST_PIPELINE).strip().lower()
     return variant if variant in {LEGACY_PIPELINE, BUG_FIRST_PIPELINE} else LEGACY_PIPELINE
 
 
