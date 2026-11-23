@@ -6,6 +6,7 @@ import json
 import os
 import random
 import re
+import signal
 import sys
 import textwrap
 import tokenize
@@ -824,6 +825,12 @@ def _try_exec(full_source: str, func_name: str, test_args_str: str,
                 "__package__": package_name,
                 "__file__": str(source_path),
             }
+    old_alarm_handler = None
+    if hasattr(signal, "SIGALRM"):
+        def _test_timeout_handler(_signum, _frame):
+            raise TimeoutError("Challenge test execution exceeded 3 seconds")
+        old_alarm_handler = signal.signal(signal.SIGALRM, _test_timeout_handler)
+        signal.alarm(3)
     try:
         with without_llm_credentials():
             exec(compile(full_source, file_path or "<exec>", "exec"), namespace)  # runs all imports + defs
@@ -842,6 +849,10 @@ def _try_exec(full_source: str, func_name: str, test_args_str: str,
             error_message = "<exception message unavailable>"
         return False, f"ERROR:{type(e).__name__}: {error_message}"
     finally:
+        if hasattr(signal, "SIGALRM"):
+            signal.alarm(0)
+            if old_alarm_handler is not None:
+                signal.signal(signal.SIGALRM, old_alarm_handler)
         for module_name in reversed(package_modules):
             sys.modules.pop(module_name, None)
         for added_path in added_paths:

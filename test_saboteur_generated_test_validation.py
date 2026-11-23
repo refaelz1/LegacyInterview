@@ -118,6 +118,15 @@ def test_function_execution_survives_exception_with_broken_string_method():
     assert result == "ERROR:BrokenMessageError: <exception message unavailable>"
 
 
+def test_function_execution_times_out_for_infinite_loop():
+    if not hasattr(__import__('signal'), 'SIGALRM'):
+        return
+    source = "def target():\n    while True:\n        pass\n"
+    succeeded, result = _try_exec(source, "target", "()")
+    assert not succeeded
+    assert result.startswith("ERROR:TimeoutError:")
+
+
 def test_function_execution_normalizes_process_specific_object_addresses():
     source = "def target():\n    return object()\n"
 
