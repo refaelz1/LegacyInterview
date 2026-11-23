@@ -1118,7 +1118,7 @@ def _generate_tests_for_function(
     retry_feedback = ""
     minimum_test_count = max(10, int(target_test_count * 0.8))
     minimum_unique_count = max(8, int(minimum_test_count * 0.8))
-    attempt_limit = 2 if target_test_count < 25 else 4
+    attempt_limit = 2
     for attempt in range(1, attempt_limit + 1):
         attempt_progress = min(48, progress_start + (attempt - 1) * 6)
         if progress_callback:

@@ -531,6 +531,29 @@ def test_test_generation_retry_includes_validation_feedback_and_approved_supplem
     assert "10 supported tests" in retry_messages[1].content
 
 
+def test_test_generation_never_retries_more_than_twice():
+    incomplete = [{"args": f"({index},)"} for index in range(10)]
+    response = SimpleNamespace(content=json.dumps({"test_cases": incomplete}))
+    llm = SimpleNamespace(invoke=Mock(return_value=response))
+
+    with patch(
+        "architect.saboteur._test_case_diversity_signature",
+        side_effect=lambda args: f"pattern-{ast.literal_eval(args)[0] % 4}",
+    ):
+        result = _generate_tests_for_function(
+            func_source="def target(value):\n    return value\n",
+            func_name="target",
+            surface_func_name="target",
+            surface_source="",
+            llm=llm,
+            indirect_mode=False,
+            target_test_count=25,
+        )
+
+    assert result is None
+    assert llm.invoke.call_count == 2
+
+
 def test_test_generation_reports_progress_while_generating_and_validating():
     from architect.saboteur import _generate_tests_for_function
 
