@@ -288,7 +288,7 @@ round-share-panel { display: flex; align-items: center; gap: 12px; margin-top: 1
 .output-details pre, .summary-details pre { max-height: 260px; overflow: auto; margin: 10px 0 0; border-radius: 5px; padding: 12px; color: #d2dce4; background: #152334; font: 11px/1.6 'IBM Plex Mono', monospace; white-space: pre-wrap; }
 .diff-content { max-height: 360px; overflow: auto; margin: 12px 0 0; border-radius: 5px; padding: 14px; color: #d2dce4; background: #152334; font: 11px/1.6 'IBM Plex Mono', monospace; white-space: pre-wrap; }
 .brief-panel { padding: 17px 18px; }
-.brief-content { max-height: 245px; overflow: auto; margin-top: 14px; border-top: 1px solid #edf0f2; padding-top: 10px; color: #5e6d79; font-size: 12px; line-height: 1.65; }
+.brief-content { min-height: 120px; max-height: 360px; overflow: auto; margin-top: 14px; border-top: 1px solid #edf0f2; padding-top: 10px; color: #5e6d79; font-size: 12px; line-height: 1.65; }
 .brief-content h3 { margin: 9px 0 4px; color: #304558; font-size: 13px; }
 .brief-content p { margin: 5px 0; }
 .brief-bullet { padding-left: 11px; }

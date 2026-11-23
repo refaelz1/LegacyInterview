@@ -151,6 +151,10 @@ function App() {
   const chatMessageCount = challenge?.chat_messages_used ?? 0;
   const chatMessageLimit = challenge?.chat_messages_per_student ?? 5;
   const chatLimitReached = chatMessageCount >= chatMessageLimit && !challenge?.confirmation_pending;
+  const joinedRoundIds = useMemo(
+    () => new Set((studentHistory?.attempts ?? []).map((attempt) => attempt.round_id).filter((roundId): roundId is string => Boolean(roundId))),
+    [studentHistory],
+  );
 
   useEffect(() => {
     let mounted = true;
@@ -903,7 +907,11 @@ function App() {
                 <div className="history-entry-heading"><div><strong>{challenge.repo_url?.split("/").slice(-1)[0] || "Challenge"}</strong><span>{challenge.target_file || "Target unavailable"}</span></div><span className="history-status">Open</span></div>
                 <small>{challenge.timer_minutes > 0 ? `${challenge.timer_minutes} min time limit` : "No time limit"} · {challenge.participant_count} participants · {challenge.submission_count} final submissions</small>
                 <div className="history-submission"><span>Average score</span><strong>{challenge.average_score == null ? "No scores yet" : `${challenge.average_score}/100`}</strong></div>
-                <button className="button button-secondary" onClick={() => void handleJoinRound(challenge.round_id)} disabled={busy}><LogIn size={15} />Join challenge</button>
+                {joinedRoundIds.has(challenge.round_id) ? (
+                  <button className="button button-secondary" type="button" disabled><Check size={15} />Already joined</button>
+                ) : (
+                  <button className="button button-secondary" onClick={() => void handleJoinRound(challenge.round_id)} disabled={busy}><LogIn size={15} />Join challenge</button>
+                )}
               </article>
             ))}
           </div>
@@ -1151,7 +1159,7 @@ function App() {
             </section>
           )}
           <form className="setup-panel" onSubmit={handleStartChallenge}>
-            <div className="round-join-row"><label>Join a shared class challenge<input value={roundCode} onChange={(event) => setRoundCode(event.target.value)} placeholder="Paste round code" /></label><button type="button" className="button button-secondary" onClick={() => void handleJoinRound()} disabled={busy || !roundCode.trim()}>{busy ? <LoaderCircle className="spin" size={16} /> : <LogIn size={16} />}Join round</button></div>
+            <div className="round-join-row"><label>Join a shared class challenge<input value={roundCode} onChange={(event) => setRoundCode(event.target.value)} placeholder="Paste round code" /></label>{joinedRoundIds.has(roundCode.trim()) ? <button type="button" className="button button-secondary" disabled><Check size={16} />Already joined</button> : <button type="button" className="button button-secondary" onClick={() => void handleJoinRound()} disabled={busy || !roundCode.trim()}>{busy ? <LoaderCircle className="spin" size={16} /> : <LogIn size={16} />}Join round</button>}</div>
             {!hasModelAccess && <p className="muted-copy" role="status">Without a model key, you can join existing challenges, run tests, and submit. Challenge creation, AI chat/hints, and AI review are disabled.</p>}
             {hasModelAccess && <>
             <div className="round-divider">{config.course_mode ? "CREATE A PERSONAL CHALLENGE" : "OR CREATE A NEW CHALLENGE"}</div>
@@ -1200,7 +1208,7 @@ function App() {
           </section>
 
           <aside className="side-column">
-            <section className="brief-panel"><div className="panel-heading"><div><p className="eyebrow">CHALLENGE BRIEF</p><h2>Mission notes</h2></div><CircleHelp size={17} /></div><div className="brief-content">{challenge.readme.split("\n").slice(0, 25).map((line, index) => line.startsWith("#") ? <h3 key={index}>{line.replace(/^#+\s*/, "")}</h3> : line.startsWith("-") ? <p className="brief-bullet" key={index}>{line.replace(/^-\s*/, "")}</p> : line ? <p key={index}>{line}</p> : null)}</div><details className="summary-details"><summary>Generation summary</summary><pre>{challenge.challenge_summary || "No summary available."}</pre></details></section>
+            <section className="brief-panel"><div className="panel-heading"><div><p className="eyebrow">CHALLENGE BRIEF</p><h2>Mission notes</h2></div><CircleHelp size={17} /></div><div className="brief-content">{(challenge.readme.trim() || challenge.challenge_summary || `# Fix ${challenge.target_file}\nFind and fix the hidden bug without changing unrelated code.`).split("\n").map((line, index) => line.startsWith("#") ? <h3 key={index}>{line.replace(/^#+\s*/, "")}</h3> : line.startsWith("-") ? <p className="brief-bullet" key={index}>{line.replace(/^-\s*/, "")}</p> : line ? <p key={index}>{line}</p> : null)}</div><details className="summary-details"><summary>Generation summary</summary><pre>{challenge.challenge_summary || "No summary available."}</pre></details></section>
           </aside>
         </main>
       )}
