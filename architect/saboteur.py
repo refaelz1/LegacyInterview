@@ -37,9 +37,9 @@ _MAX_DEPTH_LEVEL = {1: 4, 2: 4, 3: 4}
 _TEST_GENERATION_SYSTEM_PROMPT = """
 You are an expert test creator for Python functions.
 
-Your job: Generate EXACTLY 25 diverse test cases for a given function.
+Your job: Generate EXACTLY {target_test_count} diverse test cases for a given function.
 
-*** MANDATORY: You MUST return EXACTLY 25 test cases. NOT 10, NOT 15, EXACTLY 25! ***
+*** MANDATORY: You MUST return EXACTLY {target_test_count} test cases. ***
 
 CRITICAL: DO NOT create tests for functions that return generators or iterators!
 - If the function uses 'yield' keyword - REJECT IT (return empty test list)
@@ -68,16 +68,16 @@ BAD examples (NEVER DO THIS):
 - "(range(10),)"  ❌ NO range! Use "([0,1,2,3,4,5,6,7,8,9],)" instead
 - "(iter([1,2,3]),)"  ❌ NO iter()! Use "([1,2,3],)" directly
 
-Return ONLY valid JSON (no markdown) with EXACTLY 25 test cases:
+Return ONLY valid JSON (no markdown) with EXACTLY {target_test_count} test cases:
 {
   "test_cases": [
     {"args": "(5,)"},
     {"args": "([1,2,3], 2)"},
-    ... (continue until you have EXACTLY 25 tests)
+    ... (continue until you have EXACTLY {target_test_count} tests)
   ]
 }
 
-*** REMINDER: The test_cases array MUST contain EXACTLY 25 items! ***
+*** REMINDER: The test_cases array MUST contain EXACTLY {target_test_count} items! ***
 
 CRITICAL: The "args" value must be a STRING, not actual Python syntax!
 Use double quotes around the tuple literal string.
@@ -96,7 +96,7 @@ PROJECT-SPECIFIC TEST DESIGN RULES:
 - Prefer inputs that make multi-step behavioral mistakes visible rather than cosmetic differences.
 
 DIVERSITY REQUIREMENTS:
-- All 25 test cases must be DISTINCT. Do not repeat the same args.
+- All {target_test_count} test cases must be DISTINCT. Do not repeat the same args.
 - Avoid near-duplicate tests that only change one number while keeping the same overall shape.
 - Vary both the VALUES and the STRUCTURE of inputs whenever the function allows it.
 - Cover multiple input families, not one repeated pattern.
@@ -1083,6 +1083,8 @@ def _generate_tests_for_function(
     prompt_revision: int | None = None,
     failure_events: list[dict[str, Any]] | None = None,
     target_test_count: int = 25,
+    progress_callback=None,
+    progress_start: int = 30,
 ) -> dict | None:
     """
     Generate 25 test cases for a function WITHOUT injecting any bugs.
@@ -1103,15 +1105,21 @@ def _generate_tests_for_function(
             f"FUNCTION TO TEST:\n```python\n{func_source}\n```"
         )
     
-    system_prompt = _TEST_GENERATION_SYSTEM_PROMPT
+    system_prompt = _TEST_GENERATION_SYSTEM_PROMPT.replace(
+        "{target_test_count}", str(target_test_count)
+    )
     if prompt_supplement:
         system_prompt += "\n\nAPPROVED VERSIONED SUPPLEMENT:\n" + prompt_supplement
     retry_feedback = ""
     minimum_test_count = max(10, int(target_test_count * 0.8))
     minimum_unique_count = max(8, int(minimum_test_count * 0.8))
-    for attempt in range(1, 5):
+    attempt_limit = 2 if target_test_count < 25 else 4
+    for attempt in range(1, attempt_limit + 1):
+        attempt_progress = min(48, progress_start + (attempt - 1) * 6)
+        if progress_callback:
+            progress_callback(attempt_progress, f"Generating test candidates (attempt {attempt}/{attempt_limit})")
         if debug_mode:
-            print(f"[test_gen] Generating 25 tests for '{func_name}' (attempt {attempt})...")
+            print(f"[test_gen] Generating {target_test_count} tests for '{func_name}' (attempt {attempt}/{attempt_limit})...")
         
         try:
             response = llm.invoke([
@@ -1121,6 +1129,8 @@ def _generate_tests_for_function(
                     if retry_feedback else user_content
                 )),
             ])
+            if progress_callback:
+                progress_callback(min(49, attempt_progress + 2), f"Checking test response (attempt {attempt}/{attempt_limit})")
             
             if debug_mode:
                 print(f"[test_gen] Raw GPT response preview: {response.content[:200]}...")
@@ -1165,6 +1175,8 @@ def _generate_tests_for_function(
                         f"with {len(unique_args)} unique args and "
                         f"{len(diversity_signatures)} diversity patterns"
                     )
+                if progress_callback:
+                    progress_callback(50, f"Accepted {len(test_cases)} candidate tests")
                 return data
             
             if debug_mode:
@@ -1505,6 +1517,7 @@ def _bug_first_sabotage_one_helper(
     debug_mode: bool = False,
     prompt_supplements: dict[str, dict[str, Any]] | None = None,
     failure_events: list[dict[str, Any]] | None = None,
+    progress_callback=None,
 ) -> tuple[str, dict] | tuple[None, None]:
     """Bug-first variant: propose one bug, then generate 12-16 cases and require 5/5 public/secret detection."""
     func_source, start_line, end_line = _extract_function_source(current_source, bug_func_name)
@@ -1518,6 +1531,8 @@ def _bug_first_sabotage_one_helper(
 
     attempted_bugs: list[str] = []
     for bug_attempt in range(1, 4):
+        if progress_callback:
+            progress_callback(32 + (bug_attempt - 1) * 2, f"Proposing bug candidate (attempt {bug_attempt}/3)")
         buggy_func_dict = _inject_bug_into_function(
             func_source=func_source,
             func_name=bug_func_name,
@@ -1564,6 +1579,8 @@ def _bug_first_sabotage_one_helper(
             prompt_revision=test_revision,
             failure_events=failure_events,
             target_test_count=16,
+            progress_callback=progress_callback,
+            progress_start=38,
         )
         test_cases = test_data.get("test_cases", []) if test_data else []
         if len(test_cases) < 10:
@@ -1627,6 +1644,7 @@ def _sabotage_one_helper(
     debug_mode: bool = False,
     prompt_supplements: dict[str, dict[str, Any]] | None = None,
     failure_events: list[dict[str, Any]] | None = None,
+    progress_callback=None,
 ) -> tuple[str, dict] | tuple[None, None]:
     """
     TWO-PHASE APPROACH:
@@ -1652,6 +1670,7 @@ def _sabotage_one_helper(
             debug_mode=debug_mode,
             prompt_supplements=prompt_supplements,
             failure_events=failure_events,
+            progress_callback=progress_callback,
         )
 
     func_source, start_line, end_line = _extract_function_source(current_source, bug_func_name)
@@ -1680,6 +1699,8 @@ def _sabotage_one_helper(
         prompt_supplement=test_instructions,
         prompt_revision=test_revision,
         failure_events=failure_events,
+        progress_callback=progress_callback,
+        progress_start=30,
     )
     
     if test_data is None:
@@ -2802,6 +2823,7 @@ def saboteur_init(state: ArchitectState) -> ArchitectState:
     n_bugs = max(1, state.get("num_bugs") or 1)
     prompt_supplements = state.get("prompt_supplements") or {}
     failure_events = state.get("generation_failures") or []
+    progress_callback = state.get("generation_progress_callback")
     state["generation_failures"] = failure_events
     selection_instructions, selection_revision = _prompt_rule(state, "function_selection")
 
@@ -2815,7 +2837,7 @@ def saboteur_init(state: ArchitectState) -> ArchitectState:
         print(f"[saboteur_init] Trying {len(candidate_files)} candidate files in random order")
     
     # Initialize data structures for collecting bugs across all files
-    llm = get_llm(temperature=0.3, request_timeout=60)
+    llm = get_llm(temperature=0.3, request_timeout=35)
     all_bugs_data = []
     bug_specific_tests = {}  # {func_name: [test cases that detect this bug]}
     baseline_pass_candidates: list[tuple[str, dict[str, Any]]] = []
@@ -2852,6 +2874,8 @@ def saboteur_init(state: ArchitectState) -> ArchitectState:
         
         # Pick candidate functions (we may not succeed with all)
         target_candidates = max(remaining_bugs * 6, 8)
+        if progress_callback:
+            progress_callback(29, "Selecting candidate functions")
         candidate_funcs = _pick_simple_functions(
             source,
             target_candidates,
@@ -2904,6 +2928,7 @@ def saboteur_init(state: ArchitectState) -> ArchitectState:
                 debug_mode=debug_mode,
                 prompt_supplements=prompt_supplements,
                 failure_events=failure_events,
+                progress_callback=progress_callback,
             )
             
             if new_source is None:

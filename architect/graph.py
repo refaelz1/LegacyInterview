@@ -45,7 +45,6 @@ def _tracked_node(node_name: str, node: Callable, progress_callback: Callable | 
 
         def heartbeat() -> None:
             substeps = {
-                "sabotage_init": ((32, "Selecting target function"), (38, "Generating bug candidates"), (44, "Running test cases"), (50, "Validating the generated bug")),
                 "inflate_hierarchy": ((58, "Mapping call paths"), (61, "Adding helper functions"), (64, "Checking call-chain integrity")),
                 "verify_sabotage": ((86, "Running public tests"), (89, "Running secret tests")),
             }.get(node_name, ())

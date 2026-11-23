@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from typing import TypedDict
 
 
@@ -41,3 +42,4 @@ class ArchitectState(TypedDict):
     generation_id: str
     prompt_supplements: dict
     generation_failures: list
+    generation_progress_callback: Callable[[int, str], None] | None

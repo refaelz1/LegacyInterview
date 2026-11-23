@@ -509,6 +509,38 @@ def test_test_generation_retry_includes_validation_feedback_and_approved_supplem
     assert "10 supported tests" in retry_messages[1].content
 
 
+def test_test_generation_reports_progress_while_generating_and_validating():
+    from architect.saboteur import _generate_tests_for_function
+
+    cases = [{"args": f"({index},)"} for index in range(16)]
+    llm = SimpleNamespace(invoke=Mock(return_value=SimpleNamespace(content=json.dumps({"test_cases": cases}))))
+    progress = Mock()
+    with patch(
+        "architect.saboteur._test_case_diversity_signature",
+        side_effect=lambda args: f"pattern-{ast.literal_eval(args)[0] % 4}",
+    ):
+        result = _generate_tests_for_function(
+            func_source="def target(value):\n    return value\n",
+            func_name="target",
+            surface_func_name="target",
+            surface_source="",
+            llm=llm,
+            indirect_mode=False,
+            target_test_count=16,
+            progress_callback=progress,
+            progress_start=38,
+        )
+
+    assert result is not None
+    messages = [call.args[1] for call in progress.call_args_list]
+    system_prompt = llm.invoke.call_args.args[0][0].content
+    assert "EXACTLY 16 test cases" in system_prompt
+    assert "EXACTLY 25" not in system_prompt
+    assert messages[0] == "Generating test candidates (attempt 1/2)"
+    assert "Checking test response" in messages[1]
+    assert messages[-1] == "Accepted 16 candidate tests"
+
+
 def test_bug_detection_requires_at_least_half_of_valid_tests():
     assert _meets_bug_detection_threshold(6, 3)
     assert not _meets_bug_detection_threshold(6, 2)

@@ -373,6 +373,7 @@ def create_challenge(
         "bug_func_source": "",
         "call_chain": {},
         "generation_id": generation_id or str(uuid4()),
+        "generation_progress_callback": progress_callback,
         "prompt_supplements": load_generation_prompt_supplements(),
         "generation_failures": [],
     }
