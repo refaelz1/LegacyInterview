@@ -90,6 +90,9 @@ class BackendApiTests(unittest.TestCase):
 
     def test_health_and_unauthenticated_session(self):
         self.assertEqual(self.client.get("/health").status_code, 200)
+        favicon = self.client.get("/favicon.svg")
+        self.assertEqual(favicon.status_code, 200)
+        self.assertIn("image/svg+xml", favicon.headers.get("content-type", ""))
         self.assertEqual(self.client.get("/api/session").json(), {"authenticated": False})
         self.assertEqual(self.client.get("/api/challenge").status_code, 401)
 

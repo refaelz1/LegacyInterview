@@ -2715,6 +2715,13 @@ if _FRONTEND_DIST.is_dir():
     def spa_fallback(path: str) -> Response:
         if path.startswith(("api/", "auth/")):
             raise HTTPException(status_code=404, detail="Not found")
+        static_path = (_FRONTEND_DIST / path).resolve()
+        try:
+            static_path.relative_to(_FRONTEND_DIST.resolve())
+        except ValueError:
+            raise HTTPException(status_code=404, detail="Not found")
+        if static_path.is_file():
+            return FileResponse(static_path)
         return FileResponse(_FRONTEND_DIST / "index.html")
 else:
     @app.get("/", include_in_schema=False)
