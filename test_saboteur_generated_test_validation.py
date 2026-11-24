@@ -471,7 +471,7 @@ def test_test_argument_parser_wraps_scalar_literals_as_one_argument():
     assert _format_test_args("(1, 2)") == "(1, 2)"
 
 
-def test_ordinal_expected_values_are_canonicalized():
+def test_malformed_ordinal_expected_values_are_rejected():
     from architect.saboteur import _canonical_ordinal_expected
 
     assert _canonical_ordinal_expected("1nd", "(1,)" ) == "1st"
@@ -480,6 +480,11 @@ def test_ordinal_expected_values_are_canonicalized():
     assert _canonical_ordinal_expected("21nd", "(21,)" ) == "21st"
     assert _canonical_ordinal_expected("22rd", "(22,)" ) == "22nd"
     assert _canonical_ordinal_expected("wrong", "(1,)" ) == "wrong"
+
+    from architect.saboteur import _has_malformed_ordinal_expected
+    assert _has_malformed_ordinal_expected("1nd", "(1,)")
+    assert _has_malformed_ordinal_expected("22rd", "(22,)")
+    assert not _has_malformed_ordinal_expected("21st", "(21,)")
 
 
 def test_test_generation_only_keeps_supported_literal_args():

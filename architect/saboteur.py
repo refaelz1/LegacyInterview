@@ -880,6 +880,25 @@ def _stable_result_repr(value) -> str:
     return _RUNTIME_ADDRESS_RE.sub("0x<address>", repr(value))
 
 
+def _has_malformed_ordinal_expected(value: Any, args_text: str) -> bool:
+    if not isinstance(value, str):
+        return False
+    try:
+        args = ast.literal_eval(args_text)
+        if not isinstance(args, tuple):
+            args = (args,)
+    except (ValueError, SyntaxError, TypeError):
+        return False
+    if len(args) != 1 or not isinstance(args[0], int) or isinstance(args[0], bool):
+        return False
+    match = re.fullmatch(r"(-?\d+)(st|nd|rd|th)", value)
+    if not match:
+        return False
+    number = int(match.group(1))
+    canonical = _canonical_ordinal_expected(value, args_text)
+    return canonical != value
+
+
 def _canonical_ordinal_expected(value: Any, args_text: str) -> Any:
     if not isinstance(value, str):
         return value
