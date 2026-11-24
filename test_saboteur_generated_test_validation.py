@@ -471,6 +471,17 @@ def test_test_argument_parser_wraps_scalar_literals_as_one_argument():
     assert _format_test_args("(1, 2)") == "(1, 2)"
 
 
+def test_ordinal_expected_values_are_canonicalized():
+    from architect.saboteur import _canonical_ordinal_expected
+
+    assert _canonical_ordinal_expected("1nd", "(1,)" ) == "1st"
+    assert _canonical_ordinal_expected("2rd", "(2,)" ) == "2nd"
+    assert _canonical_ordinal_expected("3th", "(3,)" ) == "3rd"
+    assert _canonical_ordinal_expected("21nd", "(21,)" ) == "21st"
+    assert _canonical_ordinal_expected("22rd", "(22,)" ) == "22nd"
+    assert _canonical_ordinal_expected("wrong", "(1,)" ) == "wrong"
+
+
 def test_test_generation_only_keeps_supported_literal_args():
     assert _is_supported_test_args("([1, 2], {'key': True})")
     assert not _is_supported_test_args("__import__('os').system('whoami')")

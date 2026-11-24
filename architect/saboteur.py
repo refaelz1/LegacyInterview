@@ -880,6 +880,37 @@ def _stable_result_repr(value) -> str:
     return _RUNTIME_ADDRESS_RE.sub("0x<address>", repr(value))
 
 
+def _canonical_ordinal_expected(value: Any, args_text: str) -> Any:
+    if not isinstance(value, str):
+        return value
+    try:
+        args = ast.literal_eval(args_text)
+        if not isinstance(args, tuple):
+            args = (args,)
+    except (ValueError, SyntaxError, TypeError):
+        return value
+    if len(args) != 1 or not isinstance(args[0], int) or isinstance(args[0], bool):
+        return value
+    match = re.fullmatch(r"(-?\d+)(st|nd|rd|th)", value)
+    if not match:
+        return value
+    number = int(match.group(1))
+    magnitude = abs(number)
+    if magnitude % 100 in (11, 12, 13):
+        suffix = "th"
+    elif magnitude % 10 == 1:
+        suffix = "st"
+    elif magnitude % 10 == 2:
+        suffix = "nd"
+    elif magnitude % 10 == 3:
+        suffix = "rd"
+    else:
+        suffix = "th"
+    if str(number) != match.group(1):
+        return value
+    return f"{number}{suffix}"
+
+
 def _has_revealing_comment(original_func: str, sabotaged_func: str) -> bool:
     """Reject revealing comments and any new inline comment attached to changed code."""
     original_lines = original_func.splitlines()
@@ -1608,6 +1639,7 @@ def _bug_first_sabotage_one_helper(
                 continue
             original_ok, original_value = original
             buggy_ok, buggy_value = buggy
+            original_value = _canonical_ordinal_expected(original_value, args_text)
             if not original_ok or not buggy_ok:
                 continue
             valid_cases.append({**test, "expected": original_value, "expected_is_repr": True})
