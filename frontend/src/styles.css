@@ -257,6 +257,8 @@ round-share-panel { display: flex; align-items: center; gap: 12px; margin-top: 1
 .simple-test-row { min-height: 44px; border-top: 1px solid var(--line); }
 .simple-test-row > code { min-width: 0; overflow-wrap: anywhere; color: #304558; font-size: 11px; }
 .simple-test-status { display: flex; align-items: center; gap: 7px; }
+.test-function-link { min-width: 0; border: 0; background: transparent; padding: 8px 10px; color: var(--accent); font: 600 11px 'IBM Plex Mono', monospace; text-align: left; cursor: pointer; }
+.test-function-link:hover { color: #064f52; text-decoration: underline; }
 .public-test-row { border: 1px solid var(--line); border-radius: 6px; padding: 10px 12px; }
 .public-test-status { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
 .public-test-status code { margin-left: auto; }

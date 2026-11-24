@@ -70,7 +70,7 @@ export type TestResult = {
   score: number;
   output: string;
   all_passed: boolean;
-  per_test?: Array<{ num: number; status: string; function_name?: string; args?: string; expected?: string; actual?: unknown }>;
+  per_test?: Array<{ num: number; status: string; function_name?: string; args?: string; expected?: string; actual?: unknown; actual_raw?: unknown }>;
   storage_warning?: string;
 };
 
