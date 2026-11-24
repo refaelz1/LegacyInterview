@@ -94,7 +94,7 @@ beforeEach(() => {
   mocks.updateRoundSettings.mockResolvedValue({ round_id: "round-prepared", timer_minutes: 0, chat_messages_per_student: 5, visibility: "private", status: "prepared" });
   mocks.publicTests.mockResolvedValue({ file_path: "src/demo.py", functions: ["normalize"], total: 1, source: "# Test 1: normalize(*('value',))\n# Expected: 'value'" });
   mocks.publicChallengeRounds.mockResolvedValue({ rounds: [] });
-  mocks.runTests.mockResolvedValue({ passed: 1, total: 2, score: 40, output: "Test 1: PASS", all_passed: false, per_test: [{ num: 1, status: "PASS" }, { num: 2, status: "FAIL" }] });
+  mocks.runTests.mockResolvedValue({ passed: 1, total: 2, score: 40, output: "Test 1: PASS", all_passed: false, per_test: [{ num: 1, status: "PASS", actual_raw: "1st", actual: "str len=3 diff@0: '1st'" }, { num: 2, status: "FAIL", actual_raw: "2nd", actual: "str len=3 diff@0: '2nd'" }] });
   mocks.diff.mockResolvedValue({ diff: "-value = 0\n+value = 2", has_changes: true });
   mocks.hint.mockResolvedValue({ response: "Check the return branch.", gave_hint: true, hints_used: 1, penalty: 2, chat_history: [] });
   mocks.diagnosis.mockResolvedValue({ file_path: "src/demo.py", functions: ["normalize"], bug_description: "The function returns the input unchanged.", diff: "-    return value\n+    return value.strip()" });
@@ -411,6 +411,7 @@ describe("React challenge experience", () => {
     expect(screen.getByText("Input")).toBeTruthy();
     expect(screen.getByText("Expected")).toBeTruthy();
     expect(screen.getByText("Actual")).toBeTruthy();
+    expect(screen.queryByText(/str len=/i)).toBeNull();
     expect(screen.getByText(/Secret tests are not shown/)).toBeTruthy();
   });
 
@@ -427,6 +428,7 @@ describe("React challenge experience", () => {
     expect(mocks.editor.trigger).toHaveBeenCalledWith("toolbar", "redo", null);
     await user.click(screen.getByRole("button", { name: /^public tests$/i }));
     expect(await screen.findByText("Test 2")).toBeTruthy();
+    expect(screen.queryByText(/str len=/i)).toBeNull();
     expect(mocks.runTests).toHaveBeenCalledWith("src/demo.py", challenge.code);
     await user.click(screen.getByRole("button", { name: /view changes/i }));
     expect(await screen.findByText(/\+value = 2/)).toBeTruthy();
