@@ -300,6 +300,55 @@ def test_saboteur_selects_two_baseline_passing_guards_without_losing_detection_c
     assert len(detecting) == 6
 
 
+@pytest.mark.parametrize("pipeline", ["legacy", "bug_first"])
+@pytest.mark.parametrize("second_change, accepted", [("return helper(value) + 2", True), ("return value", False)])
+def test_saboteur_uses_clean_baseline_for_dependent_bugs(tmp_path, pipeline, second_change, accepted):
+    source = "def helper(value):\n    return value\n\ndef target(value):\n    return helper(value)\n"
+    source_path = tmp_path / "sample.py"
+    source_path.write_text(source, encoding="utf-8")
+    cases = [{"args": f"({value},)"} for value in range(10)]
+
+    def fake_sabotage(**kwargs):
+        current_source = kwargs["current_source"]
+        name = kwargs["bug_func_name"]
+        original_function, _, _ = _extract_function_source(current_source, name)
+        if name == "helper":
+            new_source = current_source.replace("    return value\n", "    return value + 1\n", 1)
+        else:
+            new_source = current_source.replace("return helper(value)", second_change)
+        buggy_function, _, _ = _extract_function_source(new_source, name)
+        return new_source, {
+            "test_cases": cases,
+            "public_tests": cases[:5],
+            "secret_tests": cases[5:],
+            "bug_description": "Changed result.",
+            "_debug_func_name": name,
+            "_debug_func_source": original_function,
+            "_debug_sabot_func": buggy_function,
+        }
+
+    state = {
+        "candidate_files": [str(source_path)],
+        "target_file": str(source_path),
+        "num_bugs": 2,
+        "nesting_level": 1,
+        "refactoring_enabled": False,
+        "debug_mode": False,
+    }
+    with patch.dict("os.environ", {"CHALLENGE_PIPELINE": pipeline}), patch(
+        "architect.saboteur.get_llm", return_value=object()
+    ), patch("architect.saboteur._pick_simple_functions", return_value=["helper", "target"]), patch(
+        "architect.saboteur._sabotage_one_helper", side_effect=fake_sabotage
+    ):
+        if not accepted:
+            with pytest.raises(RuntimeError, match="Failed to inject 2 bugs"):
+                saboteur_init(state)
+            return
+        result = saboteur_init(state)
+
+    assert [test["expected"] for test in result["bug_specific_tests"]["target"]] == [str(value) for value in range(10)]
+
+
 def test_saboteur_does_not_mix_functions_from_different_candidate_files(tmp_path):
     import ast
 

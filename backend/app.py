@@ -476,6 +476,11 @@ def _focused_expected_diff(workspace: ChallengeWorkspace, submitted_code: str) -
     fixed_code = expected_fixed_code(workspace)
     if fixed_code is None:
         return ""
+    try:
+        if ast.dump(ast.parse(submitted_code)) == ast.dump(ast.parse(fixed_code)):
+            return ""
+    except SyntaxError:
+        pass
     return "".join(difflib.unified_diff(
         submitted_code.splitlines(keepends=True),
         fixed_code.splitlines(keepends=True),

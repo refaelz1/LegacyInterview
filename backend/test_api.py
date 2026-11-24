@@ -2169,6 +2169,20 @@ class BackendApiTests(unittest.TestCase):
         self.assertIn("+def result(): return 42", response.json()["diff"])
         self.assertEqual(saved_code, buggy_code)
 
+    def test_expected_diff_ignores_cosmetic_changes_but_shows_logic_changes(self):
+        workspace = MagicMock()
+        workspace.target_file = "inflection/__init__.py"
+        expected = "def ordinal(number):\n    return {1: 'st', 2: 'nd'}.get(number % 10, 'th')\n\n\n"
+        cosmetic = "def ordinal(number):\n    return {1: 'st', 2: 'nd'}.get((number) % 10, 'th')\n"
+        incorrect = "def ordinal(number):\n    return {1: 'st', 2: 'nd'}.get(number % 100, 'th')\n"
+
+        with patch.object(api, "expected_fixed_code", return_value=expected):
+            self.assertEqual(api._focused_expected_diff(workspace, cosmetic), "")
+            diff = api._focused_expected_diff(workspace, incorrect)
+
+        self.assertIn("number % 100", diff)
+        self.assertIn("number % 10", diff)
+
     def test_local_diagnosis_restores_reordered_blocks_in_refactored_challenge(self):
         with tempfile.TemporaryDirectory() as root, patch.object(repo_cloner, "WORKSPACES_DIR", root), patch.dict(
             os.environ, {"COURSE_INSTRUCTOR_IDENTITIES": "development:test-user"}, clear=True

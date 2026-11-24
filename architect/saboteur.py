@@ -3007,19 +3007,24 @@ def saboteur_init(state: ArchitectState) -> ArchitectState:
                 # Run on BEFORE and AFTER
                 before_ok, before_result = _try_exec(source_before_bug, func_name, args, current_file)
                 after_ok, after_result = _try_exec(new_source, func_name, args, current_file)
+                original_ok, original_result = _try_exec(source, func_name, args, current_file)
+                if not original_ok:
+                    continue
                 
                 # Test detects bug if results differ
-                if before_ok != after_ok or (before_ok and after_ok and before_result != after_result):
+                if (before_ok != after_ok or (before_ok and after_ok and before_result != after_result)) and (
+                    not after_ok or original_result != after_result
+                ):
                     detecting_tests.append({
                         "args": args,
-                        "expected": before_result,
+                        "expected": original_result,
                         "expected_is_repr": True,
                         "detects_bug": True,
                     })
-                elif before_ok and after_ok:
+                elif before_ok and after_ok and before_result == after_result == original_result:
                     passing_tests.append({
                         "args": args,
-                        "expected": after_result,
+                        "expected": original_result,
                         "expected_is_repr": True,
                         "detects_bug": False,
                     })
@@ -3043,48 +3048,22 @@ def saboteur_init(state: ArchitectState) -> ArchitectState:
                     print(f"[saboteur_init] Only {num_detecting} tests detect this bug, need at least 6, skipping")
                 continue
             
-            # Bug is good! Save ONLY DETECTING test cases (tests that fail with the bug)
-            current_source = new_source
-            
-            # Add function_name to bug data
-            data["function_name"] = func_name
-            data["num_detecting_tests"] = num_detecting  # Store count of detecting tests
-            all_bugs_data.append(data)
-            
             # Keep detecting tests; stable baseline guards are selected after all bugs are injected.
-            all_tests_with_expected = []
-            for tc in detecting_tests:
-                args = tc.get("args", "()")
-                
-                # Get expected result from original (non-buggy) code
-                before_ok, before_result = _try_exec(source_before_bug, func_name, args, current_file)
-                if before_ok:
-                    test_entry = {
-                        "args": args,
-                        "expected": before_result,
-                        "expected_is_repr": True,
-                        "detects_bug": True  # All saved tests detect the bug
-                    }
-                    all_tests_with_expected.append(test_entry)
+            all_tests_with_expected = detecting_tests
             
             if os.getenv("CHALLENGE_PIPELINE", "legacy").strip().lower() == "bug_first":
-                revalidated_detecting = []
-                for tc in detecting_tests:
-                    args = tc.get("args", "()")
-                    before_ok, before_result = _try_exec(source_before_bug, func_name, args, current_file)
-                    if before_ok:
-                        revalidated_detecting.append({
-                            "args": args,
-                            "expected": before_result,
-                            "expected_is_repr": True,
-                        })
-                public_tests = revalidated_detecting[:5]
-                secret_tests = revalidated_detecting[5:10]
+                public_tests = detecting_tests[:5]
+                secret_tests = detecting_tests[5:10]
                 if len(public_tests) < 5 or len(secret_tests) < 5:
                     continue
                 bug_specific_tests[func_name] = public_tests + secret_tests
             else:
                 bug_specific_tests[func_name] = all_tests_with_expected
+
+            current_source = new_source
+            data["function_name"] = func_name
+            data["num_detecting_tests"] = num_detecting
+            all_bugs_data.append(data)
             baseline_pass_candidates.extend((func_name, test) for test in passing_tests)
             successful_funcs.append(func_name)
             
