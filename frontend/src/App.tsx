@@ -390,16 +390,7 @@ function App() {
         const nextIdentity = nextSession.authenticated ? nextSession.identity ?? null : null;
         setIdentity(nextIdentity);
         setContinueWithoutModelKey(readKeylessAccessChoice(nextIdentity));
-        if (nextConfig.course_mode && nextSession.authenticated) void handleLoadCourseAccess();
-        if (nextSession.authenticated && nextSession.role === "instructor" && !nextSession.workspace_id) {
-          void handleLoadInstructorDashboard();
-        }
-        if (nextSession.authenticated) {
-          void handleLoadPublicChallenges();
-        }
-        if (nextSession.authenticated && !nextSession.workspace_id) {
-          void loadStudentHistorySummary();
-        }
+        preloadSessionLists(nextSession, nextConfig);
         if (nextSession.submission_locked && nextSession.last_submission_result) {
           setSubmission(nextSession.last_submission_result);
           setReflectionSaved(Boolean(nextSession.reflection_saved));
@@ -581,7 +572,7 @@ function App() {
       setSession(nextSession);
       setIdentity(nextSession.identity ?? null);
       setPage("setup");
-      if (nextSession.role === "instructor") void handleLoadInstructorDashboard();
+      if (config) preloadSessionLists(nextSession, config);
       setApiKey("");
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Sign-in failed");
@@ -1074,7 +1065,6 @@ function App() {
 
   async function handleLoadHistory() {
     setTopbarSurface((current) => current === "history" ? null : "history");
-    await loadStudentHistorySummary();
   }
 
   function toggleTopbarSurface(surface: "public" | "history" | "requests" | "rounds") {
@@ -1135,6 +1125,17 @@ function App() {
     } finally {
       setCourseAccessLoading(false);
     }
+  }
+
+  function preloadSessionLists(
+    nextSession: SessionInfo,
+    nextConfig: Awaited<ReturnType<typeof api.config>>,
+  ) {
+    if (!nextSession.authenticated) return;
+    void loadStudentHistorySummary();
+    void handleLoadPublicChallenges();
+    if (nextSession.role === "instructor") void handleLoadInstructorDashboard();
+    if (nextConfig.course_mode || nextSession.is_course_admin) void handleLoadCourseAccess();
   }
 
   async function handleRequestInstructorAccess() {
@@ -1220,7 +1221,12 @@ function App() {
       <section className="history-panel" aria-label="Public challenges">
         <div className="panel-heading">
           <div><p className="eyebrow">PUBLIC CHALLENGE CATALOG</p><h2>Open challenges</h2></div>
-          <button className="icon-button" onClick={() => setTopbarSurface(null)} aria-label="Close public challenges"><XCircle size={16} /></button>
+          <div className="managed-rounds-panel-actions">
+            <button className="button button-secondary" onClick={() => void handleLoadPublicChallenges()} disabled={publicChallengesLoading}>
+              {publicChallengesLoading ? <LoaderCircle className="spin" size={15} /> : <RefreshCw size={15} />}Refresh
+            </button>
+            <button className="icon-button" onClick={() => setTopbarSurface(null)} aria-label="Close public challenges"><XCircle size={16} /></button>
+          </div>
         </div>
         {publicChallengesLoading ? <p role="status">Loading public challenges…</p> : publicChallenges.length ? (
           <div className="history-list">
@@ -1247,7 +1253,12 @@ function App() {
       <section className="history-panel" aria-label="Instructor requests">
         <div className="panel-heading">
           <div><p className="eyebrow">ACCESS REVIEW</p><h2>Instructor requests</h2></div>
-          <button className="icon-button" onClick={() => setTopbarSurface(null)} aria-label="Close instructor requests"><XCircle size={16} /></button>
+          <div className="managed-rounds-panel-actions">
+            <button className="button button-secondary" onClick={() => void handleLoadCourseAccess()} disabled={courseAccessLoading}>
+              {courseAccessLoading ? <LoaderCircle className="spin" size={15} /> : <RefreshCw size={15} />}Refresh
+            </button>
+            <button className="icon-button" onClick={() => setTopbarSurface(null)} aria-label="Close instructor requests"><XCircle size={16} /></button>
+          </div>
         </div>
         {courseAccessLoading ? <p role="status">Loading instructor requests…</p> : courseAccessError ? <p className="notice notice-error" role="alert">{courseAccessError}</p> : courseAccessRequests.length ? (
           <div className="history-list">
@@ -1269,7 +1280,12 @@ function App() {
       <section className="history-panel" aria-label="Challenge history">
         <div className="panel-heading">
           <div><p className="eyebrow">YOUR WORK</p><h2>Challenge history</h2></div>
-          <button className="icon-button" onClick={() => setTopbarSurface(null)} aria-label="Close history"><XCircle size={16} /></button>
+          <div className="managed-rounds-panel-actions">
+            <button className="button button-secondary" onClick={() => void loadStudentHistorySummary()} disabled={historyLoading}>
+              {historyLoading ? <LoaderCircle className="spin" size={15} /> : <RefreshCw size={15} />}Refresh
+            </button>
+            <button className="icon-button" onClick={() => setTopbarSurface(null)} aria-label="Close history"><XCircle size={16} /></button>
+          </div>
         </div>
         {historyLoading ? <p role="status">Loading history…</p> : studentHistory?.attempts.length ? (
           <div className="history-list">
@@ -1365,7 +1381,7 @@ function App() {
       <header ref={topbarRef} className="topbar">
         <div className="brand-lockup"><span className="brand-mark"><Code2 size={18} /></span><span>FIELDNOTES <i>/ CODE LAB</i></span></div>
         <div className="topbar-context"><span>DEBUGGING WORKSHOP</span>{challenge && <><ChevronRight size={14} /><span className="context-repo">{challenge.repo_url.split("/").slice(-1)[0]}</span></>}</div>
-        <div className="user-menu"><button className="icon-button topbar-badge-button" onClick={() => { toggleTopbarSurface("public"); void handleLoadPublicChallenges(); }} aria-label="Open public challenges" title="Public challenges"><Globe2 size={17} /></button>{session.role === "instructor" && <button className="icon-button" onClick={() => { toggleTopbarSurface("rounds"); if (topbarSurface !== "rounds") void handleLoadInstructorDashboard(); }} aria-label="Managed rounds" title="Managed rounds" aria-expanded={topbarSurface === "rounds"}><ListChecks size={17} /></button>}{session.is_course_admin && <button className="icon-button topbar-badge-button" onClick={() => { toggleTopbarSurface("requests"); void handleLoadCourseAccess(); }} aria-label="Instructor access requests" title="Instructor access requests"><UserPlus size={17} />{courseAccessRequests.length > 0 && <span className="topbar-badge">{courseAccessRequests.length}</span>}</button>}<span className="user-avatar">{(identity.display_name || identity.username).charAt(0).toUpperCase()}</span><span className="user-name">{identity.display_name || identity.username}</span><button className="icon-button" onClick={() => void handleLoadHistory()} aria-label="Challenge history" title="Challenge history"><History size={17} /></button><button className="icon-button" onClick={() => void handleLogout()} aria-label="Sign out" title="Sign out"><LogOut size={17} /></button></div>
+        <div className="user-menu"><button className="icon-button topbar-badge-button" onClick={() => toggleTopbarSurface("public")} aria-label="Open public challenges" title="Public challenges"><Globe2 size={17} /></button>{session.role === "instructor" && <button className="icon-button" onClick={() => toggleTopbarSurface("rounds")} aria-label="Managed rounds" title="Managed rounds" aria-expanded={topbarSurface === "rounds"}><ListChecks size={17} /></button>}{session.is_course_admin && <button className="icon-button topbar-badge-button" onClick={() => toggleTopbarSurface("requests")} aria-label="Instructor access requests" title="Instructor access requests"><UserPlus size={17} />{courseAccessRequests.length > 0 && <span className="topbar-badge">{courseAccessRequests.length}</span>}</button>}<span className="user-avatar">{(identity.display_name || identity.username).charAt(0).toUpperCase()}</span><span className="user-name">{identity.display_name || identity.username}</span><button className="icon-button" onClick={() => void handleLoadHistory()} aria-label="Challenge history" title="Challenge history"><History size={17} /></button><button className="icon-button" onClick={() => void handleLogout()} aria-label="Sign out" title="Sign out"><LogOut size={17} /></button></div>
       </header>
 
       {error && <div className="global-notice notice-error" role="alert"><AlertCircle size={17} />{error}<button className="notice-dismiss" onClick={() => setError("")} aria-label="Dismiss"><XCircle size={16} /></button></div>}

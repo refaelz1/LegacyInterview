@@ -540,6 +540,47 @@ describe("React challenge experience", () => {
     expect(await screen.findByRole("heading", { name: "Open challenges" })).toBeTruthy();
   });
 
+  it("preloads available lists and opens their panels without refetching", async () => {
+    const user = userEvent.setup();
+    mocks.session.mockResolvedValue({
+      authenticated: true,
+      identity,
+      role: "instructor",
+      is_course_admin: true,
+      has_model_key: true,
+      workspace_id: null,
+    });
+    mocks.history.mockResolvedValue({ attempts: [], limit: 50 });
+    mocks.publicChallengeRounds.mockResolvedValue({ rounds: [] });
+    mocks.instructorDashboard.mockResolvedValue({ rounds: [] });
+    mocks.courseAccess.mockResolvedValue({ role: "instructor", is_course_admin: true, request: null });
+    mocks.courseAccessRequests.mockResolvedValue({ requests: [] });
+    render(<App />);
+
+    await waitFor(() => {
+      expect(mocks.history).toHaveBeenCalledTimes(1);
+      expect(mocks.publicChallengeRounds).toHaveBeenCalledTimes(1);
+      expect(mocks.instructorDashboard).toHaveBeenCalledTimes(1);
+      expect(mocks.courseAccess).toHaveBeenCalledTimes(1);
+      expect(mocks.courseAccessRequests).toHaveBeenCalledTimes(1);
+    });
+
+    await user.click(await screen.findByRole("button", { name: "Challenge history" }));
+    expect(await screen.findByRole("heading", { name: "Challenge history" })).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: "Open public challenges" }));
+    expect(await screen.findByRole("heading", { name: "Open challenges" })).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: "Managed rounds" }));
+    expect(await screen.findByRole("region", { name: "Managed rounds" })).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: "Instructor access requests" }));
+    expect(await screen.findByRole("heading", { name: "Instructor requests" })).toBeTruthy();
+
+    expect(mocks.history).toHaveBeenCalledTimes(1);
+    expect(mocks.publicChallengeRounds).toHaveBeenCalledTimes(1);
+    expect(mocks.instructorDashboard).toHaveBeenCalledTimes(1);
+    expect(mocks.courseAccess).toHaveBeenCalledTimes(1);
+    expect(mocks.courseAccessRequests).toHaveBeenCalledTimes(1);
+  });
+
   it("shows a continue card for an unfinished challenge on the setup page", async () => {
     const user = userEvent.setup();
     mocks.session.mockResolvedValueOnce({ authenticated: true, identity, role: "student", has_model_key: true, workspace_id: null, hints_used: 0, submission_count: 0 });
