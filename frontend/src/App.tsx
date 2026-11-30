@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import Editor from "@monaco-editor/react";
 import {
   AlertCircle,
@@ -157,7 +158,7 @@ function RoundAttempts({ roundId, roundName }: { roundId: string; roundName: str
     <button ref={triggerRef} type="button" className="button button-secondary" onClick={() => { setOpen(true); if (!page && !loading) void load(0); }}>
       <History size={15} />View attempts
     </button>
-    {open && <div ref={windowRef} className="attempt-window" role="dialog" aria-modal="true" aria-labelledby="attempt-window-title">
+    {open && createPortal(<div ref={windowRef} className="attempt-window" role="dialog" aria-modal="true" aria-labelledby="attempt-window-title">
       <div className="attempt-window-inner">
       <div className="attempt-window-heading"><button ref={backRef} type="button" className="button button-secondary" onClick={() => setOpen(false)}><ArrowLeft size={15} />Back to rounds</button><div><p className="eyebrow">PRIVATE ROUND</p><h2 id="attempt-window-title">{roundName} · Attempts</h2></div></div>
       {page && page.attempts.length > 0 && <AttemptCharts attempts={page.attempts} hasMore={page.has_more} />}
@@ -201,7 +202,7 @@ function RoundAttempts({ roundId, roundName }: { roundId: string; roundName: str
       {!loading && !error && page?.has_more && page.next_offset !== null && <button type="button" className="button button-secondary" onClick={() => void load(page.next_offset!)}>Load more attempts</button>}
       </div>
       </div>
-    </div>}
+    </div>, document.body)}
   </div>;
 }
 
