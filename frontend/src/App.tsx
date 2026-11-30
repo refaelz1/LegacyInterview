@@ -265,7 +265,7 @@ function App() {
   const [editingRoundId, setEditingRoundId] = useState<string | null>(null);
   const [dashboardLoading, setDashboardLoading] = useState(false);
   const [copiedManagedRoundId, setCopiedManagedRoundId] = useState<string | null>(null);
-  const [copiedManagedRoundLinkId, setCopiedManagedRoundLinkId] = useState<string | null>(null);
+  const [copiedChallengeLinkId, setCopiedChallengeLinkId] = useState<string | null>(null);
   const directRoundJoinStarted = useRef(false);
   const topbarRef = useRef<HTMLElement | null>(null);
   const keyEntryRef = useRef<HTMLFormElement | null>(null);
@@ -728,11 +728,23 @@ function App() {
         visibility: session?.role === "instructor" ? roundVisibility : "public",
       }));
       setRoundCopied(false);
+      setCopiedChallengeLinkId(null);
       setPublishDialogOpen(false);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Could not publish this challenge round");
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function handleCopyChallengeLink(roundId: string) {
+    try {
+      const url = new URL("/", window.location.origin);
+      url.searchParams.set("round_id", roundId);
+      await navigator.clipboard.writeText(url.toString());
+      setCopiedChallengeLinkId(roundId);
+    } catch {
+      setError("Clipboard access is unavailable. Copy the challenge link from your browser address bar.");
     }
   }
 
@@ -1416,18 +1428,9 @@ function App() {
                             {round.status === "open" && <button
                               type="button"
                               className="icon-button"
-                              aria-label={copiedManagedRoundLinkId === round.round_id ? "Challenge link copied" : "Copy challenge link"}
+                              aria-label={copiedChallengeLinkId === round.round_id ? "Challenge link copied" : "Copy challenge link"}
                               title="Copy direct challenge link"
-                              onClick={async () => {
-                                try {
-                                  const url = new URL("/", window.location.origin);
-                                  url.searchParams.set("round_id", round.round_id);
-                                  await navigator.clipboard.writeText(url.toString());
-                                  setCopiedManagedRoundLinkId(round.round_id);
-                                } catch {
-                                  setError("Clipboard access is unavailable. Copy the challenge link from your browser address bar.");
-                                }
-                              }}
+                              onClick={() => void handleCopyChallengeLink(round.round_id)}
                             >
                               <Link2 size={15} />
                             </button>}
@@ -1501,6 +1504,8 @@ function App() {
                 </div>
                 {publishedRound.visibility === "private" && publishedRound.status === "prepared" && <button className="button button-secondary" onClick={() => void handleRoundTransition(publishedRound.round_id, "open")} disabled={busy}><Play size={15} />Open round</button>}
                 {publishedRound.visibility === "private" && publishedRound.status === "open" && <button className="button button-secondary" onClick={() => void handleRoundTransition(publishedRound.round_id, "close")} disabled={busy}><XCircle size={15} />Close round</button>}
+                {publishedRound.status === "open" && <button className="button button-secondary" onClick={() => void handleCopyChallengeLink(publishedRound.round_id)} aria-label={copiedChallengeLinkId === publishedRound.round_id ? "Challenge link copied" : "Copy challenge link"}><Link2 size={15} />{copiedChallengeLinkId === publishedRound.round_id ? "Link copied" : "Copy challenge link"}</button>}
+                {publishedRound.visibility === "private" && publishedRound.status === "prepared" && <small className="round-link-hint">Open the round before sharing its direct link.</small>}
                 <button className="icon-button" onClick={async () => { try { await navigator.clipboard.writeText(publishedRound.round_id); setRoundCopied(true); } catch { setError("Clipboard access is unavailable. Select and copy the round code."); } }} aria-label="Copy round code" title="Copy round code"><Copy size={16} /></button>
                 {roundCopied && <span className="round-copied">Copied</span>}
               </section>

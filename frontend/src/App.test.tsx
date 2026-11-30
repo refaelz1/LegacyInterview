@@ -1053,7 +1053,7 @@ describe("React challenge experience", () => {
       timer_minutes: 45,
       chat_messages_per_student: 35,
       visibility: "public",
-      status: "prepared",
+      status: "open",
     });
     render(<App />);
 
@@ -1069,6 +1069,7 @@ describe("React challenge experience", () => {
     await user.click(within(dialog).getByRole("button", { name: "Publish challenge" }));
     expect(await screen.findByText("round-123")).toBeTruthy();
     expect(screen.getByRole("button", { name: "Copy round code" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Copy challenge link" })).toBeTruthy();
     expect(screen.getByText(/35 chat messages\/student/)).toBeTruthy();
     expect((screen.getByRole("button", { name: "Publish challenge" }) as HTMLButtonElement).disabled).toBe(true);
     expect(mocks.publishChallengeRound).toHaveBeenCalledWith({
