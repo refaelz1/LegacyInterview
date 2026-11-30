@@ -100,6 +100,31 @@ function testFraction(passed: number | null, total: number | null): string {
   return passed == null || total == null ? "Unavailable" : `${passed}/${total}`;
 }
 
+let bodyScrollLockCount = 0;
+let previousBodyOverflow = "";
+let previousRootOverflow = "";
+
+function useBodyScrollLock(locked: boolean) {
+  useEffect(() => {
+    if (!locked) return;
+    if (bodyScrollLockCount === 0) {
+      previousBodyOverflow = document.body.style.overflow;
+      previousRootOverflow = document.documentElement.style.overflow;
+      document.body.style.overflow = "hidden";
+      document.documentElement.style.overflow = "hidden";
+    }
+    bodyScrollLockCount += 1;
+
+    return () => {
+      bodyScrollLockCount = Math.max(0, bodyScrollLockCount - 1);
+      if (bodyScrollLockCount === 0) {
+        document.body.style.overflow = previousBodyOverflow;
+        document.documentElement.style.overflow = previousRootOverflow;
+      }
+    };
+  }, [locked]);
+}
+
 function RoundAttempts({ roundId, roundName }: { roundId: string; roundName: string }) {
   const [open, setOpen] = useState(false);
   const [page, setPage] = useState<InstructorAttemptsPage | null>(null);
@@ -109,10 +134,10 @@ function RoundAttempts({ roundId, roundName }: { roundId: string; roundName: str
   const backRef = useRef<HTMLButtonElement>(null);
   const windowRef = useRef<HTMLDivElement>(null);
 
+  useBodyScrollLock(open);
+
   useEffect(() => {
     if (!open) return;
-    const previousOverflow = document.body.style.overflow;
-    document.body.style.overflow = "hidden";
     backRef.current?.focus();
     function onKeyDown(event: KeyboardEvent) {
       if (event.key === "Escape") {
@@ -136,7 +161,6 @@ function RoundAttempts({ roundId, roundName }: { roundId: string; roundName: str
     }
     document.addEventListener("keydown", onKeyDown);
     return () => {
-      document.body.style.overflow = previousOverflow;
       document.removeEventListener("keydown", onKeyDown);
       triggerRef.current?.focus();
     };
@@ -311,6 +335,7 @@ function App() {
   const chatMessageLimit = challenge?.chat_messages_per_student ?? 5;
   const chatLimitReached = chatMessageCount >= chatMessageLimit && !challenge?.confirmation_pending;
   const SetupContainer = page === "setup" ? "main" : "div";
+  useBodyScrollLock(Boolean(topbarSurface || publishDialogOpen));
 
   function formatTestActual(actual: unknown): string {
     if (actual === undefined) return "—";

@@ -124,6 +124,10 @@ describe("React challenge experience", () => {
     }], has_more: false, next_offset: null });
     render(<App />);
     await user.click(await screen.findByRole("button", { name: "Managed rounds" }));
+    await waitFor(() => {
+      expect(document.body.style.overflow).toBe("hidden");
+      expect(document.documentElement.style.overflow).toBe("hidden");
+    });
     expect(await screen.findByText("Summary student")).toBeTruthy();
     expect(screen.getAllByRole("button", { name: "View attempts" })).toHaveLength(1);
     expect(mocks.instructorRoundAttempts).not.toHaveBeenCalled();
@@ -154,6 +158,11 @@ describe("React challenge experience", () => {
     expect(screen.queryByRole("dialog", { name: "private · Attempts" })).toBeNull();
     expect(screen.getByText("Summary student")).toBeTruthy();
     expect(document.activeElement).toBe(screen.getByRole("button", { name: "View attempts" }));
+    await user.click(screen.getByRole("button", { name: "Close open panel" }));
+    await waitFor(() => {
+      expect(document.body.style.overflow).toBe("");
+      expect(document.documentElement.style.overflow).toBe("");
+    });
   });
 
   it("lets course admins view another instructor's attempts without management controls", async () => {
@@ -1037,6 +1046,8 @@ describe("React challenge experience", () => {
 
     await user.click(await screen.findByRole("button", { name: "Publish challenge" }));
     const dialog = await screen.findByRole("dialog", { name: "Publish challenge" });
+    expect(document.body.style.overflow).toBe("hidden");
+    expect(document.documentElement.style.overflow).toBe("hidden");
     const privateCheckbox = within(dialog).getByRole("checkbox", { name: /private challenge/i });
 
     expect((privateCheckbox as HTMLInputElement).disabled).toBe(true);
@@ -1068,6 +1079,10 @@ describe("React challenge experience", () => {
     await user.type(timerInput, "45");
     await user.click(within(dialog).getByRole("button", { name: "Publish challenge" }));
     expect(await screen.findByText("round-123")).toBeTruthy();
+    await waitFor(() => {
+      expect(document.body.style.overflow).toBe("");
+      expect(document.documentElement.style.overflow).toBe("");
+    });
     expect(screen.getByRole("button", { name: "Copy round code" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "Copy challenge link" })).toBeTruthy();
     expect(screen.getByText(/35 chat messages\/student/)).toBeTruthy();
