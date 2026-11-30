@@ -124,6 +124,8 @@ describe("React challenge experience", () => {
     }], has_more: false, next_offset: null });
     render(<App />);
     await user.click(await screen.findByRole("button", { name: "Managed rounds" }));
+    const managedRoundsPanel = await screen.findByRole("region", { name: "Managed rounds" });
+    expect(managedRoundsPanel.parentElement).toBe(document.body);
     await waitFor(() => {
       expect(document.body.style.overflow).toBe("hidden");
       expect(document.documentElement.style.overflow).toBe("hidden");
