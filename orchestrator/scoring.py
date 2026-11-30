@@ -43,6 +43,32 @@ def combine_scores(test_score: int, llm_score: int | None) -> int:
     )
 
 
+def _baseline_aware_test_score(
+    before: list[dict] | None,
+    after: list[dict] | None,
+    fallback_passed: int,
+    fallback_total: int,
+) -> int:
+    fallback = round((fallback_passed / fallback_total) * 100) if fallback_total else 0
+    if not before or not after:
+        return fallback
+
+    before_status = {test.get("num"): test.get("status") for test in before}
+    after_status = {test.get("num"): test.get("status") for test in after}
+    if None in before_status or before_status.keys() != after_status.keys():
+        return fallback
+
+    bug_tests = {number for number, status in before_status.items() if status != "PASS"}
+    if not bug_tests:
+        return fallback
+    fixed = sum(after_status[number] == "PASS" for number in bug_tests)
+    regressions = sum(
+        before_status[number] == "PASS" and after_status[number] != "PASS"
+        for number in before_status
+    )
+    return round((fixed / (len(bug_tests) + regressions)) * 100)
+
+
 # ── Test runner ───────────────────────────────────────────────────────────────
 
 _TEST_ENV_ALLOWLIST = (
@@ -961,7 +987,12 @@ def evaluate_submission(
         )
 
     hint_deduction = hint_penalty(hints_used)
-    test_score = round((combined_passed / combined_total) * 100) if combined_total > 0 else 0
+    test_score = _baseline_aware_test_score(
+        per_test_before,
+        per_test_after,
+        combined_passed,
+        combined_total,
+    )
     total_penalty = hint_deduction + scope_penalty
     if all_bug_names and not touched_bug_function:
         grade_score = 0

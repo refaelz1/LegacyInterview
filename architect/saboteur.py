@@ -112,11 +112,11 @@ DIVERSITY REQUIREMENTS:
   and value patterns when relevant.
 - If the function has multiple arguments, vary their combinations rather than changing only the first one.
 - Include a balanced mix of normal, edge, boundary, and tricky cases.
-- Aim for at least 8 clearly different input patterns across the 25 tests.
+- Aim for at least 8 clearly different input patterns across the {target_test_count} tests.
 - Prefer semantically different scenarios over superficial numeric tweaks.
 
 FINAL SELF-CHECK BEFORE RETURNING:
-- Are all 25 args strings unique?
+- Are all {target_test_count} args strings unique?
 - Are there multiple input shapes rather than one repeated template?
 - Would these tests catch different kinds of logical mistakes, not just one narrow case?
 - If the set feels repetitive, rewrite it before returning.
@@ -135,11 +135,24 @@ Focus on:
 _BUG_INJECTION_SYSTEM_PROMPT = """
 You are a bug injection specialist.
 
-You will receive:
-1. A Python function (ORIGINAL, working correctly)
-2. Test cases with their CURRENT outputs on the original function
+You will receive a Python function (ORIGINAL, working correctly), and may receive test cases
+with their CURRENT outputs on the original function.
 
-Your task: Inject EXACTLY ONE meaningful, logical bug so that AT LEAST HALF of the tests will produce DIFFERENT outputs.
+BUG-FIRST CONTRACT:
+- When no test cases are provided, a separate stage will generate exactly 10 valid, diverse
+    test cases for the original function after you propose the bug.
+- The proposed bug must be broadly observable: at least 6 of those 10 cases must return a
+    different value on the buggy function, while none of the cases crashes.
+- Prefer a deterministic logic change that affects a general input pattern, not a rare input
+    that only one or two tests are likely to cover.
+- Preserve the function name, signature, return type, and ordinary valid-input behavior except
+    for the one intended logical defect.
+- The local validator is authoritative. Do not claim the coverage is verified; propose a bug
+    that is likely to satisfy the contract and let the tests confirm it.
+- When test cases and original outputs are provided, use those concrete cases and make at least
+    half of them return different values without raising exceptions.
+
+Your task: Inject EXACTLY ONE meaningful, logical bug that satisfies the applicable test contract above.
 
 PRIMARY GOAL:
 - Create a realistic bug that produces behaviorally incorrect results while keeping the code
@@ -326,6 +339,73 @@ def _record_generation_failure(
         "total_test_count": total_test_count,
         "error_detail": str(error_detail or "")[:2000] or None,
     })
+
+
+class _GenerationUsageTracker:
+    def __init__(self, llm, usage: dict[str, int]):
+        self.llm = llm
+        self.usage = usage
+
+    def invoke(self, *args, **kwargs):
+        self.usage["llm_calls"] = self.usage.get("llm_calls", 0) + 1
+        try:
+            response = self.llm.invoke(*args, **kwargs)
+        except Exception:
+            self.usage["failed_llm_calls"] = self.usage.get("failed_llm_calls", 0) + 1
+            raise
+
+        usage = getattr(response, "usage_metadata", None)
+        if not isinstance(usage, dict):
+            response_metadata = getattr(response, "response_metadata", {})
+            usage = response_metadata.get("token_usage", {}) if isinstance(response_metadata, dict) else {}
+        if not isinstance(usage, dict):
+            return response
+
+        for field, names in {
+            "input_tokens": ("input_tokens", "prompt_tokens"),
+            "output_tokens": ("output_tokens", "completion_tokens"),
+        }.items():
+            value = next((usage.get(name) for name in names if usage.get(name) is not None), 0)
+            try:
+                self.usage[field] = self.usage.get(field, 0) + max(0, int(value))
+            except (TypeError, ValueError):
+                continue
+        return response
+
+
+def _persist_generation_telemetry(state: ArchitectState, failures: list[dict[str, Any]]) -> None:
+    state["generation_failures"] = failures
+    generation_id = str(state.get("generation_id") or "")
+    if not generation_id:
+        return
+
+    try:
+        from supabase_generation_prompts import record_generation_failures
+
+        record_generation_failures(generation_id, failures)
+    except Exception:
+        pass
+
+    usage = state.get("generation_usage") or {}
+    if not usage.get("llm_calls"):
+        return
+    provider = os.getenv("LLM_PROVIDER", "openai").strip().lower()
+    default_model = "llama-3.3-70b-versatile" if provider == "groq" else "gpt-4o"
+    try:
+        from supabase_generation_prompts import record_generation_event
+
+        record_generation_event(
+            generation_id,
+            "architect",
+            "llm_usage",
+            payload={
+                **usage,
+                "provider": provider,
+                "model": os.getenv("LLM_MODEL", default_model),
+            },
+        )
+    except Exception:
+        pass
 
 _SYSTEM_PROMPT = """
 You are the Legacy Challenge Architect. You will receive either ONE or TWO Python functions.
@@ -1140,6 +1220,7 @@ def _generate_tests_for_function(
     prompt_revision: int | None = None,
     failure_events: list[dict[str, Any]] | None = None,
     target_test_count: int = 25,
+    min_accepted_test_count: int | None = None,
     progress_callback=None,
     progress_start: int = 30,
 ) -> dict | None:
@@ -1168,8 +1249,10 @@ def _generate_tests_for_function(
     if prompt_supplement:
         system_prompt += "\n\nAPPROVED VERSIONED SUPPLEMENT:\n" + prompt_supplement
     retry_feedback = ""
-    minimum_test_count = max(10, int(target_test_count * 0.8))
-    minimum_unique_count = max(8, int(minimum_test_count * 0.8))
+    minimum_test_count = max(6, int(target_test_count * 0.8))
+    if min_accepted_test_count is not None:
+        minimum_test_count = max(minimum_test_count, int(min_accepted_test_count))
+    minimum_unique_count = max(6, int(minimum_test_count * 0.8))
     attempt_limit = 2
     for attempt in range(1, attempt_limit + 1):
         attempt_progress = min(48, progress_start + (attempt - 1) * 6)
@@ -1577,7 +1660,7 @@ def _bug_first_sabotage_one_helper(
     failure_events: list[dict[str, Any]] | None = None,
     progress_callback=None,
 ) -> tuple[str, dict] | tuple[None, None]:
-    """Bug-first variant: propose one bug, then generate 12-16 cases and require 5/5 public/secret detection."""
+    """Bug-first variant: propose one bug, then generate 10 cases and require 3/3 public/secret detection."""
     func_source, start_line, end_line = _extract_function_source(current_source, bug_func_name)
     prompt_supplements = prompt_supplements or {}
     bug_rule = prompt_supplements.get("bug_injection", {})
@@ -1603,7 +1686,12 @@ def _bug_first_sabotage_one_helper(
             prompt_supplement=bug_instructions,
             prompt_revision=bug_revision,
             failure_events=failure_events,
-            retry_feedback="Generate a complete function with one meaningful behavioral logic defect.",
+            retry_feedback=(
+                "Generate one complete, syntax-valid function with a deterministic logical defect. "
+                "No test cases are supplied yet: the next stage will generate 10 cases, with at least "
+                "6 detecting the defect (at least 3 public and 3 secret) and the remaining cases serving "
+                "as regression guards. No case may crash. Choose a broadly observable change."
+            ),
         )
         if buggy_func_dict is None:
             _record_generation_failure(failure_events, stage="bug_injection", failure_code="no_valid_bug_output", prompt_key="bug_injection", prompt_revision=bug_revision, attempt_number=bug_attempt)
@@ -1633,10 +1721,11 @@ def _bug_first_sabotage_one_helper(
             llm=llm,
             indirect_mode=indirect_mode,
             debug_mode=debug_mode,
-            prompt_supplement=(test_instructions + "\nPIPELINE OVERRIDE: Generate EXACTLY 16 distinct test cases.").strip(),
+            prompt_supplement=(test_instructions + "\nPIPELINE OVERRIDE: Generate EXACTLY 10 distinct test cases.").strip(),
             prompt_revision=test_revision,
             failure_events=failure_events,
-            target_test_count=16,
+            target_test_count=10,
+            min_accepted_test_count=10,
             progress_callback=progress_callback,
             progress_start=38,
         )
@@ -1661,16 +1750,35 @@ def _bug_first_sabotage_one_helper(
             original_value = _canonical_ordinal_expected(original_value, args_text)
             if not original_ok or not buggy_ok:
                 continue
-            valid_cases.append({**test, "expected": original_value, "expected_is_repr": True})
-            if original_value != buggy_value:
-                detecting_cases.append({**test, "expected": original_value, "expected_is_repr": True})
+            detects_bug = original_value != buggy_value
+            case = {
+                **test,
+                "expected": original_value,
+                "expected_is_repr": True,
+                "detects_bug": detects_bug,
+            }
+            valid_cases.append(case)
+            if detects_bug:
+                detecting_cases.append(case)
 
-        if len(detecting_cases) < 10:
-            _record_generation_failure(failure_events, stage="bug_validation", failure_code="insufficient_detection", prompt_key="bug_injection", prompt_revision=bug_revision, attempt_number=bug_attempt, valid_test_count=len(detecting_cases), total_test_count=10)
+        if len(valid_cases) < 10 or len(detecting_cases) < 6:
+            _record_generation_failure(failure_events, stage="bug_validation", failure_code="insufficient_detection", prompt_key="bug_injection", prompt_revision=bug_revision, attempt_number=bug_attempt, valid_test_count=len(detecting_cases), total_test_count=6)
             continue
 
-        public_tests = detecting_cases[:5]
-        secret_tests = detecting_cases[5:10]
+        public_detecting_count = min(5, max(3, (len(detecting_cases) + 1) // 2))
+        secret_detecting_count = len(detecting_cases) - public_detecting_count
+        if secret_detecting_count < 3:
+            public_detecting_count = len(detecting_cases) - 3
+            secret_detecting_count = 3
+        passing_cases = [case for case in valid_cases if not case["detects_bug"]]
+        public_tests = detecting_cases[:public_detecting_count] + passing_cases[:5 - public_detecting_count]
+        secret_tests = (
+            detecting_cases[public_detecting_count:public_detecting_count + secret_detecting_count]
+            + passing_cases[5 - public_detecting_count:5 - public_detecting_count + 5 - secret_detecting_count]
+        )
+        if len(public_tests) != 5 or len(secret_tests) != 5:
+            _record_generation_failure(failure_events, stage="bug_validation", failure_code="invalid_public_secret_split", prompt_key="bug_injection", prompt_revision=bug_revision, attempt_number=bug_attempt, valid_test_count=len(valid_cases), total_test_count=10)
+            continue
         return candidate_source, {
             "test_cases": valid_cases,
             "detecting_tests": detecting_cases,
@@ -1713,7 +1821,7 @@ def _sabotage_one_helper(
     
     Returns (buggy_source, data_dict) or (None, None) on failure.
     """
-    if os.getenv("CHALLENGE_PIPELINE", "legacy").strip().lower() == "bug_first":
+    if os.getenv("CHALLENGE_PIPELINE", "bug_first").strip().lower() == "bug_first":
         return _bug_first_sabotage_one_helper(
             bug_func_name=bug_func_name,
             current_source=current_source,
@@ -2896,7 +3004,14 @@ def saboteur_init(state: ArchitectState) -> ArchitectState:
         print(f"[saboteur_init] Trying {len(candidate_files)} candidate files in random order")
     
     # Initialize data structures for collecting bugs across all files
-    llm = get_llm(temperature=0.3, request_timeout=35)
+    generation_usage = {
+        "llm_calls": 0,
+        "failed_llm_calls": 0,
+        "input_tokens": 0,
+        "output_tokens": 0,
+    }
+    state["generation_usage"] = generation_usage
+    llm = _GenerationUsageTracker(get_llm(temperature=0.3, request_timeout=35), generation_usage)
     all_bugs_data = []
     bug_specific_tests = {}  # {func_name: [test cases that detect this bug]}
     baseline_pass_candidates: list[tuple[str, dict[str, Any]]] = []
@@ -2904,10 +3019,14 @@ def saboteur_init(state: ArchitectState) -> ArchitectState:
     combined_source = None  # Will hold the modified source code
     target_file_path = None  # Will hold the file where bugs were injected
     
+    candidate_attempt_limit = max(n_bugs * 6, 8)
+    candidate_attempts = 0
     # Try each candidate file
     for current_file in candidate_files:
         if len(all_bugs_data) >= n_bugs:
             break  # We already have enough bugs from previous files
+        if candidate_attempts >= candidate_attempt_limit:
+            break
 
         if all_bugs_data and target_file_path != current_file:
             if debug_mode:
@@ -2932,7 +3051,10 @@ def saboteur_init(state: ArchitectState) -> ArchitectState:
         remaining_bugs = n_bugs - len(all_bugs_data)
         
         # Pick candidate functions (we may not succeed with all)
-        target_candidates = max(remaining_bugs * 6, 8)
+        target_candidates = min(
+            max(remaining_bugs * 4, 8),
+            candidate_attempt_limit - candidate_attempts,
+        )
         if progress_callback:
             progress_callback(29, "Selecting candidate functions")
         candidate_funcs = _pick_simple_functions(
@@ -2963,6 +3085,9 @@ def saboteur_init(state: ArchitectState) -> ArchitectState:
         for func_name in candidate_funcs:
             if len(all_bugs_data) >= n_bugs:
                 break  # We have enough bugs
+            if candidate_attempts >= candidate_attempt_limit:
+                break
+            candidate_attempts += 1
                 
             bug_index = len(all_bugs_data) + 1
             if debug_mode:
@@ -3034,13 +3159,19 @@ def saboteur_init(state: ArchitectState) -> ArchitectState:
             if debug_mode:
                 print(f"[saboteur_init] Bug in '{func_name}': {num_detecting}/{len(test_cases)} tests detect it")
             
-            # Bug-first mode requires exactly enough detection coverage for 5 public and 5 secret tests.
-            if os.getenv("CHALLENGE_PIPELINE", "legacy").strip().lower() == "bug_first":
+            bug_first_mode = os.getenv("CHALLENGE_PIPELINE", "bug_first").strip().lower() == "bug_first"
+            if bug_first_mode:
                 public_tests = data.get("public_tests") or []
                 secret_tests = data.get("secret_tests") or []
                 if len(public_tests) < 5 or len(secret_tests) < 5:
                     if debug_mode:
                         print(f"[saboteur_init] Bug-first split incomplete: public={len(public_tests)}, secret={len(secret_tests)}")
+                    continue
+                public_detecting = sum(test.get("detects_bug") is True for test in public_tests)
+                secret_detecting = sum(test.get("detects_bug") is True for test in secret_tests)
+                if public_detecting < 3 or secret_detecting < 3:
+                    if debug_mode:
+                        print(f"[saboteur_init] Bug-first detection split incomplete: public={public_detecting}, secret={secret_detecting}")
                     continue
 
             if num_detecting < 6:
@@ -3051,11 +3182,7 @@ def saboteur_init(state: ArchitectState) -> ArchitectState:
             # Keep detecting tests; stable baseline guards are selected after all bugs are injected.
             all_tests_with_expected = detecting_tests
             
-            if os.getenv("CHALLENGE_PIPELINE", "legacy").strip().lower() == "bug_first":
-                public_tests = detecting_tests[:5]
-                secret_tests = detecting_tests[5:10]
-                if len(public_tests) < 5 or len(secret_tests) < 5:
-                    continue
+            if bug_first_mode:
                 bug_specific_tests[func_name] = public_tests + secret_tests
             else:
                 bug_specific_tests[func_name] = all_tests_with_expected
@@ -3079,6 +3206,17 @@ def saboteur_init(state: ArchitectState) -> ArchitectState:
     if len(all_bugs_data) < n_bugs:
         if debug_mode:
             print(f"[saboteur_init] Only got {len(all_bugs_data)}/{n_bugs} bugs across {len(candidate_files)} files")
+        _record_generation_failure(
+            failure_events,
+            stage="saboteur_init",
+            failure_code="requested_bug_count_not_met" if all_bugs_data else "no_bug_candidate_succeeded",
+            prompt_key="bug_injection",
+            prompt_revision=_prompt_rule(state, "bug_injection")[1],
+            attempt_number=max(1, len(candidate_files)),
+            valid_test_count=len(all_bugs_data),
+            total_test_count=n_bugs,
+        )
+        _persist_generation_telemetry(state, failure_events)
         raise RuntimeError(f"Failed to inject {n_bugs} bugs (only got {len(all_bugs_data)}) in {len(candidate_files)} candidate files")
 
     unique_baseline_candidates = []
@@ -3088,9 +3226,16 @@ def saboteur_init(state: ArchitectState) -> ArchitectState:
         if candidate_key not in seen_baseline_cases:
             seen_baseline_cases.add(candidate_key)
             unique_baseline_candidates.append((func_name, test))
-    baseline_pass_count = min(random.randint(1, 2), len(unique_baseline_candidates))
-    for func_name, test in random.sample(unique_baseline_candidates, baseline_pass_count):
-        bug_specific_tests[func_name].append(test)
+    if os.getenv("CHALLENGE_PIPELINE", "bug_first").strip().lower() == "bug_first":
+        baseline_pass_count = sum(
+            test.get("detects_bug") is False
+            for tests in bug_specific_tests.values()
+            for test in tests
+        )
+    else:
+        baseline_pass_count = min(random.randint(1, 2), len(unique_baseline_candidates))
+        for func_name, test in random.sample(unique_baseline_candidates, baseline_pass_count):
+            bug_specific_tests[func_name].append(test)
     
     if debug_mode:
         print(f"\n[saboteur_init] === SUCCESS: {len(all_bugs_data)}/{n_bugs} bugs injected ===")
@@ -3159,24 +3304,7 @@ def saboteur_init(state: ArchitectState) -> ArchitectState:
         print(f"[saboteur_init] Description: {combined_desc}")
         print(f"[saboteur_init] Tests: {total_tests} total ({len(all_bugs_data)} bugs)")
 
-    if len(all_bugs_data) < n_bugs:
-        _record_generation_failure(
-            failure_events,
-            stage="saboteur_init",
-            failure_code="requested_bug_count_not_met" if all_bugs_data else "no_bug_candidate_succeeded",
-            prompt_key="bug_injection",
-            prompt_revision=_prompt_rule(state, "bug_injection")[1],
-            attempt_number=max(1, len(candidate_files)),
-            valid_test_count=len(all_bugs_data),
-            total_test_count=n_bugs,
-        )
-    state["generation_failures"] = failure_events
-    try:
-        from supabase_generation_prompts import record_generation_failures
-
-        record_generation_failures(state.get("generation_id", ""), failure_events)
-    except Exception:
-        pass
+    _persist_generation_telemetry(state, failure_events)
     
     return state
 
@@ -3737,7 +3865,10 @@ def inflate_hierarchy(state: ArchitectState) -> ArchitectState:
         f"FUNCTIONS TO INFLATE:\n{chain_source}"
     )
 
-    llm = get_llm(temperature=0.3, request_timeout=60)
+    generation_usage = state.setdefault("generation_usage", {})
+    for field in ("llm_calls", "failed_llm_calls", "input_tokens", "output_tokens"):
+        generation_usage.setdefault(field, 0)
+    llm = _GenerationUsageTracker(get_llm(temperature=0.3, request_timeout=60), generation_usage)
     try:
         response = llm.invoke([HumanMessage(content=prompt)])
         snippet = _strip_markdown_code(response.content)

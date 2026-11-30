@@ -75,6 +75,27 @@ class SupabaseGenerationPromptTests(unittest.TestCase):
         self.assertNotIn("student_code", payload[0])
         self.assertIn("challenge_generation_failures", request.full_url)
 
+    def test_event_telemetry_keeps_numeric_token_usage_and_filters_secrets(self):
+        event_payload = {
+            "llm_calls": 4,
+            "input_tokens": 1234,
+            "output_tokens": 456,
+            "access_token": "must not be stored",
+            "api_key": "must not be stored",
+            "source_code": "must not be stored",
+            "token_note": "must not be stored",
+        }
+        with patch.object(prompts, "urlopen", return_value=FakeResponse()) as send:
+            prompts.record_generation_event("generation-1", "architect", "llm_usage", payload=event_payload)
+
+        request = send.call_args.args[0]
+        payload = json.loads(request.data)["payload"]
+        self.assertEqual(payload, {
+            "llm_calls": "4",
+            "input_tokens": "1234",
+            "output_tokens": "456",
+        })
+
 
 if __name__ == "__main__":
     unittest.main()

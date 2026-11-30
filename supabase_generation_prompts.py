@@ -169,7 +169,19 @@ def record_generation_event(generation_id: str, stage: str, event_type: str, pro
     url, key = configured
     safe_payload = payload if isinstance(payload, dict) else {}
     blocked = ("api_key", "secret", "password", "authorization", "token", "source_code", "code")
-    safe_payload = {str(key_name)[:80]: str(value)[:10000] for key_name, value in safe_payload.items() if not any(marker in str(key_name).lower() for marker in blocked)}
+    filtered_payload = {}
+    for key_name, value in safe_payload.items():
+        normalized_key = str(key_name).lower()
+        if normalized_key in {"input_tokens", "output_tokens"}:
+            try:
+                token_count = int(value)
+            except (TypeError, ValueError):
+                continue
+            if token_count >= 0:
+                filtered_payload[normalized_key] = str(token_count)
+        elif not any(marker in normalized_key for marker in blocked):
+            filtered_payload[str(key_name)[:80]] = str(value)[:10000]
+    safe_payload = filtered_payload
     row = {
         "generation_id": str(generation_id)[:80],
         "stage": str(stage)[:60],

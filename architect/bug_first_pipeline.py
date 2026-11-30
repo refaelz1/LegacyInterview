@@ -30,10 +30,10 @@ def build_selected_graph(progress_callback: Callable[[int, str], None] | None = 
 def validate_challenge_contract(result: dict) -> tuple[bool, str]:
     public_tests = result.get("public_tests") or []
     secret_tests = result.get("secret_tests") or []
-    if len(public_tests) < 5:
-        return False, "Bug-first pipeline requires at least 5 public tests"
-    if len(secret_tests) < 5:
-        return False, "Bug-first pipeline requires at least 5 secret tests"
+    if len(public_tests) < 3:
+        return False, "Bug-first pipeline requires at least 3 public tests"
+    if len(secret_tests) < 3:
+        return False, "Bug-first pipeline requires at least 3 secret tests"
 
     target_file = str(result.get("target_file") or "")
     sabotaged_code = str(result.get("sabotaged_code") or "")

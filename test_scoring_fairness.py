@@ -64,9 +64,103 @@ def test_llm_grade_contributes_ten_percent_when_some_tests_fail():
     assert result["total_score"] == 63
 
 
+def test_three_public_and_three_secret_tests_have_equal_per_test_weight():
+    with patch.object(scoring, "run_tests", return_value=_test_result(2, 3)), patch.object(
+        scoring, "run_secret_tests", return_value=_test_result(1, 3)
+    ), patch.object(scoring, "llm_score_submission", return_value={
+        "score": 0,
+        "explanation": "The fix is incorrect.",
+    }):
+        result = scoring.evaluate_submission(
+            workspace_path="unused",
+            student_code="def result():\n    return 2\n",
+            original_code="def result():\n    return 1\n",
+            bug_func_name="result",
+            hints_used=0,
+            bug_func_names=["result"],
+        )
+
+    assert result["public_passed"] == 2
+    assert result["public_total"] == 3
+    assert result["secret_passed"] == 1
+    assert result["secret_total"] == 3
+    assert result["test_score"] == 50
+    assert result["total_score"] == 45
+
+
+def test_baseline_passing_guards_do_not_award_credit_for_unfixed_bug():
+    before = [
+        {"num": number, "status": "PASS" if number in {1, 2, 6, 7} else "FAIL"}
+        for number in range(1, 11)
+    ]
+    buggy = "def result():\n    return 0\n"
+    student = "def result():\n    value = 0\n    return value\n"
+
+    def evaluate(public_passed):
+        with patch.object(scoring, "run_tests", return_value=_test_result(public_passed, 5)), patch.object(
+            scoring, "run_secret_tests", return_value=_test_result(2, 5)
+        ), patch.object(scoring, "_run_tests_on_sabotaged", return_value={
+            "passed": 4, "total": 10, "per_test": before,
+        }), patch.object(scoring, "llm_score_submission", return_value={
+            "score": 0, "explanation": "The bug remains.",
+        }):
+            return scoring.evaluate_submission(
+                workspace_path="unused",
+                student_code=student,
+                original_code="def result():\n    return 1\n",
+                sabotaged_code=buggy,
+                target_file="main.py",
+                bug_func_name="result",
+                bug_func_names=["result"],
+                hints_used=0,
+            )
+
+    no_detection_fixed = evaluate(2)
+    one_detection_fixed = evaluate(3)
+
+    assert no_detection_fixed["test_score"] == 0
+    assert no_detection_fixed["total_score"] == 0
+    assert one_detection_fixed["test_score"] == 17
+    assert one_detection_fixed["total_score"] == 15
+
+
+def test_ten_tests_award_credit_only_for_the_six_that_failed_on_baseline():
+    buggy = "def result():\n    return 0\n"
+    student = "def result():\n    value = 0\n    return value\n"
+    baseline = {
+        "passed": 4,
+        "total": 10,
+        "per_test": [
+            {"num": number, "status": "PASS" if number in {1, 2, 6, 7} else "FAIL"}
+            for number in range(1, 11)
+        ],
+    }
+
+    with patch.object(scoring, "run_tests", return_value=_test_result(3, 5)), patch.object(
+        scoring, "run_secret_tests", return_value=_test_result(2, 5)
+    ), patch.object(scoring, "_run_tests_on_sabotaged", return_value=baseline), patch.object(
+        scoring, "llm_score_submission", return_value={"score": 0, "explanation": "One failing test was fixed."}
+    ):
+        result = scoring.evaluate_submission(
+            workspace_path="unused",
+            student_code=student,
+            original_code="def result():\n    return 1\n",
+            sabotaged_code=buggy,
+            target_file="main.py",
+            bug_func_name="result",
+            bug_func_names=["result"],
+            hints_used=0,
+        )
+
+    assert result["passed"] == 5
+    assert result["total_tests"] == 10
+    assert result["test_score"] == 17
+    assert result["total_score"] == 15
+
+
 def test_llm_grade_can_contribute_at_most_ten_points():
-    with patch.object(scoring, "run_tests", return_value=_test_result(0, 1)), patch.object(
-        scoring, "run_secret_tests", return_value=_test_result(0, 1)
+    with patch.object(scoring, "run_tests", return_value=_test_result(0, 3)), patch.object(
+        scoring, "run_secret_tests", return_value=_test_result(0, 3)
     ), patch.object(scoring, "llm_score_submission", return_value={
         "score": 100,
         "explanation": "The LLM assessment is perfect.",
@@ -127,6 +221,7 @@ def test_untouched_bug_function_gets_zero_without_llm_call():
 
     llm_review.assert_not_called()
     assert result["llm_score"] == 0
+    assert result["test_score"] == 0
     assert result["total_score"] == 0
 
 

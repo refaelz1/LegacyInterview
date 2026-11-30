@@ -27,6 +27,7 @@ def test_temporary_rate_limit_is_not_reported_as_empty_credit_balance():
     assert llm_quota_error_message(ProviderError("HTTP 429: too many requests")) is None
 from architect.saboteur import (
     _extract_function_source,
+    _GenerationUsageTracker,
     _has_only_case_changes,
     _has_only_return_value_changes,
     _has_revealing_comment,
@@ -35,6 +36,7 @@ from architect.saboteur import (
     _is_supported_test_args,
     _pick_simple_functions,
     _meets_bug_detection_threshold,
+    _persist_generation_telemetry,
     _sabotage_one_helper,
     _stable_result_repr,
     _try_exec,
@@ -42,6 +44,116 @@ from architect.saboteur import (
     saboteur_init,
     verify_sabotage,
 )
+
+
+def test_sabotage_helper_uses_bug_first_pipeline_by_default(monkeypatch):
+    monkeypatch.delenv("CHALLENGE_PIPELINE", raising=False)
+    with patch("architect.saboteur._bug_first_sabotage_one_helper", return_value=("source", {})) as bug_first:
+        result = _sabotage_one_helper(
+            bug_func_name="target",
+            current_source="def target(value):\n    return value\n",
+            surface_func_name="target",
+            surface_source="",
+            instructions="",
+            llm=object(),
+            indirect_mode=False,
+        )
+
+    assert result == ("source", {})
+    bug_first.assert_called_once()
+
+
+def test_generation_usage_tracker_counts_tokens_and_failed_calls():
+    usage = {"llm_calls": 0, "failed_llm_calls": 0, "input_tokens": 0, "output_tokens": 0}
+    response = SimpleNamespace(usage_metadata={"input_tokens": 120, "output_tokens": 35})
+    llm = Mock()
+    llm.invoke.side_effect = [response, RuntimeError("provider unavailable")]
+    tracked = _GenerationUsageTracker(llm, usage)
+
+    assert tracked.invoke([]) is response
+    with pytest.raises(RuntimeError, match="provider unavailable"):
+        tracked.invoke([])
+
+    assert usage == {"llm_calls": 2, "failed_llm_calls": 1, "input_tokens": 120, "output_tokens": 35}
+
+
+def test_bug_injection_prompt_includes_the_future_bug_first_test_contract():
+    llm = Mock()
+    llm.invoke.return_value = SimpleNamespace(content=json.dumps({
+        "sabotaged_function_code": "def target(value):\n    return value + 1\n",
+        "bug_description": "Adds one to the returned value.",
+    }))
+
+    result = _inject_bug_into_function(
+        func_source="def target(value):\n    return value\n",
+        func_name="target",
+        llm=llm,
+        test_cases=[],
+        original_results={},
+    )
+
+    assert result is not None
+    system_prompt = llm.invoke.call_args.args[0][0].content
+    assert "BUG-FIRST CONTRACT" in system_prompt
+    assert "exactly 10 valid, diverse" in system_prompt
+    assert "at least 6 of those 10" in system_prompt
+    assert "none of the cases crashes" in system_prompt
+
+
+def test_generation_telemetry_persists_failures_and_usage():
+    state = {
+        "generation_id": "generation-1",
+        "generation_usage": {"llm_calls": 3, "failed_llm_calls": 1, "input_tokens": 1200, "output_tokens": 350},
+    }
+    failures = [{"stage": "test_generation", "failure_code": "invalid_json"}]
+    with patch.dict("os.environ", {"LLM_PROVIDER": "openai", "LLM_MODEL": "gpt-4o"}), patch(
+        "supabase_generation_prompts.record_generation_failures"
+    ) as record_failures, patch("supabase_generation_prompts.record_generation_event") as record_usage:
+        _persist_generation_telemetry(state, failures)
+
+    record_failures.assert_called_once_with("generation-1", failures)
+    record_usage.assert_called_once_with(
+        "generation-1",
+        "architect",
+        "llm_usage",
+        payload={
+            "llm_calls": 3,
+            "failed_llm_calls": 1,
+            "input_tokens": 1200,
+            "output_tokens": 350,
+            "provider": "openai",
+            "model": "gpt-4o",
+        },
+    )
+
+
+def test_saboteur_caps_candidate_attempts_across_candidate_files(tmp_path):
+    function_names = [f"candidate_{index}" for index in range(12)]
+    source = "\n\n".join(f"def {name}(value):\n    return value + {index}" for index, name in enumerate(function_names))
+    candidate_files = []
+    for index in range(3):
+        candidate_file = tmp_path / f"candidate_{index}.py"
+        candidate_file.write_text(source, encoding="utf-8")
+        candidate_files.append(str(candidate_file))
+
+    state = {
+        "target_file": candidate_files[0],
+        "candidate_files": candidate_files,
+        "nesting_level": 5,
+        "num_bugs": 2,
+        "generation_id": "generation-budget-test",
+        "generation_failures": [],
+    }
+    picker = Mock(side_effect=lambda _source, count, *_args, **_kwargs: function_names[:count])
+    with patch("architect.saboteur.get_llm", return_value=object()), patch(
+        "architect.saboteur._pick_simple_functions", picker
+    ), patch("architect.saboteur._sabotage_one_helper", return_value=(None, None)) as attempt, patch(
+        "architect.saboteur._persist_generation_telemetry"
+    ), pytest.raises(RuntimeError, match="Failed to inject 2 bugs"):
+        saboteur_init(state)
+
+    assert attempt.call_count == 12
+    assert picker.call_count == 2
 
 
 def test_candidate_with_too_few_runnable_tests_is_skipped_before_injection():
@@ -317,10 +429,20 @@ def test_saboteur_uses_clean_baseline_for_dependent_bugs(tmp_path, pipeline, sec
         else:
             new_source = current_source.replace("return helper(value)", second_change)
         buggy_function, _, _ = _extract_function_source(new_source, name)
+        detects_bug = name == "helper" or second_change != "return value"
+        split_cases = [
+            {
+                **case,
+                "expected": str(ast.literal_eval(case["args"])[0]),
+                "expected_is_repr": True,
+                "detects_bug": detects_bug,
+            }
+            for case in cases
+        ]
         return new_source, {
             "test_cases": cases,
-            "public_tests": cases[:5],
-            "secret_tests": cases[5:],
+            "public_tests": split_cases[:5],
+            "secret_tests": split_cases[5:],
             "bug_description": "Changed result.",
             "_debug_func_name": name,
             "_debug_func_source": original_function,
@@ -346,7 +468,10 @@ def test_saboteur_uses_clean_baseline_for_dependent_bugs(tmp_path, pipeline, sec
             return
         result = saboteur_init(state)
 
-    assert [test["expected"] for test in result["bug_specific_tests"]["target"]] == [str(value) for value in range(10)]
+    expected_test_count = 10
+    assert [test["expected"] for test in result["bug_specific_tests"]["target"]] == [
+        str(value) for value in range(expected_test_count)
+    ]
 
 
 def test_saboteur_does_not_mix_functions_from_different_candidate_files(tmp_path):
@@ -442,23 +567,31 @@ def test_bug_first_variant_flags_fail_closed_and_validates_contract():
     valid_result = {
         "target_file": "sample.py",
         "sabotaged_code": "def target(value):\n    return 0\n",
-        "public_tests": [{"args": f"({i},)"} for i in range(5)],
-        "secret_tests": [{"args": f"({i + 5},)"} for i in range(5)],
+        "public_tests": [{"args": f"({i},)"} for i in range(3)],
+        "secret_tests": [{"args": f"({i + 3},)"} for i in range(3)],
     }
     assert validate_challenge_contract(valid_result) == (True, "")
 
-    missing_secret = {**valid_result, "secret_tests": valid_result["secret_tests"][:4]}
+    missing_secret = {**valid_result, "secret_tests": valid_result["secret_tests"][:2]}
     valid, reason = validate_challenge_contract(missing_secret)
     assert not valid
-    assert "5 secret" in reason
+    assert "3 secret" in reason
 
 
-def test_bug_first_helper_requires_ten_detecting_tests():
+def test_bug_first_helper_accepts_six_detecting_tests_and_splits_three_three():
     from architect.saboteur import _bug_first_sabotage_one_helper
 
     current = "def target(value):\n    return value\n"
     buggy = "def target(value):\n    return 0\n"
-    test_cases = [{"args": f"({i},)", "correct_output": str(i)} for i in range(16)]
+    test_cases = [{"args": f"({i},)", "correct_output": str(i)} for i in range(10)]
+
+    def execute(source, _name, _data, **_kwargs):
+        results = {}
+        for case in test_cases:
+            value = ast.literal_eval(case["args"])[0]
+            actual = 0 if "return 0" in source and 1 <= value <= 6 else value
+            results[case["args"]] = (True, str(actual))
+        return results
 
     with patch(
         "architect.saboteur._inject_bug_into_function",
@@ -468,10 +601,7 @@ def test_bug_first_helper_requires_ten_detecting_tests():
         return_value={"test_cases": test_cases},
     ), patch(
         "architect.saboteur._execute_tests_on_source",
-        side_effect=lambda source, _name, _data, **_kwargs: {
-            case["args"]: (True, "0" if "return 0" in source else str(ast.literal_eval(case["args"])[0]))
-            for case in test_cases
-        },
+        side_effect=execute,
     ):
         candidate, data = _bug_first_sabotage_one_helper(
             bug_func_name="target",
@@ -485,8 +615,12 @@ def test_bug_first_helper_requires_ten_detecting_tests():
 
     assert candidate is not None
     assert data is not None
+    assert len(data["detecting_tests"]) == 6
     assert len(data["public_tests"]) == 5
     assert len(data["secret_tests"]) == 5
+    assert sum(test["detects_bug"] for test in data["public_tests"]) >= 3
+    assert sum(test["detects_bug"] for test in data["secret_tests"]) >= 3
+    assert sum(not test["detects_bug"] for test in data["public_tests"] + data["secret_tests"]) == 4
 
 
 def test_test_argument_parser_rejects_executable_expressions():
@@ -618,6 +752,29 @@ def test_test_generation_never_retries_more_than_twice():
 
     assert result is None
     assert llm.invoke.call_count == 2
+
+
+def test_bug_first_test_generation_requires_ten_distinct_cases():
+    cases = [{"args": f"({index},)"} for index in range(10)]
+    llm = SimpleNamespace(invoke=Mock(return_value=SimpleNamespace(content=json.dumps({"test_cases": cases}))))
+    with patch(
+        "architect.saboteur._test_case_diversity_signature",
+        side_effect=lambda args: f"pattern-{ast.literal_eval(args)[0] % 4}",
+    ):
+        result = _generate_tests_for_function(
+            func_source="def target(value):\n    return value\n",
+            func_name="target",
+            surface_func_name="target",
+            surface_source="",
+            llm=llm,
+            indirect_mode=False,
+            target_test_count=10,
+            min_accepted_test_count=10,
+        )
+
+    assert result is not None
+    assert len(result["test_cases"]) == 10
+    assert "EXACTLY 10 test cases" in llm.invoke.call_args.args[0][0].content
 
 
 def test_test_generation_reports_progress_while_generating_and_validating():

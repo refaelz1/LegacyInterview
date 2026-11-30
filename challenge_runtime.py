@@ -376,6 +376,7 @@ def create_challenge(
         "generation_progress_callback": progress_callback,
         "prompt_supplements": load_generation_prompt_supplements(),
         "generation_failures": [],
+        "generation_usage": {},
     }
     result = graph.invoke(initial_state)
 

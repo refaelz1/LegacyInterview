@@ -215,14 +215,25 @@ def deploy_challenge(state: ArchitectState) -> ArchitectState:
         if not all_tests:
             continue
         
-        baseline_passing = [test for test in all_tests if test.get("detects_bug") is False]
-        bug_detecting = [test for test in all_tests if test.get("detects_bug") is not False]
-        if baseline_passing:
-            public = bug_detecting[:4] + baseline_passing[:1]
-            secret = bug_detecting[4:9] + baseline_passing[1:2]
+        if os.getenv("CHALLENGE_PIPELINE", "bug_first").strip().lower() == "bug_first":
+            public = bug.get("public_tests") or []
+            secret = bug.get("secret_tests") or []
+            if (
+                len(public) != 5
+                or len(secret) != 5
+                or sum(test.get("detects_bug") is True for test in public) < 3
+                or sum(test.get("detects_bug") is True for test in secret) < 3
+            ):
+                raise RuntimeError(f"Bug-first pipeline requires five public and five secret tests with at least three detections each for {func_name}")
         else:
-            public = bug_detecting[:5]
-            secret = bug_detecting[5:10]
+            baseline_passing = [test for test in all_tests if test.get("detects_bug") is False]
+            bug_detecting = [test for test in all_tests if test.get("detects_bug") is not False]
+            if baseline_passing:
+                public = bug_detecting[:4] + baseline_passing[:1]
+                secret = bug_detecting[4:9] + baseline_passing[1:2]
+            else:
+                public = bug_detecting[:5]
+                secret = bug_detecting[5:10]
         
         bugs_with_tests.append({
             "function_name": func_name,
@@ -250,13 +261,13 @@ def deploy_challenge(state: ArchitectState) -> ArchitectState:
         for test_case in bug.get("secret_tests", [])
     ]
 
-    if os.getenv("CHALLENGE_PIPELINE", "legacy").strip().lower() == "bug_first":
+    if os.getenv("CHALLENGE_PIPELINE", "bug_first").strip().lower() == "bug_first":
         public_count = len(state["public_tests"])
         secret_count = len(state["secret_tests"])
-        if public_count < 5:
-            raise RuntimeError(f"Bug-first pipeline requires at least 5 public tests; got {public_count}")
-        if secret_count < 5:
-            raise RuntimeError(f"Bug-first pipeline requires at least 5 secret tests; got {secret_count}")
+        if public_count < 3:
+            raise RuntimeError(f"Bug-first pipeline requires at least 3 public tests; got {public_count}")
+        if secret_count < 3:
+            raise RuntimeError(f"Bug-first pipeline requires at least 3 secret tests; got {secret_count}")
     
     def _build_multi_bug_test_file(bugs: list, test_type: str = "public") -> str:
         """Build a test file with separate sections for each bug."""
