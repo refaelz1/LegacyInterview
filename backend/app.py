@@ -642,6 +642,7 @@ def _run_challenge_job(
             "timer_remaining": timer_minutes * 60 if timer_minutes else None,
             "challenge_summary": workspace.challenge_summary,
             "challenge_round_id": payload.round_id,
+            "can_manage_round": _can_manage_challenge_round(session, payload.round_id),
             "storage_warning": session.progress_storage_warning,
         }
         job.status = "completed"
@@ -1260,6 +1261,18 @@ def _require_round_creator(session: UserSession) -> None:
     _require_round_publisher(session.challenge_round_id, session)
 
 
+def _can_manage_challenge_round(session: UserSession, round_id: str | None = None) -> bool:
+    managed_round_id = round_id or session.challenge_round_id
+    if not managed_round_id:
+        return True
+    actor = f"{session.identity.get('provider', '')}:{session.identity.get('user_id', '')}"
+    try:
+        publisher = get_challenge_round_publisher(managed_round_id, _course_id())
+    except ChallengeRoundStoreError:
+        return False
+    return bool(publisher and publisher == actor)
+
+
 def _require_round_publisher(round_id: str, session: UserSession) -> str:
     actor = f"{session.identity.get('provider', '')}:{session.identity.get('user_id', '')}"
     try:
@@ -1382,6 +1395,7 @@ def get_challenge(session: UserSession = Depends(require_session)) -> dict[str, 
         "timer_remaining": max(0, int(session.timer_deadline - time.time())) if session.timer_deadline else None,
         "challenge_summary": workspace.challenge_summary,
         "published_round": session.published_round,
+        "can_manage_round": _can_manage_challenge_round(session),
         "chat_history": session.chat_history,
         "chat_log": session.chat_log,
         "hint_log": session.hint_log,

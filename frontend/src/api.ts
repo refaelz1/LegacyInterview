@@ -37,6 +37,7 @@ export type ChallengeSetup = {
 export type ChallengeData = {
   workspace_id: string;
   challenge_round_id?: string | null;
+  can_manage_round?: boolean;
   repo_url: string;
   target_file: string;
   file_path: string;

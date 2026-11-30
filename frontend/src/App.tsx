@@ -1535,7 +1535,7 @@ function App() {
               <div className="editor-footer"><span><Code2 size={14} />Python</span><span>{code.split("\n").length} lines</span>{dirty && <span className="unsaved-indicator">Not saved</span>}</div>
             </div>
             <section className="self-assessment-panel"><div><p className="eyebrow">BEFORE SUBMITTING</p><h2>Self-assessment</h2></div><label>Confidence in your fix<div className="range-line"><input type="range" min={1} max={5} value={selfConfidence} onChange={(event) => setSelfConfidence(Number(event.target.value))} /><output>{selfConfidence}/5</output></div></label><label>Known limitations<textarea value={knownLimitations} onChange={(event) => setKnownLimitations(event.target.value)} maxLength={4000} rows={2} placeholder="Optional: note anything you could not verify." /></label></section>
-            <div className="editor-cta-row"><button className="button button-secondary" onClick={() => void handleRunAndViewPublicTests()} disabled={busy}><Play size={16} />Public tests</button><button className="button button-secondary" onClick={() => void handleShowDiff()} disabled={busy || selectedFile !== challenge.target_file} title={selectedFile !== challenge.target_file ? "Diff snapshot is available for the challenge target file" : "View changes"}><Code2 size={16} />View changes</button>{session.role === "instructor" && <button className="button button-secondary" onClick={() => void handleShowDiagnosis()} disabled={busy}><CircleHelp size={16} />What to fix and where</button>}{!challenge.challenge_round_id && <button className="button button-secondary" onClick={() => setPublishDialogOpen(true)} disabled={busy || Boolean(publishedRound)}><Share2 size={16} />Publish challenge</button>}<button className="button button-primary submit-button" onClick={() => void handleSubmit()} disabled={busy || selectedFile !== challenge.target_file} title={selectedFile !== challenge.target_file ? "Select the challenge target file before submitting" : "Submit fix"}><Upload size={16} />Submit fix</button></div>
+            <div className="editor-cta-row"><button className="button button-secondary" onClick={() => void handleRunAndViewPublicTests()} disabled={busy}><Play size={16} />Public tests</button><button className="button button-secondary" onClick={() => void handleShowDiff()} disabled={busy || selectedFile !== challenge.target_file} title={selectedFile !== challenge.target_file ? "Diff snapshot is available for the challenge target file" : "View changes"}><Code2 size={16} />View changes</button>{session.role === "instructor" && challenge.can_manage_round !== false && <button className="button button-secondary" onClick={() => void handleShowDiagnosis()} disabled={busy}><CircleHelp size={16} />What to fix and where</button>}{!challenge.challenge_round_id && challenge.can_manage_round !== false && <button className="button button-secondary" onClick={() => setPublishDialogOpen(true)} disabled={busy || Boolean(publishedRound)}><Share2 size={16} />Publish challenge</button>}<button className="button button-primary submit-button" onClick={() => void handleSubmit()} disabled={busy || selectedFile !== challenge.target_file} title={selectedFile !== challenge.target_file ? "Select the challenge target file before submitting" : "Submit fix"}><Upload size={16} />Submit fix</button></div>
             {publishDialogOpen && <div className="publish-dialog-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setPublishDialogOpen(false); }}><section className="publish-dialog" role="dialog" aria-modal="true" aria-labelledby="publish-dialog-title"><div className="panel-heading"><div><p className="eyebrow">SHARED CHALLENGE</p><h2 id="publish-dialog-title">Publish challenge</h2></div><button className="icon-button" onClick={() => setPublishDialogOpen(false)} aria-label="Close publish dialog"><XCircle size={16} /></button></div><label className="publish-field">Maximum chat messages per student<input type="number" min={0} max={100} step={1} value={roundChatMessageLimit} onChange={(event) => setRoundChatMessageLimit(Math.min(100, Math.max(0, Number(event.target.value))))} disabled={busy} /></label><div className="option-row"><div><strong>Timed challenge</strong><small>Set a countdown for this published round.</small></div><button type="button" className={`switch ${roundTimeLimitEnabled ? "switch-on" : ""}`} role="switch" aria-label="Timed challenge" aria-checked={roundTimeLimitEnabled} onClick={() => setRoundTimeLimitEnabled((enabled) => !enabled)} disabled={busy}><span /></button></div>{roundTimeLimitEnabled && <label className="publish-field">Time limit in minutes<input type="number" min={1} max={120} step={5} value={roundTimerMinutes} onChange={(event) => setRoundTimerMinutes(Number(event.target.value))} onBlur={(event) => setRoundTimerMinutes(Math.min(120, Math.max(1, Number(event.target.value) || 30))) } disabled={busy} /></label>}<label className="publish-private-option"><input type="checkbox" checked={roundVisibility === "private"} onChange={(event) => setRoundVisibility(event.target.checked ? "private" : "public")} disabled={busy || session.role !== "instructor"} /><span><strong>Private challenge</strong>{session.role !== "instructor" && <small>You need instructor permission to publish a private challenge.</small>}</span></label>{session.role !== "instructor" && <p className="publish-permission-note">Students can publish public challenges only.</p>}<div className="publish-dialog-actions"><button className="button button-secondary" onClick={() => setPublishDialogOpen(false)} disabled={busy}>Cancel</button><button className="button button-primary" onClick={() => void handlePublishRound()} disabled={busy}>Publish challenge</button></div></section></div>}
             {publishedRound && (
               <section className="round-share-panel" aria-live="polite">
@@ -1544,16 +1544,74 @@ function App() {
                   <strong>{publishedRound.round_id}</strong>
                   <small>{publishedRound.visibility === "private" ? "Private challenge code" : "Published in public catalog"} · {publishedRound.timer_minutes > 0 ? `${publishedRound.timer_minutes} min time limit` : "No time limit"} · {publishedRound.chat_messages_per_student} chat messages/student · Artifact {publishedRound.artifact_hash.slice(0, 12)} · Tests {publishedRound.tests_hash.slice(0, 12)}</small>
                 </div>
-                {publishedRound.visibility === "private" && publishedRound.status === "prepared" && <button className="button button-secondary" onClick={() => void handleRoundTransition(publishedRound.round_id, "open")} disabled={busy}><Play size={15} />Open round</button>}
-                {publishedRound.visibility === "private" && publishedRound.status === "open" && <button className="button button-secondary" onClick={() => void handleRoundTransition(publishedRound.round_id, "close")} disabled={busy}><XCircle size={15} />Close round</button>}
+                {challenge.can_manage_round !== false && publishedRound.visibility === "private" && publishedRound.status === "prepared" && <button className="button button-secondary" onClick={() => void handleRoundTransition(publishedRound.round_id, "open")} disabled={busy}><Play size={15} />Open round</button>}
+                {challenge.can_manage_round !== false && publishedRound.visibility === "private" && publishedRound.status === "open" && <button className="button button-secondary" onClick={() => void handleRoundTransition(publishedRound.round_id, "close")} disabled={busy}><XCircle size={15} />Close round</button>}
                 {publishedRound.status === "open" && <button className="button button-secondary" onClick={() => void handleCopyChallengeLink(publishedRound.round_id)} aria-label={copiedChallengeLinkId === publishedRound.round_id ? "Challenge link copied" : "Copy challenge link"}><Link2 size={15} />{copiedChallengeLinkId === publishedRound.round_id ? "Link copied" : "Copy challenge link"}</button>}
                 {publishedRound.visibility === "private" && publishedRound.status === "prepared" && <small className="round-link-hint">Open the round before sharing its direct link.</small>}
                 <button className="icon-button" onClick={async () => { try { await navigator.clipboard.writeText(publishedRound.round_id); setRoundCopied(true); } catch { setError("Clipboard access is unavailable. Select and copy the round code."); } }} aria-label="Copy round code" title="Copy round code"><Copy size={16} /></button>
                 {roundCopied && <span className="round-copied">Copied</span>}
               </section>
             )}
-            {publicTestsView && <section className="test-panel public-tests-panel" aria-label="Public tests source"><div className="panel-heading"><div><p className="eyebrow">PUBLIC TESTS · {publicTestsView.file_path}</p><h2>{testResult ? `${testResult.passed} of ${testResult.total} passed` : `Showing ${publicTestsView.total} tests`}</h2></div>{testResult && <span className={`result-pill ${testResult.all_passed ? "pill-success" : "pill-warning"}`}>{testResult.all_passed ? <CheckCircle2 size={15} /> : <AlertCircle size={15} />}{testResult.all_passed ? "All passing" : "Needs work"}</span>}<button className="icon-button" onClick={() => { setPublicTestsView(null); setTestResult(null); }} aria-label="Close public tests"><XCircle size={16} /></button></div><div className="public-test-table simple-test-table"><div className="public-test-table-header"><span>Test</span><span>Function</span><span>Input</span><span>Expected</span><span>Actual</span></div>{((publicTestsView.tests && publicTestsView.tests.length ? publicTestsView.tests : (testResult?.per_test ?? []).map((item) => ({ num: item.num, function_name: item.function_name ?? "target", args: item.args ?? "Not provided", expected: item.expected ?? "Not provided" })))).map((test) => { const result = (testResult?.per_test ?? []).find((item) => item.num === test.num); const actual = result?.actual_raw ?? result?.actual;
- return <article className="simple-test-row" key={test.num}><div className="simple-test-status"><span className={result?.status === "PASS" ? "test-pass" : result?.status ? "test-fail" : "test-pending"}>{result?.status === "PASS" ? <Check size={15} /> : result?.status ? <XCircle size={15} /> : <TerminalSquare size={15} />}</span><strong>Test {test.num}</strong></div><button className="test-function-link" type="button" onClick={() => void handleJumpToTestFunction(test.function_name)}>{test.function_name}</button><code>{test.args}</code><code>{test.expected}</code><code>{actual === undefined ? (result ? "Not returned" : "—") : formatTestActual(actual)}</code></article>; })}</div><p className="muted-copy">Showing {publicTestsView.total} public tests. Secret tests are not shown.</p></section>}
+            {publicTestsView && (
+              <section className="test-panel public-tests-panel" role="region" aria-label="Public tests source">
+                <div className="test-terminal-bar">
+                  <div className="test-terminal-title">
+                    <span className="test-terminal-dots" aria-hidden="true"><i /><i /><i /></span>
+                    <span>public-tests</span>
+                  </div>
+                  <button className="icon-button" onClick={() => { setPublicTestsView(null); setTestResult(null); }} aria-label="Close public tests"><XCircle size={16} /></button>
+                </div>
+                <div className="test-terminal-summary">
+                  <div>
+                    <p className="test-terminal-command"><span>$</span> pytest {selectedFile}</p>
+                    <p className="test-terminal-caption">{publicTestsView.file_path} · {testResult ? `${testResult.passed} of ${testResult.total} passed` : `Showing ${publicTestsView.total} tests`}</p>
+                  </div>
+                  {testResult && (
+                    <span className={`test-terminal-result ${testResult.all_passed ? "test-terminal-result-pass" : "test-terminal-result-fail"}`}>
+                      {testResult.all_passed ? <CheckCircle2 size={16} /> : <XCircle size={16} />}
+                      {testResult.all_passed ? "PASSED" : "FAILED"}
+                    </span>
+                  )}
+                </div>
+                <div className="test-terminal-list">
+                  {((publicTestsView.tests && publicTestsView.tests.length
+                    ? publicTestsView.tests
+                    : (testResult?.per_test ?? []).map((item) => ({
+                        num: item.num,
+                        function_name: item.function_name ?? "target",
+                        args: item.args ?? "Not provided",
+                        expected: item.expected ?? "Not provided",
+                      }))
+                  )).map((test) => {
+                    const result = (testResult?.per_test ?? []).find((item) => item.num === test.num);
+                    const actual = result?.actual_raw ?? result?.actual;
+                    const status = result?.status === "PASS" ? "PASS" : result?.status ? "FAIL" : "PENDING";
+                    return (
+                      <article className={`test-terminal-row test-terminal-row-${status.toLowerCase()}`} key={test.num}>
+                        <div className="test-terminal-status">
+                          {status === "PASS" ? <Check size={14} /> : status === "FAIL" ? <XCircle size={14} /> : <TerminalSquare size={14} />}
+                          <strong>{status}</strong>
+                        </div>
+                        <div className="test-terminal-case">
+                          <div className="test-terminal-case-head">
+                            <span>Test {test.num}</span>
+                            <button className="test-function-link" type="button" onClick={() => void handleJumpToTestFunction(test.function_name)} aria-label={`Jump to ${test.function_name}`} title={`Jump to ${test.function_name}`}>
+                              {test.function_name} <span aria-hidden="true">↗</span>
+                            </button>
+                          </div>
+                          <dl className="test-terminal-values">
+                            <div><dt>INPUT</dt><dd><code>{test.args}</code></dd></div>
+                            <div><dt>EXPECTED</dt><dd><code>{test.expected}</code></dd></div>
+                            <div><dt>ACTUAL</dt><dd><code>{actual === undefined ? (result ? "Not returned" : "—") : formatTestActual(actual)}</code></dd></div>
+                          </dl>
+                        </div>
+                      </article>
+                    );
+                  })}
+                </div>
+                <p className="test-terminal-footer">Showing {publicTestsView.total} public tests. Secret tests are not shown.</p>
+              </section>
+            )}
             {diagnosis && <section className="test-panel diagnosis-panel"><div className="panel-heading"><div><p className="eyebrow">LOCAL TEST DIAGNOSIS</p><h2>{diagnosis.file_path}</h2></div><button className="icon-button" onClick={() => setDiagnosis(null)} aria-label="Close diagnosis"><XCircle size={16} /></button></div><p><strong>Function:</strong> {diagnosis.functions.join(", ") || "Target logic"}</p><p>{diagnosis.bug_description}</p><pre className="expected-diff">{diagnosis.diff || "No focused diff is available."}</pre></section>}
             {diffOpen && diffResult && <section className="test-panel diff-panel"><div className="panel-heading"><div><p className="eyebrow">WORKSPACE DIFF</p><h2>{diffResult.has_changes ? "Your changes" : "No changes yet"}</h2></div><button className="icon-button" onClick={() => setDiffOpen(false)} aria-label="Close diff"><XCircle size={16} /></button></div><pre className="diff-content">{diffResult.diff || "The file is unchanged from the buggy version."}</pre></section>}
           </section>

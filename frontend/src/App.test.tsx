@@ -627,7 +627,7 @@ describe("React challenge experience", () => {
     const editor = await screen.findByRole("textbox", { name: "Code editor" });
     await user.type(editor, "# work in progress");
     await user.click(screen.getByRole("button", { name: /^public tests$/i }));
-    expect(await screen.findByText("1 of 2 passed")).toBeTruthy();
+    expect(await screen.findByText(/1 of 2 passed/)).toBeTruthy();
     await user.click(screen.getByRole("button", { name: "Back to challenges" }));
 
     await waitFor(() => expect(mocks.saveFile).toHaveBeenCalledWith("src/demo.py", editedCode));
@@ -682,30 +682,54 @@ describe("React challenge experience", () => {
     await screen.findByRole("heading", { name: "src/demo.py" });
     await user.type(screen.getByPlaceholderText(/note anything you could not verify/i), "Old attempt note");
     await user.click(screen.getByRole("button", { name: /^public tests$/i }));
-    expect(await screen.findByText("1 of 2 passed")).toBeTruthy();
+    expect(await screen.findByText(/1 of 2 passed/)).toBeTruthy();
     await user.click(screen.getByRole("button", { name: "Challenge history" }));
     mocks.challenge.mockResolvedValueOnce(nextChallenge);
     await user.click(await screen.findByRole("button", { name: "Resume attempt" }));
 
     expect(await screen.findByRole("heading", { name: "src/other.py" })).toBeTruthy();
-    expect(screen.queryByText("1 of 2 passed")).toBeNull();
+    expect(screen.queryByText(/1 of 2 passed/)).toBeNull();
     expect(screen.queryByLabelText("Public tests source")).toBeNull();
     expect(screen.getByText("Tests not run")).toBeTruthy();
     expect((screen.getByPlaceholderText(/note anything you could not verify/i) as HTMLTextAreaElement).value).toBe("");
   });
 
-  it("shows public tests in one simple function input expected actual table", async () => {
+  it("hides solution and round controls for an instructor who does not own the round", async () => {
+    mocks.session.mockResolvedValue({ authenticated: true, identity, role: "instructor", has_model_key: true, workspace_id: "workspace-1", hints_used: 0, submission_count: 0 });
+    mocks.challenge.mockResolvedValue({
+      ...challenge,
+      challenge_round_id: "12345678-1234-4234-8234-123456789abc",
+      can_manage_round: false,
+      published_round: {
+        round_id: "12345678-1234-4234-8234-123456789abc",
+        artifact_hash: "artifact",
+        tests_hash: "tests",
+        timer_minutes: 30,
+        chat_messages_per_student: 5,
+        visibility: "private",
+        status: "prepared",
+      },
+    });
+    render(<App />);
+
+    expect(await screen.findByRole("heading", { name: "src/demo.py" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /what to fix and where/i })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Publish challenge" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Open round" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Close round" })).toBeNull();
+  });
+
+  it("shows public tests in a terminal-style function input expected actual view", async () => {
     const user = userEvent.setup();
     render(<App />);
 
     expect(await screen.findByRole("heading", { name: "src/demo.py" })).toBeTruthy();
     await user.click(screen.getByRole("button", { name: /^public tests$/i }));
-    expect(await screen.findByText("Function")).toBeTruthy();
-    expect(screen.getByText("Input")).toBeTruthy();
-    expect(screen.getByText("Expected")).toBeTruthy();
-    expect(screen.getByText("Actual")).toBeTruthy();
+    expect((await screen.findAllByText("INPUT")).length).toBeGreaterThan(0);
+    expect(screen.getAllByText("EXPECTED").length).toBeGreaterThan(0);
+    expect(screen.getAllByText("ACTUAL").length).toBeGreaterThan(0);
+    expect(screen.getAllByRole("button", { name: /jump to target/i }).length).toBeGreaterThan(0);
     expect(screen.queryByText(/str len=/i)).toBeNull();
-    expect(screen.getByText(/Secret tests are not shown/)).toBeTruthy();
   });
 
   it("loads a challenge, runs tests, requests a hint and shows submission results", async () => {
