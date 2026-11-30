@@ -127,6 +127,7 @@ class UserSession:
     hint_log: list[dict[str, Any]] = field(default_factory=list)
     public_test_runs: list[dict[str, Any]] = field(default_factory=list)
     public_test_history_complete: bool = True
+    last_public_test_result: dict[str, Any] | None = None
     confirmation_pending: bool = False
     pending_hint_result: dict[str, Any] | None = None
     progress_storage_warning: str = ""
@@ -623,6 +624,7 @@ def _run_challenge_job(
             session.hint_log.clear()
             session.public_test_runs.clear()
             session.public_test_history_complete = True
+            session.last_public_test_result = None
             session.confirmation_pending = False
             session.pending_hint_result = None
             session.progress_storage_warning = ""
@@ -854,7 +856,14 @@ def _oauth_redirect_uri(request: Request, provider: str) -> str:
     return str(request.url_for(route_name))
 
 
-async def _start_oauth_login(request: Request, provider: str) -> Response:
+async def _start_oauth_login(
+    request: Request, provider: str, round_id: str | None = None
+) -> Response:
+    if round_id:
+        try:
+            round_id = str(UUID(round_id))
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail="Invalid challenge round link") from exc
     if provider == "huggingface":
         client_id = os.getenv("OAUTH_CLIENT_ID", "")
         if not _hf_oauth_enabled():
@@ -875,8 +884,9 @@ async def _start_oauth_login(request: Request, provider: str) -> Response:
         and (request.url.scheme, request.url.netloc) != (callback_url.scheme, callback_url.netloc)
     ):
         login_path = "/auth/login" if provider == "huggingface" else "/auth/google/login"
+        query = f"?{urlencode({'round_id': round_id})}" if round_id else ""
         return RedirectResponse(
-            f"{callback_url.scheme}://{callback_url.netloc}{login_path}", status_code=302
+            f"{callback_url.scheme}://{callback_url.netloc}{login_path}{query}", status_code=302
         )
 
     metadata = await _oidc_configuration(provider)
@@ -884,6 +894,7 @@ async def _start_oauth_login(request: Request, provider: str) -> Response:
     request.app.state.oauth_states[state] = {
         "provider": provider,
         "expires_at": time.time() + OAUTH_STATE_TTL_SECONDS,
+        "round_id": round_id,
     }
     scope = "openid profile email" if provider == "google" else "openid profile"
     query = urlencode({
@@ -985,15 +996,16 @@ async def _finish_oauth_login(
         identity_verified=True,
     )
     request.app.state.sessions[session_id] = session
-    response = RedirectResponse("/", status_code=303)
+    redirect_url = f"/?{urlencode({'round_id': state_record['round_id']})}" if state_record.get("round_id") else "/"
+    response = RedirectResponse(redirect_url, status_code=303)
     _set_session_cookie(response, request, session_id)
     response.delete_cookie(cookie_name, path="/auth/callback" if provider == "huggingface" else "/auth/google/callback")
     return response
 
 
 @app.get("/auth/login", name="oauth_login")
-async def oauth_login(request: Request) -> Response:
-    return await _start_oauth_login(request, "huggingface")
+async def oauth_login(request: Request, round_id: str | None = None) -> Response:
+    return await _start_oauth_login(request, "huggingface", round_id)
 
 
 @app.get("/auth/callback", name="oauth_callback")
@@ -1002,8 +1014,8 @@ async def oauth_callback(request: Request, code: str | None = None, state: str |
 
 
 @app.get("/auth/google/login", name="google_oauth_login")
-async def google_oauth_login(request: Request) -> Response:
-    return await _start_oauth_login(request, "google")
+async def google_oauth_login(request: Request, round_id: str | None = None) -> Response:
+    return await _start_oauth_login(request, "google", round_id)
 
 
 @app.get("/auth/google/callback", name="google_oauth_callback")
@@ -1343,6 +1355,7 @@ def get_challenge(session: UserSession = Depends(require_session)) -> dict[str, 
     workspace = _workspace(session)
     return {
         "workspace_id": session.workspace_id,
+        "challenge_round_id": session.challenge_round_id,
         "repo_url": workspace.github_url,
         "target_file": workspace.target_file,
         "code": workspace.read_file(workspace.target_file),
@@ -1360,6 +1373,9 @@ def get_challenge(session: UserSession = Depends(require_session)) -> dict[str, 
         "confirmation_pending": session.confirmation_pending,
         "chat_messages_used": session.chat_messages_used,
         "chat_messages_per_student": session.chat_messages_per_student,
+        "public_test_runs": session.public_test_runs,
+        "public_test_history_complete": session.public_test_history_complete,
+        "last_public_test_result": session.last_public_test_result,
     }
 
 
@@ -1682,6 +1698,7 @@ def resume_challenge(
         session.hint_log = list(progress.get("hint_log") or [])
         session.public_test_runs = list(progress.get("public_test_runs") or [])
         session.public_test_history_complete = bool(progress.get("public_test_history_complete", False))
+        session.last_public_test_result = progress.get("last_public_test_result")
         session.confirmation_pending = bool(progress.get("confirmation_pending"))
         session.pending_hint_result = progress.get("pending_hint_result")
     _persist_challenge_progress(session)
@@ -1890,6 +1907,7 @@ async def run_challenge_tests(
                 "passed": int(result.get("passed", 0)),
                 "total": int(result.get("total", 0)),
             })
+            session.last_public_test_result = result
         _log_session_event(session, "public_tests_run", passed=int(result.get("passed", 0)), total=int(result.get("total", 0)))
         await asyncio.to_thread(_persist_challenge_progress, session, payload.file_path, result)
         result["storage_warning"] = session.progress_storage_warning
@@ -1959,6 +1977,9 @@ async def send_hint(
                     "hints_used": session.hints_used,
                     "chat_messages_used": session.chat_messages_used,
                     "chat_messages_per_student": session.chat_messages_per_student,
+                    "public_test_runs": session.public_test_runs,
+                    "public_test_history_complete": session.public_test_history_complete,
+                    "last_public_test_result": session.last_public_test_result,
                     "penalty": PENALTY_TABLE[min(session.hints_used, len(PENALTY_TABLE) - 1)],
                     "confirmation_pending": session.confirmation_pending,
                     "chat_history": session.chat_log,
@@ -2104,6 +2125,12 @@ def _persist_challenge_progress(
                 "hint_log": session.hint_log,
                 "public_test_runs": session.public_test_runs,
                 "public_test_history_complete": session.public_test_history_complete,
+                "last_public_test_result": (
+                    test_result if test_result is not None
+                    else session.last_public_test_result
+                    if session.last_public_test_result is not None
+                    else previous.get("last_public_test_result")
+                ),
                 "confirmation_pending": session.confirmation_pending,
                 "pending_hint_result": session.pending_hint_result,
                 "timer_deadline": session.timer_deadline,
@@ -2113,7 +2140,6 @@ def _persist_challenge_progress(
                 "submission_count": session.submission_count,
                 "last_submission_result": session.last_submission_result,
                 "reflection_saved": session.reflection_saved,
-                "last_public_test_result": test_result if test_result is not None else previous.get("last_public_test_result"),
                 "private_artifacts": private_artifacts,
             }
             with tempfile.NamedTemporaryFile(

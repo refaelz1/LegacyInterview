@@ -36,6 +36,7 @@ export type ChallengeSetup = {
 
 export type ChallengeData = {
   workspace_id: string;
+  challenge_round_id?: string | null;
   repo_url: string;
   target_file: string;
   file_path: string;
@@ -52,6 +53,9 @@ export type ChallengeData = {
   confirmation_pending?: boolean;
   chat_messages_used?: number;
   chat_messages_per_student?: number;
+  public_test_runs?: Array<{ ran_at: string; passed: number; total: number }>;
+  public_test_history_complete?: boolean;
+  last_public_test_result?: TestResult | null;
   storage_warning?: string;
   published_round?: {
     round_id: string;

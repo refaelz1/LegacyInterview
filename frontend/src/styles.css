@@ -37,7 +37,7 @@ button:disabled { cursor: not-allowed; opacity: .58; }
 @media (prefers-reduced-motion: no-preference) {
   .app-shell > main, .app-shell > section { animation: interface-arrive .42s cubic-bezier(.2,.7,.25,1) both; }
 }
-@keyframes interface-arrive { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: translateY(0); } }
+@keyframes interface-arrive { from { opacity: 0; } to { opacity: 1; } }
 
 .auth-shell { min-height: 100vh; display: grid; grid-template-columns: minmax(0, 1.08fr) minmax(390px, .92fr); background: var(--panel); }
 .auth-visual { position: relative; display: flex; flex-direction: column; min-height: 100vh; overflow: hidden; padding: 38px clamp(36px, 6vw, 88px); color: #f3f6f2; background: var(--navy); }
@@ -113,6 +113,7 @@ button:disabled { cursor: not-allowed; opacity: .58; }
 .keyless-notice-copy span { color: #79500e; font-size: 12px; line-height: 1.5; }
 .keyless-connect-button { flex: 0 0 auto; white-space: nowrap; }
 .history-panel { position: fixed; z-index: 25; top: 68px; right: clamp(12px, 3vw, 40px); display: grid; width: min(440px, calc(100vw - 24px)); max-height: calc(100vh - 84px); gap: 14px; overflow-y: auto; border: 1px solid var(--line); border-top: 3px solid var(--accent); border-radius: 5px; padding: 18px; background: var(--panel); box-shadow: 0 20px 50px #13291e26; }
+.topbar-surface-backdrop { position: fixed; z-index: 24; top: 58px; right: 0; bottom: 0; left: 0; border: 0; padding: 0; background: rgb(20 39 31 / 8%); cursor: default; }
 .history-panel > p { margin: 0; color: var(--muted); font-size: 13px; }
 .history-list { display: grid; gap: 10px; }
 .history-entry { display: grid; gap: 9px; border-top: 1px solid var(--line); padding-top: 12px; }
@@ -270,6 +271,10 @@ round-share-panel { display: flex; align-items: center; gap: 12px; margin-top: 1
 .challenge-layout { display: grid; width: min(100% - 48px, 1480px); grid-template-columns: minmax(0, 1.55fr) minmax(330px, .78fr); align-items: start; gap: 22px; margin: 27px auto 50px; }
 .editor-column, .side-column { display: grid; grid-template-columns: minmax(0, 1fr); min-width: 0; gap: 14px; }
 .challenge-heading { display: flex; align-items: end; justify-content: space-between; gap: 18px; min-height: 56px; }
+.challenge-title-block { display: grid; justify-items: start; gap: 8px; min-width: 0; }
+.back-to-challenges { display: inline-flex; min-height: 28px; align-items: center; gap: 6px; border: 0; border-radius: 4px; padding: 0 7px; color: var(--muted); background: transparent; font-size: 12px; font-weight: 600; }
+.back-to-challenges:hover:not(:disabled) { color: var(--accent); background: #e4f0e5; }
+.back-to-challenges:disabled { cursor: progress; opacity: .65; }
 .challenge-heading h1 { max-width: 68vw; overflow: hidden; margin: 0; font: 500 21px 'IBM Plex Mono', monospace; text-overflow: ellipsis; white-space: nowrap; }
 .heading-stats { gap: 14px; padding-bottom: 4px; }
 .heading-stats span { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
@@ -422,6 +427,7 @@ round-share-panel { display: flex; align-items: center; gap: 12px; margin-top: 1
 }
 @media (max-width: 760px) {
   .history-panel { top: 60px; right: 8px; width: calc(100% - 16px); max-height: calc(100vh - 70px); }
+  .topbar-surface-backdrop { top: 53px; }
   .participant-row { grid-template-columns: minmax(0, 1fr) auto; gap: 5px 10px; }
   .participant-row strong { text-align: left; }
   .auth-shell { display: block; background: var(--page); }

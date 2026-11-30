@@ -15,6 +15,7 @@ import {
   FlaskConical,
   History,
   KeyRound,
+  Link2,
   Lightbulb,
   LoaderCircle,
   LogOut,
@@ -233,6 +234,7 @@ function AttemptCharts({ attempts, hasMore }: { attempts: InstructorAttempt[]; h
 function App() {
   const [config, setConfig] = useState<AppConfig | null>(null);
   const [session, setSession] = useState<SessionInfo | null>(null);
+  const [directRoundId, setDirectRoundId] = useState(() => new URLSearchParams(window.location.search).get("round_id")?.trim() || null);
   const [identity, setIdentity] = useState<Identity | null>(null);
   const [page, setPage] = useState<"login" | "setup" | "challenge" | "results">("login");
   const [error, setError] = useState("");
@@ -263,6 +265,10 @@ function App() {
   const [editingRoundId, setEditingRoundId] = useState<string | null>(null);
   const [dashboardLoading, setDashboardLoading] = useState(false);
   const [copiedManagedRoundId, setCopiedManagedRoundId] = useState<string | null>(null);
+  const [copiedManagedRoundLinkId, setCopiedManagedRoundLinkId] = useState<string | null>(null);
+  const directRoundJoinStarted = useRef(false);
+  const topbarRef = useRef<HTMLElement | null>(null);
+  const keyEntryRef = useRef<HTMLFormElement | null>(null);
   const [courseAccess, setCourseAccess] = useState<CourseAccessStatus | null>(null);
   const [courseAccessRequests, setCourseAccessRequests] = useState<CourseAccessRequest[]>([]);
   const [courseAccessLoading, setCourseAccessLoading] = useState(false);
@@ -392,6 +398,40 @@ function App() {
   }, []);
 
   useEffect(() => {
+    if (!session?.authenticated || !directRoundId || directRoundJoinStarted.current) return;
+    directRoundJoinStarted.current = true;
+    const url = new URL(window.location.href);
+    url.searchParams.delete("round_id");
+    window.history.replaceState({}, "", `${url.pathname}${url.search}${url.hash}`);
+    setDirectRoundId(null);
+    if (session.workspace_id) {
+      void api.challenge().then((current) => {
+        if (current.challenge_round_id !== directRoundId) {
+          setError("You already have an active challenge. Return to challenges before opening another round link.");
+        }
+      }).catch((cause: unknown) => {
+        setError(cause instanceof Error ? cause.message : "Could not check the active challenge before opening this link.");
+      });
+      return;
+    }
+    void handleOpenDirectRound(directRoundId);
+  }, [directRoundId, session?.authenticated, session?.workspace_id]);
+
+  useEffect(() => {
+    if (!topbarSurface && !keyEntryOpen) return;
+    const dismissOutside = (event: PointerEvent) => {
+      const target = event.target;
+      if (!(target instanceof Node)) return;
+      if (topbarRef.current?.contains(target) || keyEntryRef.current?.contains(target)) return;
+      if (target instanceof Element && target.closest(".topbar-panel-host, .instructor-rounds-panel, .attempt-window")) return;
+      setTopbarSurface(null);
+      setKeyEntryOpen(false);
+    };
+    document.addEventListener("pointerdown", dismissOutside);
+    return () => document.removeEventListener("pointerdown", dismissOutside);
+  }, [keyEntryOpen, topbarSurface]);
+
+  useEffect(() => {
     if (page !== "challenge" || timerRemaining === null) return;
     const timerId = window.setInterval(() => {
       setTimerRemaining((remaining) => {
@@ -476,6 +516,7 @@ function App() {
       if (current.storage_warning) setError(current.storage_warning);
       setSelectedFile(current.target_file);
       setCode(current.code);
+      setTestResult(current.last_public_test_result ?? null);
       setTimerRemaining(typeof current.timer_remaining === "number" ? current.timer_remaining : null);
       setMessages((current.chat_history ?? []).map((item) => ({
         role: item.role,
@@ -662,6 +703,20 @@ function App() {
     }
   }
 
+  async function handleOpenDirectRound(roundId: string) {
+    try {
+      const history = await api.history();
+      const resumable = history.attempts.find((attempt) => attempt.round_id === roundId && attempt.resumable);
+      if (resumable) {
+        await handleResumeAttempt(resumable.workspace_id);
+        return;
+      }
+    } catch {
+      // Joining a round can still succeed when history is unavailable.
+    }
+    await handleJoinRound(roundId);
+  }
+
   async function handlePublishRound() {
     setError("");
     setBusy(true);
@@ -720,6 +775,55 @@ function App() {
       setError(cause instanceof Error ? cause.message : "Could not save file");
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function handleBackToChallenges() {
+    if (!challenge || !selectedFile) return;
+    setBusy(true);
+    setStatus("Saving your attempt");
+    setError("");
+    try {
+      const saved = await api.saveFile(selectedFile, code);
+      setDirty(false);
+      const warning = saved?.storage_warning || "";
+      let history = studentHistory ?? { attempts: [], limit: 50 };
+      let historyWarning = "";
+      try {
+        history = await api.history();
+      } catch {
+        historyWarning = "Your attempt was saved locally, but its history could not be refreshed.";
+      }
+      const existingAttempt = history.attempts.some((attempt) => attempt.workspace_id === challenge.workspace_id);
+      if (!existingAttempt) {
+        history = {
+          ...history,
+          attempts: [{
+            workspace_id: challenge.workspace_id,
+            started_at: null,
+            updated_at: null,
+            status: "in_progress",
+            hints_used: session?.hints_used ?? challenge.hints_used ?? 0,
+            repo_url: challenge.repo_url,
+            target_file: challenge.target_file,
+            round_id: challenge.challenge_round_id ?? null,
+            submission_count: session?.submission_count ?? challenge.submission_count ?? 0,
+            reflection_saved: false,
+            resumable: true,
+            submissions: [],
+          }, ...history.attempts],
+        };
+      }
+      setStudentHistory(history);
+      setError(warning || historyWarning);
+      setTopbarSurface(null);
+      setChatOpen(false);
+      setPage("setup");
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not save your challenge before leaving");
+    } finally {
+      setBusy(false);
+      setStatus("");
     }
   }
 
@@ -1180,8 +1284,8 @@ function App() {
             <p className="muted-copy">Sign in to save your challenge progress and submissions.</p>
             {error && <div className="notice notice-error" role="alert"><AlertCircle size={17} />{error}</div>}
             {(config.hf_oauth || config.google_oauth) && <div className="auth-provider-buttons">
-              {config.hf_oauth && <a className="button button-primary auth-button" href="/auth/login"><span className="hf-mark">hf</span>Continue with Hugging Face<ChevronRight size={17} /></a>}
-              {config.google_oauth && <a className="button button-secondary auth-button google-auth-button" href="/auth/google/login"><span className="google-mark" aria-hidden="true">G</span>Continue with Google<ChevronRight size={17} /></a>}
+              {config.hf_oauth && <a className="button button-primary auth-button" href={directRoundId ? `/auth/login?round_id=${encodeURIComponent(directRoundId)}` : "/auth/login"}><span className="hf-mark">hf</span>Continue with Hugging Face<ChevronRight size={17} /></a>}
+              {config.google_oauth && <a className="button button-secondary auth-button google-auth-button" href={directRoundId ? `/auth/google/login?round_id=${encodeURIComponent(directRoundId)}` : "/auth/google/login"}><span className="google-mark" aria-hidden="true">G</span>Continue with Google<ChevronRight size={17} /></a>}
             </div>}
             {config.dev_login ? (
               <form className="stack-form" onSubmit={handleLogin}>
@@ -1221,7 +1325,7 @@ function App() {
 
   return (
     <div className="app-shell">
-      <header className="topbar">
+      <header ref={topbarRef} className="topbar">
         <div className="brand-lockup"><span className="brand-mark"><Code2 size={18} /></span><span>FIELDNOTES <i>/ CODE LAB</i></span></div>
         <div className="topbar-context"><span>DEBUGGING WORKSHOP</span>{challenge && <><ChevronRight size={14} /><span className="context-repo">{challenge.repo_url.split("/").slice(-1)[0]}</span></>}</div>
         <div className="user-menu"><button className="icon-button topbar-badge-button" onClick={() => { toggleTopbarSurface("public"); void handleLoadPublicChallenges(); }} aria-label="Open public challenges" title="Public challenges"><Globe2 size={17} /></button>{session.role === "instructor" && <button className="icon-button" onClick={() => { toggleTopbarSurface("rounds"); if (topbarSurface !== "rounds") void handleLoadInstructorDashboard(); }} aria-label="Managed rounds" title="Managed rounds" aria-expanded={topbarSurface === "rounds"}><ListChecks size={17} /></button>}{session.is_course_admin && <button className="icon-button topbar-badge-button" onClick={() => { toggleTopbarSurface("requests"); void handleLoadCourseAccess(); }} aria-label="Instructor access requests" title="Instructor access requests"><UserPlus size={17} />{courseAccessRequests.length > 0 && <span className="topbar-badge">{courseAccessRequests.length}</span>}</button>}<span className="user-avatar">{(identity.display_name || identity.username).charAt(0).toUpperCase()}</span><span className="user-name">{identity.display_name || identity.username}</span><button className="icon-button" onClick={() => void handleLoadHistory()} aria-label="Challenge history" title="Challenge history"><History size={17} /></button><button className="icon-button" onClick={() => void handleLogout()} aria-label="Sign out" title="Sign out"><LogOut size={17} /></button></div>
@@ -1238,11 +1342,14 @@ function App() {
           <KeyRound size={15} />{keyEntryOpen ? "Close" : "Connect model key"}
         </button>
       </div>}
-      {keyEntryOpen && !hasModelAccess && <form className="key-entry-form stack-form" onSubmit={handleSaveModelKey}><label>OpenAI API key<input value={apiKey} onChange={(event) => setApiKey(event.target.value)} type="password" autoComplete="off" required /></label><div className="key-entry-actions"><button className="button button-primary" disabled={busy}>{busy ? <LoaderCircle className="spin" size={16} /> : <ShieldCheck size={16} />}Validate and connect</button><button type="button" className="button button-secondary" onClick={() => { setKeyEntryOpen(false); setApiKey(""); }}>Cancel</button></div></form>}
+      {keyEntryOpen && !hasModelAccess && <form ref={keyEntryRef} className="key-entry-form stack-form" onSubmit={handleSaveModelKey}><label>OpenAI API key<input value={apiKey} onChange={(event) => setApiKey(event.target.value)} type="password" autoComplete="off" required /></label><div className="key-entry-actions"><button className="button button-primary" disabled={busy}>{busy ? <LoaderCircle className="spin" size={16} /> : <ShieldCheck size={16} />}Validate and connect</button><button type="button" className="button button-secondary" onClick={() => { setKeyEntryOpen(false); setApiKey(""); }}>Cancel</button></div></form>}
 
-      {topbarSurface === "public" && renderPublicChallengesPanel()}
-      {topbarSurface === "history" && renderHistoryPanel()}
-      {topbarSurface === "requests" && session.is_course_admin && renderInstructorRequestsPanel()}
+      {topbarSurface && <button type="button" className="topbar-surface-backdrop" aria-label="Close open panel" onClick={() => setTopbarSurface(null)} />}
+      {topbarSurface && <div className="topbar-panel-host">
+        {topbarSurface === "public" && renderPublicChallengesPanel()}
+        {topbarSurface === "history" && renderHistoryPanel()}
+        {topbarSurface === "requests" && session.is_course_admin && renderInstructorRequestsPanel()}
+      </div>}
 
       {(page === "setup" || (session.role === "instructor" && topbarSurface === "rounds")) && (
         <SetupContainer className={page === "setup" ? "setup-layout" : "managed-rounds-host"}>
@@ -1258,9 +1365,12 @@ function App() {
                   <p className="eyebrow">COURSE ACTIVITY</p>
                   <h2>Managed rounds</h2>
                 </div>
-                <button className="button button-secondary" onClick={() => void handleLoadInstructorDashboard()} disabled={dashboardLoading}>
-                  {dashboardLoading ? <LoaderCircle className="spin" size={15} /> : <RefreshCw size={15} />}Refresh
-                </button>
+                <div className="managed-rounds-panel-actions">
+                  <button className="button button-secondary" onClick={() => void handleLoadInstructorDashboard()} disabled={dashboardLoading}>
+                    {dashboardLoading ? <LoaderCircle className="spin" size={15} /> : <RefreshCw size={15} />}Refresh
+                  </button>
+                  <button type="button" className="icon-button" onClick={() => setTopbarSurface(null)} aria-label="Close managed rounds" title="Close managed rounds"><XCircle size={17} /></button>
+                </div>
               </div>
               {(
                 <div id="managed-rounds-content">
@@ -1303,6 +1413,24 @@ function App() {
                             >
                               <Copy size={15} />
                             </button>
+                            {round.status === "open" && <button
+                              type="button"
+                              className="icon-button"
+                              aria-label={copiedManagedRoundLinkId === round.round_id ? "Challenge link copied" : "Copy challenge link"}
+                              title="Copy direct challenge link"
+                              onClick={async () => {
+                                try {
+                                  const url = new URL("/", window.location.origin);
+                                  url.searchParams.set("round_id", round.round_id);
+                                  await navigator.clipboard.writeText(url.toString());
+                                  setCopiedManagedRoundLinkId(round.round_id);
+                                } catch {
+                                  setError("Clipboard access is unavailable. Copy the challenge link from your browser address bar.");
+                                }
+                              }}
+                            >
+                              <Link2 size={15} />
+                            </button>}
                           </div>
                           {round.participants.map((participant, index) => (
                             <div className="participant-row" key={`${participant.student_name}-${index}`}>
@@ -1355,14 +1483,14 @@ function App() {
       {page === "challenge" && challenge && (
         <main className="challenge-layout">
           <section className="editor-column">
-            <div className="challenge-heading"><div><p className="eyebrow">ACTIVE CHALLENGE</p><h1>{challenge.target_file}</h1></div><div className="heading-stats"><span><FlaskConical size={15} />{testResult ? `${testResult.passed}/${testResult.total}` : "Tests not run"}</span><span><Lightbulb size={15} />{session.hints_used ?? challenge.hints_used ?? 0}/5 hints</span>{timerRemaining !== null && <span className={timerRemaining === 0 ? "timer-expired" : "timer-chip"} aria-live="polite" aria-label={`${Math.floor(timerRemaining / 60)} minutes ${timerRemaining % 60} seconds remaining`}><Timer size={15} />{Math.floor(timerRemaining / 60).toString().padStart(2, "0")}:{(timerRemaining % 60).toString().padStart(2, "0")}</span>}</div></div>
+            <div className="challenge-heading"><div className="challenge-title-block"><button type="button" className="back-to-challenges" onClick={() => void handleBackToChallenges()} disabled={busy}><ArrowLeft size={15} />Back to challenges</button><div><p className="eyebrow">ACTIVE CHALLENGE</p><h1>{challenge.target_file}</h1></div></div><div className="heading-stats"><span><FlaskConical size={15} />{testResult ? `${testResult.passed}/${testResult.total}` : "Tests not run"}</span><span><Lightbulb size={15} />{session.hints_used ?? challenge.hints_used ?? 0}/5 hints</span>{timerRemaining !== null && <span className={timerRemaining === 0 ? "timer-expired" : "timer-chip"} aria-live="polite" aria-label={`${Math.floor(timerRemaining / 60)} minutes ${timerRemaining % 60} seconds remaining`}><Timer size={15} />{Math.floor(timerRemaining / 60).toString().padStart(2, "0")}:{(timerRemaining % 60).toString().padStart(2, "0")}</span>}</div></div>
             <div className="editor-frame">
               <div className="editor-toolbar"><div className="file-picker"><FileCode2 size={16} /><select value={selectedFile} onChange={(event) => void handleFileChange(event.target.value)} aria-label="Choose Python file">{challenge.files.map((file) => <option key={file} value={file}>{file}</option>)}</select><ChevronDown size={14} /></div><div className="editor-actions"><span className={`save-state ${dirty ? "save-dirty" : ""}`}>{dirty ? "Unsaved changes" : status || "Saved"}</span><div className="editor-history-actions"><button className="editor-history-button" onClick={() => editorRef.current?.trigger("toolbar", "undo", null)} disabled={busy || !editorReady} aria-label="Undo" title="Undo"><Undo2 size={15} /></button><button className="editor-history-button" onClick={() => editorRef.current?.trigger("toolbar", "redo", null)} disabled={busy || !editorReady} aria-label="Redo" title="Redo"><Redo2 size={15} /></button></div><button className="subtle-button" onClick={() => void handleSave()} disabled={busy || !dirty}>Save</button><button className="subtle-button" onClick={() => void handleReset()} disabled={busy || selectedFile !== challenge.target_file}><RotateCcw size={14} />Reset</button></div></div>
                 <Editor onMount={(editor) => { editorRef.current = editor; setEditorReady(true); }} height="min(54vh, 590px)" language="python" theme="vs-dark" value={code} onChange={(value) => { setCode(value ?? ""); setDirty(true); }} options={{ minimap: { enabled: false }, fontSize: 14, lineNumbers: "on", scrollBeyondLastLine: false, wordWrap: "on", padding: { top: 16 } }} />
               <div className="editor-footer"><span><Code2 size={14} />Python</span><span>{code.split("\n").length} lines</span>{dirty && <span className="unsaved-indicator">Not saved</span>}</div>
             </div>
             <section className="self-assessment-panel"><div><p className="eyebrow">BEFORE SUBMITTING</p><h2>Self-assessment</h2></div><label>Confidence in your fix<div className="range-line"><input type="range" min={1} max={5} value={selfConfidence} onChange={(event) => setSelfConfidence(Number(event.target.value))} /><output>{selfConfidence}/5</output></div></label><label>Known limitations<textarea value={knownLimitations} onChange={(event) => setKnownLimitations(event.target.value)} maxLength={4000} rows={2} placeholder="Optional: note anything you could not verify." /></label></section>
-            <div className="editor-cta-row"><button className="button button-secondary" onClick={() => void handleRunAndViewPublicTests()} disabled={busy}><Play size={16} />Public tests</button><button className="button button-secondary" onClick={() => void handleShowDiff()} disabled={busy || selectedFile !== challenge.target_file} title={selectedFile !== challenge.target_file ? "Diff snapshot is available for the challenge target file" : "View changes"}><Code2 size={16} />View changes</button>{session.role === "instructor" && <button className="button button-secondary" onClick={() => void handleShowDiagnosis()} disabled={busy}><CircleHelp size={16} />What to fix and where</button>}<button className="button button-secondary" onClick={() => setPublishDialogOpen(true)} disabled={busy || Boolean(publishedRound)}><Share2 size={16} />Publish challenge</button><button className="button button-primary submit-button" onClick={() => void handleSubmit()} disabled={busy || selectedFile !== challenge.target_file} title={selectedFile !== challenge.target_file ? "Select the challenge target file before submitting" : "Submit fix"}><Upload size={16} />Submit fix</button></div>
+            <div className="editor-cta-row"><button className="button button-secondary" onClick={() => void handleRunAndViewPublicTests()} disabled={busy}><Play size={16} />Public tests</button><button className="button button-secondary" onClick={() => void handleShowDiff()} disabled={busy || selectedFile !== challenge.target_file} title={selectedFile !== challenge.target_file ? "Diff snapshot is available for the challenge target file" : "View changes"}><Code2 size={16} />View changes</button>{session.role === "instructor" && <button className="button button-secondary" onClick={() => void handleShowDiagnosis()} disabled={busy}><CircleHelp size={16} />What to fix and where</button>}{!challenge.challenge_round_id && <button className="button button-secondary" onClick={() => setPublishDialogOpen(true)} disabled={busy || Boolean(publishedRound)}><Share2 size={16} />Publish challenge</button>}<button className="button button-primary submit-button" onClick={() => void handleSubmit()} disabled={busy || selectedFile !== challenge.target_file} title={selectedFile !== challenge.target_file ? "Select the challenge target file before submitting" : "Submit fix"}><Upload size={16} />Submit fix</button></div>
             {publishDialogOpen && <div className="publish-dialog-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setPublishDialogOpen(false); }}><section className="publish-dialog" role="dialog" aria-modal="true" aria-labelledby="publish-dialog-title"><div className="panel-heading"><div><p className="eyebrow">SHARED CHALLENGE</p><h2 id="publish-dialog-title">Publish challenge</h2></div><button className="icon-button" onClick={() => setPublishDialogOpen(false)} aria-label="Close publish dialog"><XCircle size={16} /></button></div><label className="publish-field">Maximum chat messages per student<input type="number" min={0} max={100} step={1} value={roundChatMessageLimit} onChange={(event) => setRoundChatMessageLimit(Math.min(100, Math.max(0, Number(event.target.value))))} disabled={busy} /></label><div className="option-row"><div><strong>Timed challenge</strong><small>Set a countdown for this published round.</small></div><button type="button" className={`switch ${roundTimeLimitEnabled ? "switch-on" : ""}`} role="switch" aria-label="Timed challenge" aria-checked={roundTimeLimitEnabled} onClick={() => setRoundTimeLimitEnabled((enabled) => !enabled)} disabled={busy}><span /></button></div>{roundTimeLimitEnabled && <label className="publish-field">Time limit in minutes<input type="number" min={1} max={120} step={5} value={roundTimerMinutes} onChange={(event) => setRoundTimerMinutes(Number(event.target.value))} onBlur={(event) => setRoundTimerMinutes(Math.min(120, Math.max(1, Number(event.target.value) || 30))) } disabled={busy} /></label>}<label className="publish-private-option"><input type="checkbox" checked={roundVisibility === "private"} onChange={(event) => setRoundVisibility(event.target.checked ? "private" : "public")} disabled={busy || session.role !== "instructor"} /><span><strong>Private challenge</strong>{session.role !== "instructor" && <small>You need instructor permission to publish a private challenge.</small>}</span></label>{session.role !== "instructor" && <p className="publish-permission-note">Students can publish public challenges only.</p>}<div className="publish-dialog-actions"><button className="button button-secondary" onClick={() => setPublishDialogOpen(false)} disabled={busy}>Cancel</button><button className="button button-primary" onClick={() => void handlePublishRound()} disabled={busy}>Publish challenge</button></div></section></div>}
             {publishedRound && (
               <section className="round-share-panel" aria-live="polite">

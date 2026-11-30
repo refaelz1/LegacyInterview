@@ -255,6 +255,28 @@ describe("React challenge experience", () => {
     expect(googleLink.getAttribute("href")).toBe("/auth/google/login");
   });
 
+  it("preserves a direct challenge link through login and joins it after session restore", async () => {
+    const roundId = "12345678-1234-4234-8234-123456789abc";
+    window.history.replaceState({}, "", `/?round_id=${roundId}`);
+    mocks.config.mockResolvedValue({ hf_oauth: true, google_oauth: true, dev_login: false, dev_diagnostics: false, model_key_configured: true, course_mode: false });
+    mocks.session.mockResolvedValue({ authenticated: false });
+    const loginView = render(<App />);
+
+    expect((await screen.findByRole("link", { name: /continue with hugging face/i })).getAttribute("href")).toBe(`/auth/login?round_id=${roundId}`);
+    expect(screen.getByRole("link", { name: /continue with google/i }).getAttribute("href")).toBe(`/auth/google/login?round_id=${roundId}`);
+
+    loginView.unmount();
+    window.history.replaceState({}, "", `/?round_id=${roundId}`);
+    mocks.session.mockResolvedValue({ authenticated: true, identity, role: "student", has_model_key: true, workspace_id: null });
+    mocks.startChallenge.mockResolvedValue({ job_id: "direct-round-job", status: "queued" });
+    mocks.waitForChallenge.mockResolvedValue({ ...challenge, challenge_round_id: roundId });
+    render(<App />);
+
+    expect(await screen.findByRole("heading", { name: "src/demo.py" })).toBeTruthy();
+    await waitFor(() => expect(mocks.startChallenge).toHaveBeenCalledWith({ round_id: roundId }));
+    expect(window.location.search).toBe("");
+  });
+
   it("shows startup failures instead of an endless loading screen", async () => {
     mocks.config.mockRejectedValueOnce(new Error("Server unavailable"));
     render(<App />);
@@ -444,6 +466,53 @@ describe("React challenge experience", () => {
     expect(mocks.reviewCourseAccessRequest).toHaveBeenCalledWith("request-1", "approved");
   }, 10000);
 
+  it("copies a direct link for an open managed challenge round", async () => {
+    const user = userEvent.setup();
+    const roundId = "12345678-1234-4234-8234-123456789abc";
+    const previousClipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+    mocks.session.mockResolvedValue({ authenticated: true, identity, role: "instructor", has_model_key: true, workspace_id: null });
+    mocks.instructorDashboard.mockResolvedValue({ rounds: [{ round_id: roundId, repo_url: "https://github.com/acme/demo", target_file: "src/demo.py", status: "open", timer_minutes: 0, chat_messages_per_student: 5, visibility: "private", participants: [] }] });
+    try {
+      render(<App />);
+      await user.click(await screen.findByRole("button", { name: "Managed rounds" }));
+      await user.click(await screen.findByRole("button", { name: "Copy challenge link" }));
+
+      const expectedUrl = new URL("/", window.location.origin);
+      expectedUrl.searchParams.set("round_id", roundId);
+      expect(writeText).toHaveBeenCalledWith(expectedUrl.toString());
+      expect(await screen.findByRole("button", { name: "Challenge link copied" })).toBeTruthy();
+    } finally {
+      if (previousClipboard) Object.defineProperty(navigator, "clipboard", previousClipboard);
+      else Reflect.deleteProperty(navigator, "clipboard");
+    }
+  });
+
+  it("closes managed rounds with its close button or an outside click but leaves chat open", async () => {
+    const user = userEvent.setup();
+    mocks.session.mockResolvedValue({ authenticated: true, identity, role: "instructor", has_model_key: true, workspace_id: "workspace-1" });
+    mocks.challenge.mockResolvedValue(challenge);
+    mocks.instructorDashboard.mockResolvedValue({ rounds: [{ round_id: "private-close", repo_url: null, target_file: null, status: "open", timer_minutes: 0, chat_messages_per_student: 5, visibility: "private", participants: [] }] });
+    render(<App />);
+
+    await user.click(await screen.findByRole("button", { name: "Managed rounds" }));
+    expect(await screen.findByRole("region", { name: "Managed rounds" })).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: "Close open panel" }));
+    expect(screen.queryByRole("region", { name: "Managed rounds" })).toBeNull();
+
+    await user.click(screen.getByRole("button", { name: "Managed rounds" }));
+    await user.click(screen.getByRole("button", { name: "Close managed rounds" }));
+    expect(screen.queryByRole("region", { name: "Managed rounds" })).toBeNull();
+
+    await user.click(screen.getByRole("button", { name: "Managed rounds" }));
+    await user.click(screen.getByRole("button", { name: "Open AI chat" }));
+    expect(screen.queryByRole("region", { name: "Managed rounds" })).toBeNull();
+    expect(screen.getByRole("dialog", { name: "AI debugging chat" })).toBeTruthy();
+    await user.click(document.body);
+    expect(screen.getByRole("dialog", { name: "AI debugging chat" })).toBeTruthy();
+  });
+
   it("loads a safe summary of the student's challenge history", async () => {
     const user = userEvent.setup();
     render(<App />);
@@ -482,6 +551,31 @@ describe("React challenge experience", () => {
 
     expect(mocks.resume).toHaveBeenCalledWith("attempt-open");
     expect(await screen.findByRole("heading", { name: "src/demo.py" })).toBeTruthy();
+  });
+
+  it("saves editor changes when going back and restores them with the last test result", async () => {
+    const user = userEvent.setup();
+    const editedCode = `${challenge.code}# work in progress`;
+    const lastTestResult = { passed: 1, total: 2, score: 40, output: "Test 1: PASS", all_passed: false, per_test: [] };
+    mocks.history.mockResolvedValue({ attempts: [], limit: 50 });
+    mocks.challenge
+      .mockResolvedValueOnce(challenge)
+      .mockResolvedValueOnce({ ...challenge, code: editedCode, last_public_test_result: lastTestResult });
+    mocks.saveFile.mockResolvedValue({ status: "saved", storage_warning: "" });
+    render(<App />);
+
+    const editor = await screen.findByRole("textbox", { name: "Code editor" });
+    await user.type(editor, "# work in progress");
+    await user.click(screen.getByRole("button", { name: /^public tests$/i }));
+    expect(await screen.findByText("1 of 2 passed")).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: "Back to challenges" }));
+
+    await waitFor(() => expect(mocks.saveFile).toHaveBeenCalledWith("src/demo.py", editedCode));
+    await user.click(await screen.findByRole("button", { name: "Continue challenge" }));
+
+    expect(mocks.resume).toHaveBeenCalledWith("workspace-1");
+    expect(await screen.findByText("1/2", { selector: ".heading-stats span" })).toBeTruthy();
+    expect((await screen.findByRole("textbox", { name: "Code editor" }) as HTMLTextAreaElement).value).toBe(editedCode);
   });
 
   it("asks before resuming when editor changes are unsaved", async () => {
@@ -924,7 +1018,7 @@ describe("React challenge experience", () => {
     mocks.session.mockResolvedValue({ authenticated: true, identity, role: "student", has_model_key: true, workspace_id: null, hints_used: 0, submission_count: 0 });
     mocks.publicChallengeRounds.mockResolvedValue({ rounds: [{ round_id: "public-round-1", repo_url: "https://github.com/acme/demo", target_file: "src/demo.py", status: "open", opened_at: null, timer_minutes: 30, chat_messages_per_student: 5, published_by: "huggingface:creator", participant_count: 4, submission_count: 4, average_score: 82.5 }] });
     mocks.startChallenge.mockResolvedValue({ job_id: "public-job", status: "queued" });
-    mocks.waitForChallenge.mockResolvedValue(challenge);
+    mocks.waitForChallenge.mockResolvedValue({ ...challenge, challenge_round_id: "public-round-1" });
     render(<App />);
 
     await user.click(await screen.findByRole("button", { name: "Open public challenges" }));
@@ -932,6 +1026,8 @@ describe("React challenge experience", () => {
     expect(screen.getByText(/4 participants/)).toBeTruthy();
     await user.click(screen.getByRole("button", { name: "Join challenge" }));
     await waitFor(() => expect(mocks.startChallenge).toHaveBeenCalledWith({ round_id: "public-round-1" }));
+    expect(await screen.findByRole("heading", { name: "src/demo.py" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Publish challenge" })).toBeNull();
   });
 
   it("disables private publishing for students and explains the permission", async () => {

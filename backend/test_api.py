@@ -300,7 +300,8 @@ class BackendApiTests(unittest.TestCase):
         }), patch.object(api, "_oidc_configuration", return_value=metadata), patch.object(
             api.httpx, "AsyncClient", FakeAsyncClient
         ):
-            login = self.client.get("/auth/login", follow_redirects=False)
+            round_id = str(uuid4())
+            login = self.client.get(f"/auth/login?round_id={round_id}", follow_redirects=False)
             self.assertEqual(login.status_code, 302)
             state = self.client.cookies.get(api.OAUTH_STATE_COOKIE)
             self.assertTrue(state)
@@ -316,6 +317,7 @@ class BackendApiTests(unittest.TestCase):
             )
 
         self.assertEqual(callback.status_code, 303)
+        self.assertEqual(callback.headers["location"], f"/?round_id={round_id}")
         session_cookie = callback.headers["set-cookie"].lower()
         self.assertIn("httponly", session_cookie)
         self.assertIn("secure", session_cookie)
@@ -334,9 +336,10 @@ class BackendApiTests(unittest.TestCase):
         }) as metadata:
             for origin in ("http://127.0.0.1:5173", "http://localhost:5173"):
                 with self.subTest(origin=origin):
-                    login = self.client.get(f"{origin}/auth/login", follow_redirects=False)
+                    round_id = str(uuid4())
+                    login = self.client.get(f"{origin}/auth/login?round_id={round_id}", follow_redirects=False)
                     self.assertEqual(login.status_code, 302)
-                    self.assertEqual(login.headers["location"], "http://localhost:7860/auth/login")
+                    self.assertEqual(login.headers["location"], f"http://localhost:7860/auth/login?round_id={round_id}")
                     self.assertNotIn("set-cookie", login.headers)
             metadata.assert_not_called()
             self.assertFalse(api.app.state.oauth_states)
@@ -1760,6 +1763,7 @@ class BackendApiTests(unittest.TestCase):
                 "hint_log": [],
                 "public_test_runs": [{"ran_at": "2026-01-01T10:00:00Z", "passed": 1, "total": 2}],
                 "public_test_history_complete": True,
+                "last_public_test_result": {"passed": 1, "total": 2, "score": 40, "output": "Test 1: PASS"},
                 "confirmation_pending": False,
             }
             progress_path.write_text(json.dumps(progress), encoding="utf-8")
@@ -1782,6 +1786,10 @@ class BackendApiTests(unittest.TestCase):
             self.assertEqual(session.chat_log[0]["question"], "Why?")
             self.assertEqual(len(session.public_test_runs), 1)
             self.assertTrue(session.public_test_history_complete)
+            restored_challenge = self.client.get("/api/challenge").json()
+            self.assertEqual(restored_challenge["public_test_runs"], progress["public_test_runs"])
+            self.assertTrue(restored_challenge["public_test_history_complete"])
+            self.assertEqual(restored_challenge["last_public_test_result"], progress["last_public_test_result"])
             self.assertEqual((workspace / "main.py").read_text(encoding="utf-8"), "value = 2\n")
 
             progress["status"] = "submitted"
