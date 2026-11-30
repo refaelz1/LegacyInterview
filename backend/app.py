@@ -87,6 +87,7 @@ JOB_RETENTION_SECONDS = 24 * 60 * 60
 
 DEFAULT_CHAT_MESSAGE_LIMIT = 5
 MAX_CHAT_MESSAGE_LIMIT = 100
+PERSONAL_CHALLENGE_DAILY_LIMIT = 3
 STATE_CLEANUP_INTERVAL_SECONDS = 5 * 60
 PENALTY_TABLE = [0, 2, 6, 12, 20, 30]
 _HINT_AFFIRMATIONS = {
@@ -1114,6 +1115,21 @@ def start_challenge(
     job = ChallengeJob(job_id=job_id, owner_session_id=session.session_id)
     request.app.state.jobs[job_id] = job
     try:
+        if personal_generation:
+            try:
+                reservation = reserve_personal_challenge_generation(
+                    job_id,
+                    dict(session.identity),
+                    _course_id(),
+                    PERSONAL_CHALLENGE_DAILY_LIMIT,
+                )
+            except CourseAccessStoreError as exc:
+                logger.warning("Personal challenge quota reservation failed: %s", type(exc).__name__)
+                raise HTTPException(status_code=503, detail="Personal challenge quota is temporarily unavailable") from exc
+            if not reservation.get("reserved"):
+                if reservation.get("reason") == "daily_limit":
+                    raise HTTPException(status_code=429, detail="Daily personal challenge limit reached")
+                raise HTTPException(status_code=503, detail="Personal challenge quota could not be reserved")
         request.app.state.executor.submit(
             _run_challenge_job, job_id, session.session_id, normalized, captured_api_key
         )
