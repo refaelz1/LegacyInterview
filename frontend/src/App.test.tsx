@@ -567,12 +567,20 @@ describe("React challenge experience", () => {
 
     await user.click(await screen.findByRole("button", { name: "Challenge history" }));
     expect(await screen.findByRole("heading", { name: "Challenge history" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Refresh challenge history" }).textContent).toBe("");
+    expect(screen.getByRole("button", { name: "Refresh challenge history" }).parentElement).toBe(screen.getByRole("button", { name: "Close history" }).parentElement);
     await user.click(screen.getByRole("button", { name: "Open public challenges" }));
     expect(await screen.findByRole("heading", { name: "Open challenges" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Refresh public challenges" }).textContent).toBe("");
+    expect(screen.getByRole("button", { name: "Refresh public challenges" }).parentElement).toBe(screen.getByRole("button", { name: "Close public challenges" }).parentElement);
     await user.click(screen.getByRole("button", { name: "Managed rounds" }));
     expect(await screen.findByRole("region", { name: "Managed rounds" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Refresh managed rounds" }).textContent).toBe("");
+    expect(screen.getByRole("button", { name: "Refresh managed rounds" }).parentElement).toBe(screen.getByRole("button", { name: "Close managed rounds" }).parentElement);
     await user.click(screen.getByRole("button", { name: "Instructor access requests" }));
     expect(await screen.findByRole("heading", { name: "Instructor requests" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Refresh instructor requests" }).textContent).toBe("");
+    expect(screen.getByRole("button", { name: "Refresh instructor requests" }).parentElement).toBe(screen.getByRole("button", { name: "Close instructor requests" }).parentElement);
 
     expect(mocks.history).toHaveBeenCalledTimes(1);
     expect(mocks.publicChallengeRounds).toHaveBeenCalledTimes(1);

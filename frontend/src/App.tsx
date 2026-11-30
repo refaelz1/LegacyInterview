@@ -1222,8 +1222,8 @@ function App() {
         <div className="panel-heading">
           <div><p className="eyebrow">PUBLIC CHALLENGE CATALOG</p><h2>Open challenges</h2></div>
           <div className="managed-rounds-panel-actions">
-            <button className="button button-secondary" onClick={() => void handleLoadPublicChallenges()} disabled={publicChallengesLoading}>
-              {publicChallengesLoading ? <LoaderCircle className="spin" size={15} /> : <RefreshCw size={15} />}Refresh
+            <button type="button" className="icon-button panel-refresh-button" onClick={() => void handleLoadPublicChallenges()} disabled={publicChallengesLoading} aria-label="Refresh public challenges" title="Refresh public challenges">
+              {publicChallengesLoading ? <LoaderCircle className="spin" size={15} /> : <RefreshCw size={15} />}
             </button>
             <button className="icon-button" onClick={() => setTopbarSurface(null)} aria-label="Close public challenges"><XCircle size={16} /></button>
           </div>
@@ -1254,8 +1254,8 @@ function App() {
         <div className="panel-heading">
           <div><p className="eyebrow">ACCESS REVIEW</p><h2>Instructor requests</h2></div>
           <div className="managed-rounds-panel-actions">
-            <button className="button button-secondary" onClick={() => void handleLoadCourseAccess()} disabled={courseAccessLoading}>
-              {courseAccessLoading ? <LoaderCircle className="spin" size={15} /> : <RefreshCw size={15} />}Refresh
+            <button type="button" className="icon-button panel-refresh-button" onClick={() => void handleLoadCourseAccess()} disabled={courseAccessLoading} aria-label="Refresh instructor requests" title="Refresh instructor requests">
+              {courseAccessLoading ? <LoaderCircle className="spin" size={15} /> : <RefreshCw size={15} />}
             </button>
             <button className="icon-button" onClick={() => setTopbarSurface(null)} aria-label="Close instructor requests"><XCircle size={16} /></button>
           </div>
@@ -1281,8 +1281,8 @@ function App() {
         <div className="panel-heading">
           <div><p className="eyebrow">YOUR WORK</p><h2>Challenge history</h2></div>
           <div className="managed-rounds-panel-actions">
-            <button className="button button-secondary" onClick={() => void loadStudentHistorySummary()} disabled={historyLoading}>
-              {historyLoading ? <LoaderCircle className="spin" size={15} /> : <RefreshCw size={15} />}Refresh
+            <button type="button" className="icon-button panel-refresh-button" onClick={() => void loadStudentHistorySummary()} disabled={historyLoading} aria-label="Refresh challenge history" title="Refresh challenge history">
+              {historyLoading ? <LoaderCircle className="spin" size={15} /> : <RefreshCw size={15} />}
             </button>
             <button className="icon-button" onClick={() => setTopbarSurface(null)} aria-label="Close history"><XCircle size={16} /></button>
           </div>
@@ -1419,8 +1419,8 @@ function App() {
                   <h2>Managed rounds</h2>
                 </div>
                 <div className="managed-rounds-panel-actions">
-                  <button className="button button-secondary" onClick={() => void handleLoadInstructorDashboard()} disabled={dashboardLoading}>
-                    {dashboardLoading ? <LoaderCircle className="spin" size={15} /> : <RefreshCw size={15} />}Refresh
+                  <button type="button" className="icon-button panel-refresh-button" onClick={() => void handleLoadInstructorDashboard()} disabled={dashboardLoading} aria-label="Refresh managed rounds" title="Refresh managed rounds">
+                    {dashboardLoading ? <LoaderCircle className="spin" size={15} /> : <RefreshCw size={15} />}
                   </button>
                   <button type="button" className="icon-button" onClick={() => setTopbarSurface(null)} aria-label="Close managed rounds" title="Close managed rounds"><XCircle size={17} /></button>
                 </div>
