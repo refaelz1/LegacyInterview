@@ -752,11 +752,14 @@ class BackendApiTests(unittest.TestCase):
                 self.assertEqual(response.status_code, 202)
                 session.api_key = "key-after-enqueue"
                 function, arguments = queue.pending.pop(0)
+                queued_submission_time = arguments[-1]
                 function(*arguments)
 
             job = self.client.get(f"/api/jobs/{response.json()['job_id']}").json()
         self.assertEqual(job["status"], "completed")
         self.assertEqual(captured, ["key-at-enqueue"])
+        self.assertEqual(record["submission"]["submitted_at"], queued_submission_time)
+        self.assertEqual(record["timestamp"], queued_submission_time)
 
     def test_challenge_quota_failure_returns_safe_actionable_job_error(self):
         from llm_config import LLMQuotaExceededError
@@ -1164,10 +1167,31 @@ class BackendApiTests(unittest.TestCase):
                 allowed = self.client.get("/api/instructor/dashboard")
 
         self.assertEqual(allowed.status_code, 200)
-        load_dashboard.assert_called_once_with(session.identity, 100, "local")
+        load_dashboard.assert_called_once_with(session.identity, 100, "local", include_all_private=True)
         encoded = json.dumps(allowed.json())
         self.assertNotIn("secret payload", encoded)
         self.assertNotIn("private@example.com", encoded)
+
+    def test_private_round_attempts_requires_instructor_and_respects_access_result(self):
+        session = self.add_session()
+        round_id = str(uuid4())
+        with patch.object(api, "get_instructor_round_attempts", return_value=None) as load:
+            self.assertEqual(self.client.get(f"/api/instructor/rounds/{round_id}/attempts").status_code, 403)
+            load.assert_not_called()
+            with patch.dict(os.environ, {"COURSE_INSTRUCTOR_IDENTITIES": "development:test-user"}):
+                self.assertEqual(self.client.get(f"/api/instructor/rounds/{round_id}/attempts?offset=20").status_code, 404)
+                load.assert_called_once_with(session.identity, round_id, "local", is_admin=True, offset=20)
+                self.assertEqual(self.client.get("/api/instructor/rounds/invalid/attempts").status_code, 404)
+
+    def test_private_round_attempts_response_is_not_cached(self):
+        self.add_session()
+        round_id = str(uuid4())
+        with patch.dict(os.environ, {"COURSE_INSTRUCTOR_IDENTITIES": "development:test-user"}), patch.object(
+            api, "get_instructor_round_attempts", return_value={"attempts": [], "has_more": False, "next_offset": None}
+        ):
+            response = self.client.get(f"/api/instructor/rounds/{round_id}/attempts")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.headers["cache-control"], "no-store")
 
     def test_closed_round_rejects_join_before_job_creation(self):
         self.add_session(api_key="")
@@ -1734,6 +1758,8 @@ class BackendApiTests(unittest.TestCase):
                 "chat_history": [{"role": "user", "content": "Why?"}],
                 "chat_log": [{"question": "Why?", "response": "Check the branch.", "gave_hint": False}],
                 "hint_log": [],
+                "public_test_runs": [{"ran_at": "2026-01-01T10:00:00Z", "passed": 1, "total": 2}],
+                "public_test_history_complete": True,
                 "confirmation_pending": False,
             }
             progress_path.write_text(json.dumps(progress), encoding="utf-8")
@@ -1754,6 +1780,8 @@ class BackendApiTests(unittest.TestCase):
             self.assertEqual(session.hints_used, 2)
             self.assertEqual(session.challenge_timer_minutes, 20)
             self.assertEqual(session.chat_log[0]["question"], "Why?")
+            self.assertEqual(len(session.public_test_runs), 1)
+            self.assertTrue(session.public_test_history_complete)
             self.assertEqual((workspace / "main.py").read_text(encoding="utf-8"), "value = 2\n")
 
             progress["status"] = "submitted"
@@ -2260,6 +2288,12 @@ class BackendApiTests(unittest.TestCase):
             self.assertEqual(first.status_code, 200)
             self.assertEqual(second.status_code, 200)
             self.assertEqual(observed_code, ["value = 1\n", "value = 2\n"])
+            progress = json.loads((private_workspace_dir(workspace) / "progress.json").read_text(encoding="utf-8"))
+            self.assertTrue(progress["public_test_history_complete"])
+            self.assertEqual(len(progress["public_test_runs"]), 2)
+            self.assertEqual(progress["public_test_runs"][0]["passed"], 0)
+            self.assertEqual(progress["public_test_runs"][0]["total"], 1)
+            self.assertEqual(self.progress_upload.call_args.args[0]["public_test_runs"], progress["public_test_runs"])
 
     def test_submit_scores_and_persists_supabase_and_local_record(self):
         with tempfile.TemporaryDirectory() as root, patch.object(repo_cloner, "WORKSPACES_DIR", root):

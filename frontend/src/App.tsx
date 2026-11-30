@@ -35,7 +35,7 @@ import {
   XCircle,
 } from "lucide-react";
 import { api, waitForChallenge, waitForJob } from "./api";
-import type { ChallengeData, CourseAccessRequest, CourseAccessStatus, DevDiagnosis, HintResult, Identity, InstructorDashboard, PublicChallengeRound, ReflectionAnswers, ScoreReviewRequest, SessionInfo, StudentHistory, SubmissionResult, TestResult } from "./api";
+import type { ChallengeData, CourseAccessRequest, CourseAccessStatus, DevDiagnosis, HintResult, Identity, InstructorAttempt, InstructorAttemptsPage, InstructorDashboard, PublicChallengeRound, ReflectionAnswers, ScoreReviewRequest, SessionInfo, StudentHistory, SubmissionResult, TestResult } from "./api";
 
 type ChatMessage = { role: "user" | "assistant"; content: string; gave_hint?: boolean };
 type RoundSettingsDraft = { time_limit_enabled: boolean; timer_minutes: number; chat_messages_per_student: number; visibility: "private" | "public" };
@@ -75,6 +75,91 @@ function persistKeylessAccessChoice(userIdentity: Identity | null | undefined, a
 }
 
 type AppConfig = { hf_oauth: boolean; google_oauth: boolean; dev_login: boolean; dev_diagnostics: boolean; model_key_configured: boolean; course_mode: boolean; approved_repositories: string[] };
+
+function displayDate(value: string | null): string {
+  if (!value) return "Unavailable";
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? "Unavailable" : date.toLocaleString();
+}
+
+function elapsedTime(attempt: InstructorAttempt): string {
+  const start = attempt.started_at ? Date.parse(attempt.started_at) : NaN;
+  const end = attempt.submitted_at ? Date.parse(attempt.submitted_at) : attempt.updated_at ? Date.parse(attempt.updated_at) : NaN;
+  if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) return "Unavailable";
+  const seconds = Math.floor((end - start) / 1000);
+  const hours = Math.floor(seconds / 3600);
+  const minutes = Math.floor((seconds % 3600) / 60);
+  return `${hours}h ${minutes}m ${seconds % 60}s`;
+}
+
+function testFraction(passed: number | null, total: number | null): string {
+  return passed == null || total == null ? "Unavailable" : `${passed}/${total}`;
+}
+
+function RoundAttempts({ roundId }: { roundId: string }) {
+  const [open, setOpen] = useState(false);
+  const [page, setPage] = useState<InstructorAttemptsPage | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
+
+  async function load(offset: number) {
+    setLoading(true);
+    setError("");
+    try {
+      const result = await api.instructorRoundAttempts(roundId, offset);
+      setPage((current) => ({ ...result, attempts: offset === 0 ? result.attempts : [...(current?.attempts ?? []), ...result.attempts] }));
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not load attempts");
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  return <div className="round-attempts">
+    <button type="button" className="button button-secondary" aria-expanded={open} onClick={() => { setOpen(!open); if (!open && !page && !loading) void load(0); }}>
+      <History size={15} />{open ? "Hide attempts" : "View attempts"}
+    </button>
+    {open && <div className="attempt-list">
+      {page?.attempts.map((attempt) => <details className="attempt-detail" key={attempt.workspace_id}>
+        <summary><strong>{attempt.student_name || "Student"}</strong><span>{attempt.status.replaceAll("_", " ")}</span><ChevronDown size={15} /></summary>
+        <div className="attempt-content">
+          <dl className="attempt-stats">
+            <div><dt>Started</dt><dd>{displayDate(attempt.started_at)}</dd></div>
+            <div><dt>Last activity</dt><dd>{displayDate(attempt.updated_at)}</dd></div>
+            <div><dt>Submitted</dt><dd>{displayDate(attempt.submitted_at)}</dd></div>
+            <div><dt>Elapsed from start to {attempt.submitted_at ? "submission" : "last activity"}</dt><dd>{elapsedTime(attempt)}</dd></div>
+            <div><dt>Hints used</dt><dd>{attempt.hints_used}</dd></div>
+          </dl>
+          <section aria-label="Public test runs"><h4>Public test runs</h4>
+            {attempt.public_test_runs === null ? <p>History unavailable</p> : <><p>{attempt.public_test_history_complete ? `${attempt.public_test_runs.length} ${attempt.public_test_runs.length === 1 ? "run" : "runs"}` : `Partial history: ${attempt.public_test_runs.length} recorded runs`}</p>{attempt.public_test_runs.map((run, index) => <p key={index}>{displayDate(run.ran_at)}: {run.passed}/{run.total} passed</p>)}</>}
+          </section>
+          <section aria-label="Attempt chat"><h4>Chat</h4>
+            {attempt.chat_log === null ? <p>Chat history unavailable.</p> : attempt.chat_log.length ? attempt.chat_log.map((entry, index) => <div className="attempt-chat-entry" key={index}><p><strong>Student</strong><span>{entry.question}</span></p><p><strong>Code partner{entry.gave_hint ? " · Hint" : ""}</strong><span>{entry.response}</span></p>{entry.hint_summary && <p><strong>Hint summary</strong><span>{entry.hint_summary}</span></p>}</div>) : <p>No chat messages recorded.</p>}
+          </section>
+          <section aria-label="Attempt submissions"><h4>Submissions</h4>
+            {attempt.submissions.length ? attempt.submissions.map((submission, index) => <div className="attempt-submission" key={index}>
+              <strong>Submission {index + 1} · {displayDate(submission.submitted_at)}</strong>
+              <dl className="attempt-stats">
+                <div><dt>Score</dt><dd>{submission.total_score == null ? "Unavailable" : `${submission.total_score}/100`}</dd></div>
+                <div><dt>All tests</dt><dd>{testFraction(submission.passed_tests, submission.total_tests)}</dd></div>
+                <div><dt>Public tests</dt><dd>{testFraction(submission.public_passed, submission.public_total)}</dd></div>
+                <div><dt>Secret tests</dt><dd>{testFraction(submission.secret_passed, submission.secret_total)}</dd></div>
+                <div><dt>Outcome</dt><dd>{submission.submission_outcome?.replaceAll("_", " ") || "Unavailable"}</dd></div>
+                <div><dt>Confidence</dt><dd>{submission.self_assessment?.confidence ?? "Unavailable"}</dd></div>
+              </dl>
+              <p><strong>Known limitations</strong><span>{submission.self_assessment?.known_limitations || "Not provided"}</span></p>
+              <details className="attempt-diff"><summary>Student diff (before / after)</summary><pre>{submission.student_diff || "No diff available."}</pre></details>
+            </div>) : <p>No submissions yet.</p>}
+          </section>
+        </div>
+      </details>)}
+      {page && !page.attempts.length && !loading && <p>No attempts yet.</p>}
+      {loading && <p role="status">Loading attempts...</p>}
+      {error && <div className="attempt-error"><p className="notice notice-error" role="alert">{error}</p><button type="button" className="button button-secondary" onClick={() => void load(page?.next_offset ?? 0)} disabled={loading}><RefreshCw size={15} />Retry</button></div>}
+      {!loading && !error && page?.has_more && page.next_offset !== null && <button type="button" className="button button-secondary" onClick={() => void load(page.next_offset!)}>Load more attempts</button>}
+    </div>}
+  </div>;
+}
 
 function App() {
   const [config, setConfig] = useState<AppConfig | null>(null);
@@ -1166,10 +1251,11 @@ function App() {
                               <strong>{participant.latest_score == null ? "—" : `${participant.latest_score}/100`}</strong>
                             </div>
                           ))}
+                          {round.visibility === "private" && <RoundAttempts roundId={round.round_id} />}
                           <div className="managed-round-actions">
-                            {round.status === "prepared" && <button className="button button-secondary" onClick={() => setEditingRoundId(isEditing ? null : round.round_id)} disabled={busy}>{isEditing ? "Cancel settings" : "Edit settings"}</button>}
-                            {round.status === "prepared" && <button className="button button-secondary" onClick={() => void handleRoundTransition(round.round_id, "open")} disabled={busy}><Play size={15} />Open round</button>}
-                            {round.status === "open" && <button className="button button-secondary" onClick={() => void handleRoundTransition(round.round_id, "close")} disabled={busy}><XCircle size={15} />Close round</button>}
+                            {round.can_manage !== false && round.status === "prepared" && <button className="button button-secondary" onClick={() => setEditingRoundId(isEditing ? null : round.round_id)} disabled={busy}>{isEditing ? "Cancel settings" : "Edit settings"}</button>}
+                            {round.can_manage !== false && round.status === "prepared" && <button className="button button-secondary" onClick={() => void handleRoundTransition(round.round_id, "open")} disabled={busy}><Play size={15} />Open round</button>}
+                            {round.can_manage !== false && round.status === "open" && <button className="button button-secondary" onClick={() => void handleRoundTransition(round.round_id, "close")} disabled={busy}><XCircle size={15} />Close round</button>}
                           </div>
                           {isEditing && <div className="round-settings-editor">
                             <div className="option-row"><div><strong>Timed challenge</strong><small>Turn off for an untimed round.</small></div><button type="button" className={`switch ${draft.time_limit_enabled ? "switch-on" : ""}`} role="switch" aria-label={`${round.round_id} timed challenge`} aria-checked={draft.time_limit_enabled} onClick={() => setRoundSettingsDrafts((current) => ({ ...current, [round.round_id]: { ...draft, time_limit_enabled: !draft.time_limit_enabled } }))}><span /></button></div>
@@ -1187,6 +1273,7 @@ function App() {
           )}
           <form className="setup-panel" onSubmit={handleStartChallenge}>
             <div className="round-join-row"><label>Join a shared class challenge<input value={roundCode} onChange={(event) => setRoundCode(event.target.value)} placeholder="Paste round code" /></label>{joinedRoundIds.has(roundCode.trim()) ? <button type="button" className="button button-secondary" disabled><Check size={16} />Already joined</button> : <button type="button" className="button button-secondary" onClick={() => void handleJoinRound()} disabled={busy || !roundCode.trim()}>{busy ? <LoaderCircle className="spin" size={16} /> : <LogIn size={16} />}Join round</button>}</div>
+            <p className="muted-copy">For private rounds, the publisher and course admin may view your full chat.</p>
             {!hasModelAccess && <p className="muted-copy" role="status">Without a model key, you can join existing challenges, run tests, and submit. Challenge creation, AI chat/hints, and AI review are disabled.</p>}
             {hasModelAccess && <>
             <div className="round-divider">{config.course_mode ? "CREATE A PERSONAL CHALLENGE" : "OR CREATE A NEW CHALLENGE"}</div>
@@ -1250,6 +1337,7 @@ function App() {
         {chatOpen && <section className="hint-panel chat-floating-panel" role="dialog" aria-modal="false" aria-label="AI debugging chat">
           <div className="hint-heading"><div className="hint-icon"><Lightbulb size={17} /></div><div><p className="eyebrow">AI DEBUGGING PARTNER</p><h2>Hints & questions</h2>{challenge.confirmation_pending && <span className="hint-confirmation-status" role="status">Confirmation needed: reply yes or no</span>}</div><span className="hint-count">{session.hints_used ?? challenge.hints_used ?? 0}/5 hints</span></div>
           <div className="chat-usage-line"><span>{chatMessageCount} of {chatMessageLimit} messages used</span>{chatLimitReached && <strong>Limit reached</strong>}</div>
+          <p className="private-chat-notice">For private rounds, the publisher and course admin may view your full chat.</p>
           <div className="hint-messages" aria-live="polite">{messages.length === 0 ? <div className="empty-chat"><MessageSquareText size={23} /><p>Describe what you tried or ask a question about the code.</p><span>Hints count toward your final score.</span></div> : messages.map((item, index) => <div className={`chat-message ${item.role === "user" ? "chat-user" : "chat-assistant"}`} key={`${index}-${item.role}`}><span className="chat-role">{item.role === "user" ? identity.display_name : "CODE PARTNER"}{item.gave_hint && <em>HINT</em>}</span><p>{item.content}</p></div>)}</div>
           {hintResult && <div className="penalty-note">Cumulative hint penalty: <strong>−{hintResult.penalty} points</strong></div>}
           {!hasModelAccess && <p className="muted-copy" role="status">AI chat and hints are unavailable without a model API key.</p>}

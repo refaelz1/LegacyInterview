@@ -140,6 +140,29 @@ button:disabled { cursor: not-allowed; opacity: .58; }
 .participant-row { display: grid; grid-template-columns: minmax(0, 1.3fr) .9fr .8fr auto; gap: 10px; border-bottom: 1px solid #e8edef; padding: 9px 4px; color: #50606c; font-size: 11px; line-height: 1.5; }
 .participant-row strong { color: var(--ink); text-align: right; }
 .managed-round-actions { display: flex; flex-wrap: wrap; gap: 10px; }
+.round-attempts, .attempt-list, .attempt-content { display: grid; gap: 12px; min-width: 0; }
+.round-attempts > .button, .attempt-list > .button { justify-self: start; }
+.attempt-detail { min-width: 0; border-top: 1px solid var(--line); padding-top: 12px; }
+.attempt-detail > summary { display: flex; align-items: center; gap: 10px; cursor: pointer; font-size: 13px; }
+.attempt-detail > summary strong { min-width: 0; overflow-wrap: anywhere; }
+.attempt-detail > summary span { color: var(--muted); font-size: 12px; text-transform: capitalize; }
+.attempt-detail > summary svg { margin-left: auto; flex: 0 0 auto; }
+.attempt-content { padding: 14px 0; color: var(--ink); font-size: 13px; line-height: 1.5; overflow-wrap: anywhere; }
+.attempt-content h4 { margin: 0 0 8px; font-size: 13px; }
+.attempt-content p { margin: 6px 0; }
+.attempt-content section { min-width: 0; border-top: 1px solid var(--line); padding-top: 12px; }
+.attempt-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 150px), 1fr)); gap: 10px 16px; margin: 0; }
+.attempt-stats div { min-width: 0; }
+.attempt-stats dt { color: var(--muted); font-size: 12px; }
+.attempt-stats dd { margin: 3px 0 0; font-weight: 600; }
+.attempt-chat-entry, .attempt-submission { border-top: 1px solid var(--line); padding: 10px 0; }
+.attempt-chat-entry p, .attempt-submission > p { display: grid; gap: 3px; white-space: pre-wrap; }
+.attempt-submission > .attempt-stats { margin-top: 10px; }
+.attempt-diff { margin-top: 10px; }
+.attempt-diff summary { cursor: pointer; font-weight: 600; }
+.attempt-diff pre { max-width: 100%; overflow-x: auto; padding: 10px; background: #f5f8f8; font: 12px/1.5 'IBM Plex Mono', monospace; }
+.attempt-error { display: grid; gap: 8px; justify-items: start; }
+.private-chat-notice { margin: 0; color: #455668; font-size: 12px; line-height: 1.5; }
 .round-settings-editor { display: grid; max-width: 560px; gap: 13px; border: 1px solid var(--line); border-radius: 6px; padding: 14px; background: #f7f9fa; }
 .round-settings-editor label { display: grid; gap: 7px; color: #455668; font-size: 11px; font-weight: 600; }
 .round-settings-editor input { width: 100%; min-height: 38px; border: 1px solid #cfd9df; border-radius: 5px; padding: 0 10px; color: var(--ink); background: #fff; font-size: 12px; }
@@ -312,7 +335,7 @@ round-share-panel { display: flex; align-items: center; gap: 12px; margin-top: 1
 .chat-role { display: flex; align-items: center; gap: 7px; margin-bottom: 5px; color: #97d3c9; font: 9px 'IBM Plex Mono', monospace; letter-spacing: .4px; }
 .chat-assistant .chat-role { color: #69818b; }
 .chat-role em { border-radius: 3px; padding: 2px 4px; color: #80510e; background: #f2dfbd; font-style: normal; }
-.chat-message p { margin: 0; font-size: 12px; line-height: 1.6; white-space: pre-wrap; }
+.chat-message p { margin: 0; overflow-wrap: anywhere; font-size: 12px; line-height: 1.6; white-space: pre-wrap; }
 .penalty-note { margin-bottom: 8px; color: #7c694a; font-size: 10px; }
 .penalty-note strong { color: #8e5c18; }
 .chat-form { display: flex; align-items: flex-end; gap: 10px; border: 1px solid #d5dfe3; border-radius: 6px; padding: 8px; background: #fff; }

@@ -8,6 +8,7 @@ from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
+from uuid import UUID
 
 
 class HistoryStoreError(RuntimeError):
@@ -85,7 +86,8 @@ def get_student_history(
 
 
 def get_instructor_dashboard(
-    identity: dict[str, str], limit: int = 100, course_id: str | None = None
+    identity: dict[str, str], limit: int = 100, course_id: str | None = None,
+    include_all_private: bool = False,
 ) -> dict[str, list[dict[str, Any]]] | None:
     provider = str(identity.get("provider") or "").strip()
     user_id = str(identity.get("user_id") or "").strip()
@@ -96,12 +98,24 @@ def get_instructor_dashboard(
         raise HistoryStoreError("Instructor dashboard requires persistent course storage")
     url, key = configured
     rounds = _get_rows(url, key, "challenge_rounds", {
-        "select": "round_id,repo_url,target_file,status,created_at,opened_at,closed_at,timer_minutes,chat_messages_per_student",
+        "select": "round_id,repo_url,target_file,status,created_at,opened_at,closed_at,timer_minutes,chat_messages_per_student,visibility,published_by",
         "course_id": f"eq.{_course_id(course_id)}",
         "published_by": f"eq.{provider}:{user_id}",
         "order": "created_at.desc,round_id.desc",
         "limit": str(limit),
     })
+    if include_all_private:
+        private_rounds = _get_rows(url, key, "challenge_rounds", {
+            "select": "round_id,repo_url,target_file,status,created_at,opened_at,closed_at,timer_minutes,chat_messages_per_student,visibility,published_by",
+            "course_id": f"eq.{_course_id(course_id)}",
+            "visibility": "eq.private",
+            "order": "created_at.desc,round_id.desc",
+            "limit": str(limit),
+        })
+        seen_rounds = {str(row.get("round_id")) for row in rounds}
+        rounds.extend(row for row in private_rounds if str(row.get("round_id")) not in seen_rounds)
+        rounds.sort(key=lambda row: (str(row.get("created_at") or ""), str(row.get("round_id") or "")), reverse=True)
+        rounds = rounds[:limit]
     if not rounds:
         return {"rounds": []}
     round_ids = [str(row.get("round_id") or "") for row in rounds]
@@ -164,6 +178,100 @@ def get_instructor_dashboard(
             "closed_at": round_row.get("closed_at"),
             "timer_minutes": round_row.get("timer_minutes", 0),
             "chat_messages_per_student": round_row.get("chat_messages_per_student", 5),
+            "visibility": round_row.get("visibility"),
+            "can_manage": round_row.get("published_by") == f"{provider}:{user_id}",
             "participants": participants,
         })
     return {"rounds": result_rounds}
+
+
+def get_instructor_round_attempts(
+    identity: dict[str, str], round_id: str, course_id: str | None = None,
+    *, is_admin: bool = False, offset: int = 0, limit: int = 20,
+) -> dict[str, Any] | None:
+    provider = str(identity.get("provider") or "").strip()
+    user_id = str(identity.get("user_id") or "").strip()
+    try:
+        round_id = str(UUID(round_id))
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise HistoryStoreError("Invalid challenge round ID") from exc
+    if not provider or not user_id or isinstance(offset, bool) or offset < 0 or not 1 <= limit <= 100:
+        raise HistoryStoreError("Invalid instructor identity or page")
+    configured = _configuration()
+    if configured is None:
+        raise HistoryStoreError("Instructor dashboard requires persistent course storage")
+    url, key = configured
+    course = _course_id(course_id)
+    rounds = _get_rows(url, key, "challenge_rounds", {
+        "select": "round_id,published_by,visibility", "round_id": f"eq.{round_id}",
+        "course_id": f"eq.{course}", "limit": "1",
+    })
+    if not rounds or rounds[0].get("visibility") != "private":
+        return None
+    if not is_admin and rounds[0].get("published_by") != f"{provider}:{user_id}":
+        return None
+
+    attempts = _get_rows(url, key, "challenge_attempts", {
+        "select": "workspace_id,student_name,status,started_at,updated_at,hints_used,chat_log:payload->chat_log,public_test_runs:payload->public_test_runs,public_test_history_complete:payload->public_test_history_complete",
+        "course_id": f"eq.{course}", "round_id": f"eq.{round_id}",
+        "order": "started_at.desc,workspace_id.desc", "offset": str(offset), "limit": str(limit + 1),
+    })
+    has_more = len(attempts) > limit
+    attempts = attempts[:limit]
+    workspace_ids = []
+    for attempt in attempts:
+        try:
+            workspace_ids.append(str(UUID(str(attempt.get("workspace_id") or ""))))
+        except ValueError as exc:
+            raise HistoryStoreError("Invalid stored attempt ID") from exc
+    submissions = []
+    if workspace_ids:
+        submissions = _get_rows(url, key, "submissions", {
+            "select": "workspace_id,submitted_at,total_score,passed_tests,total_tests,submission_outcome,public_passed:payload->tests->>public_passed,public_total:payload->tests->>public_total,secret_passed:payload->tests->>secret_passed,secret_total:payload->tests->>secret_total,student_diff:payload->submission->>student_diff,self_assessment:payload->submission->self_assessment",
+            "course_id": f"eq.{course}", "round_id": f"eq.{round_id}",
+            "workspace_id": f"in.({','.join(workspace_ids)})",
+            "order": "submitted_at.desc,submission_id.desc",
+        })
+    submissions_by_workspace: dict[str, list[dict[str, Any]]] = {}
+    for submission in submissions:
+        assessment = submission.get("self_assessment")
+        assessment = assessment if isinstance(assessment, dict) else {}
+        summary = {name: submission.get(name) for name in (
+            "submitted_at", "total_score", "passed_tests", "total_tests", "submission_outcome",
+        )}
+        for name in ("public_passed", "public_total", "secret_passed", "secret_total"):
+            value = submission.get(name)
+            try:
+                summary[name] = int(value) if value is not None else None
+            except (TypeError, ValueError):
+                summary[name] = None
+        summary["student_diff"] = str(submission.get("student_diff") or "")
+        summary["self_assessment"] = {name: assessment[name] for name in ("confidence", "known_limitations") if name in assessment}
+        submissions_by_workspace.setdefault(str(submission.get("workspace_id") or ""), []).append(summary)
+    result_attempts = []
+    for attempt, workspace_id in zip(attempts, workspace_ids):
+        messages = attempt.get("chat_log")
+        messages = messages if isinstance(messages, list) else None
+        runs = attempt.get("public_test_runs")
+        runs = [
+            {name: run.get(name) for name in ("ran_at", "passed", "total")}
+            for run in runs if isinstance(run, dict)
+        ] if isinstance(runs, list) else None
+        own_submissions = submissions_by_workspace.get(workspace_id, [])
+        result_attempts.append({
+            "workspace_id": workspace_id,
+            "student_name": str(attempt.get("student_name") or "Student"),
+            "status": str(attempt.get("status") or "in_progress"),
+            "started_at": attempt.get("started_at"), "updated_at": attempt.get("updated_at"),
+            "submitted_at": own_submissions[0].get("submitted_at") if own_submissions else None,
+            "hints_used": int(attempt.get("hints_used") or 0),
+            "public_test_runs": runs,
+            "public_test_history_complete": attempt.get("public_test_history_complete") is True,
+            "chat_log": [
+                {"question": str(message.get("question") or ""), "response": str(message.get("response") or ""),
+                 "gave_hint": bool(message.get("gave_hint")), "hint_summary": str(message.get("hint_summary") or "")}
+                for message in messages if isinstance(message, dict)
+            ] if messages is not None else None,
+            "submissions": own_submissions,
+        })
+    return {"attempts": result_attempts, "has_more": has_more, "next_offset": offset + limit if has_more else None}

@@ -153,7 +153,7 @@ def build_submission_record(
     round_id: str | None = None,
     course_id: str = "local",
 ) -> dict[str, Any]:
-    now = datetime.now()
+    now = datetime.now().astimezone()
     expected_code = expected_fixed_code(workspace) or workspace.original_code
     challenge_id = f"{workspace.workspace.name}:{workspace.target_file}:{workspace.function_name or 'unknown'}"
     outcome = _submission_outcome(result)

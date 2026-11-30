@@ -53,7 +53,7 @@ from supabase_quota import (
     complete_submission_score_review,
     fail_submission_score_review,
 )
-from supabase_history import HistoryStoreError, get_instructor_dashboard, get_student_history
+from supabase_history import HistoryStoreError, get_instructor_dashboard, get_instructor_round_attempts, get_student_history
 from supabase_generation_prompts import record_generation_event, record_generation_run
 from supabase_course_access import (
     CourseAccessStoreError,
@@ -125,6 +125,8 @@ class UserSession:
     chat_history: list[dict[str, Any]] = field(default_factory=list)
     chat_log: list[dict[str, Any]] = field(default_factory=list)
     hint_log: list[dict[str, Any]] = field(default_factory=list)
+    public_test_runs: list[dict[str, Any]] = field(default_factory=list)
+    public_test_history_complete: bool = True
     confirmation_pending: bool = False
     pending_hint_result: dict[str, Any] | None = None
     progress_storage_warning: str = ""
@@ -619,6 +621,8 @@ def _run_challenge_job(
             session.chat_history.clear()
             session.chat_log.clear()
             session.hint_log.clear()
+            session.public_test_runs.clear()
+            session.public_test_history_complete = True
             session.confirmation_pending = False
             session.pending_hint_result = None
             session.progress_storage_warning = ""
@@ -1486,7 +1490,10 @@ def get_instructor_course_dashboard(
     session: UserSession = Depends(require_instructor),
 ) -> dict[str, Any]:
     try:
-        result = get_instructor_dashboard(dict(session.identity), limit, _course_id())
+        if _is_course_admin(session.identity):
+            result = get_instructor_dashboard(dict(session.identity), limit, _course_id(), include_all_private=True)
+        else:
+            result = get_instructor_dashboard(dict(session.identity), limit, _course_id())
     except HistoryStoreError as exc:
         logger.warning("Instructor dashboard lookup failed: %s", type(exc).__name__)
         raise HTTPException(status_code=503, detail="Instructor dashboard is temporarily unavailable") from exc
@@ -1515,9 +1522,38 @@ def get_instructor_course_dashboard(
             "created_at": row.get("created_at"),
             "opened_at": row.get("opened_at"),
             "closed_at": row.get("closed_at"),
+            "timer_minutes": row.get("timer_minutes", 0),
+            "chat_messages_per_student": row.get("chat_messages_per_student", 5),
+            "visibility": row.get("visibility"),
+            "can_manage": row.get("can_manage", True),
             "participants": participants,
         })
     return {"rounds": rounds}
+
+
+@app.get("/api/instructor/rounds/{round_id}/attempts")
+def get_instructor_private_round_attempts(
+    round_id: str,
+    response: Response,
+    offset: int = Query(default=0, ge=0, le=100_000),
+    session: UserSession = Depends(require_instructor),
+) -> dict[str, Any]:
+    try:
+        round_id = str(UUID(round_id))
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise HTTPException(status_code=404, detail="Private challenge round not found") from exc
+    try:
+        result = get_instructor_round_attempts(
+            dict(session.identity), round_id, _course_id(),
+            is_admin=_is_course_admin(session.identity), offset=offset,
+        )
+    except HistoryStoreError as exc:
+        logger.warning("Private round attempts lookup failed: %s", type(exc).__name__)
+        raise HTTPException(status_code=503, detail="Private round attempts are temporarily unavailable") from exc
+    if result is None:
+        raise HTTPException(status_code=404, detail="Private challenge round not found")
+    response.headers["Cache-Control"] = "no-store"
+    return result
 
 
 @app.post("/api/challenges/{workspace_id}/resume")
@@ -1644,6 +1680,8 @@ def resume_challenge(
         session.chat_history = list(progress.get("chat_history") or [])
         session.chat_log = list(progress.get("chat_log") or [])
         session.hint_log = list(progress.get("hint_log") or [])
+        session.public_test_runs = list(progress.get("public_test_runs") or [])
+        session.public_test_history_complete = bool(progress.get("public_test_history_complete", False))
         session.confirmation_pending = bool(progress.get("confirmation_pending"))
         session.pending_hint_result = progress.get("pending_hint_result")
     _persist_challenge_progress(session)
@@ -1846,6 +1884,12 @@ async def run_challenge_tests(
             details = next((item for item in public_details if item["num"] == num), None)
             if details:
                 test.update(details)
+        with session.thread_lock:
+            session.public_test_runs.append({
+                "ran_at": datetime.now(timezone.utc).isoformat(),
+                "passed": int(result.get("passed", 0)),
+                "total": int(result.get("total", 0)),
+            })
         _log_session_event(session, "public_tests_run", passed=int(result.get("passed", 0)), total=int(result.get("total", 0)))
         await asyncio.to_thread(_persist_challenge_progress, session, payload.file_path, result)
         result["storage_warning"] = session.progress_storage_warning
@@ -2058,6 +2102,8 @@ def _persist_challenge_progress(
                 "chat_history": session.chat_history,
                 "chat_log": session.chat_log,
                 "hint_log": session.hint_log,
+                "public_test_runs": session.public_test_runs,
+                "public_test_history_complete": session.public_test_history_complete,
                 "confirmation_pending": session.confirmation_pending,
                 "pending_hint_result": session.pending_hint_result,
                 "timer_deadline": session.timer_deadline,
@@ -2287,6 +2333,7 @@ def _run_submission_job(
     hint_history: list[dict[str, Any]],
     self_assessment: dict[str, Any],
     captured_api_key: str | None = None,
+    submitted_at: str | None = None,
 ) -> None:
     job: ChallengeJob | None = app.state.jobs.get(job_id)
     session: UserSession | None = app.state.sessions.get(session_id)
@@ -2325,6 +2372,9 @@ def _run_submission_job(
             round_id=session.challenge_round_id,
             course_id=_course_id(),
         )
+        if submitted_at is not None:
+            record["timestamp"] = submitted_at
+            record["submission"]["submitted_at"] = submitted_at
         local_path = _save_local_record(workspace, record)
         _append_workspace_event_best_effort(
             workspace.workspace,
@@ -2640,6 +2690,7 @@ def submit_challenge(
     with session.thread_lock:
         job = ChallengeJob(job_id=job_id, owner_session_id=session.session_id, kind="submission")
         request.app.state.jobs[job_id] = job
+        submitted_at = datetime.now(timezone.utc).isoformat()
         snapshot = (
             list(session.chat_log),
             list(session.hint_log),
@@ -2661,6 +2712,7 @@ def submit_challenge(
             snapshot[1],
             self_assessment,
             captured_api_key,
+            submitted_at,
         )
     except Exception:
         _release_session_operation(session, job_id)

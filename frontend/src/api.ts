@@ -185,7 +185,8 @@ export type InstructorRound = {
   closed_at: string | null;
   timer_minutes: number;
   chat_messages_per_student: number;
-  visibility: "private" | "public";
+  visibility?: "private" | "public";
+  can_manage?: boolean;
   participants: Array<{
     student_name: string | null;
     status: string;
@@ -222,6 +223,38 @@ export type ChallengeRoundSettings = {
 };
 
 export type InstructorDashboard = { rounds: InstructorRound[] };
+
+export type InstructorAttempt = {
+  workspace_id: string;
+  student_name: string;
+  status: string;
+  started_at: string | null;
+  updated_at: string | null;
+  submitted_at: string | null;
+  hints_used: number;
+  public_test_runs: Array<{ ran_at: string; passed: number; total: number }> | null;
+  public_test_history_complete: boolean;
+  chat_log: Array<{ question: string; response: string; gave_hint: boolean; hint_summary: string }> | null;
+  submissions: Array<{
+    submitted_at: string | null;
+    total_score: number | null;
+    passed_tests: number | null;
+    total_tests: number | null;
+    public_passed: number | null;
+    public_total: number | null;
+    secret_passed: number | null;
+    secret_total: number | null;
+    submission_outcome: string | null;
+    student_diff: string;
+    self_assessment: { confidence?: number; known_limitations?: string };
+  }>;
+};
+
+export type InstructorAttemptsPage = {
+  attempts: InstructorAttempt[];
+  has_more: boolean;
+  next_offset: number | null;
+};
 
 export type CourseAccessRequest = {
   request_id: string;
@@ -308,6 +341,7 @@ export const api = {
   history: (limit = 50) => request<StudentHistory>(`/api/me/history?limit=${limit}`),
   resume: (workspaceId: string) => request<ChallengeData>(`/api/challenges/${encodeURIComponent(workspaceId)}/resume`, { method: "POST" }),
   instructorDashboard: () => request<InstructorDashboard>("/api/instructor/dashboard"),
+  instructorRoundAttempts: (roundId: string, offset = 0) => request<InstructorAttemptsPage>(`/api/instructor/rounds/${encodeURIComponent(roundId)}/attempts?offset=${offset}`),
   courseAccess: () => request<CourseAccessStatus>("/api/course/access"),
   requestInstructorAccess: (reason: string) =>
     request<{ request_id: string; status: string }>("/api/course/access-requests", {

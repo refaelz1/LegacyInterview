@@ -16,6 +16,7 @@ const mocks = vi.hoisted(() => ({
   history: vi.fn(),
   resume: vi.fn(),
   instructorDashboard: vi.fn(),
+  instructorRoundAttempts: vi.fn(),
   courseAccess: vi.fn(),
   requestInstructorAccess: vi.fn(),
   courseAccessRequests: vi.fn(),
@@ -85,6 +86,7 @@ beforeEach(() => {
   mocks.history.mockResolvedValue({ attempts: [{ workspace_id: "attempt-1", started_at: "2026-01-01T10:00:00Z", updated_at: "2026-01-01T11:00:00Z", status: "submitted", hints_used: 1, repo_url: "https://github.com/acme/demo", target_file: "src/demo.py", round_id: "round-1", submission_count: 1, reflection_saved: true, submissions: [{ submission_id: "submission-1", submitted_at: "2026-01-01T11:00:00Z", attempt_number: 1, total_score: 90, passed_tests: 3, total_tests: 3, submission_outcome: "full_fix" }] }], limit: 50 });
   mocks.resume.mockResolvedValue(challenge);
   mocks.instructorDashboard.mockResolvedValue({ rounds: [] });
+  mocks.instructorRoundAttempts.mockReset().mockResolvedValue({ attempts: [], has_more: false, next_offset: null });
   mocks.courseAccess.mockResolvedValue({ role: "student", is_course_admin: false, request: null });
   mocks.requestInstructorAccess.mockResolvedValue({ request_id: "access-request-1", status: "pending" });
   mocks.courseAccessRequests.mockResolvedValue({ requests: [] });
@@ -106,6 +108,112 @@ beforeEach(() => {
 afterEach(() => cleanup());
 
 describe("React challenge experience", () => {
+  it("loads private-round attempts lazily and displays complete per-attempt details", async () => {
+    const user = userEvent.setup();
+    mocks.session.mockResolvedValue({ authenticated: true, identity, role: "instructor", has_model_key: true, workspace_id: null });
+    mocks.instructorDashboard.mockResolvedValue({ rounds: [
+      { round_id: "private-1", repo_url: "https://github.com/acme/private", target_file: "demo.py", status: "open", timer_minutes: 0, chat_messages_per_student: 5, visibility: "private", participants: [{ student_name: "Summary student", status: "in_progress", submission_count: 0, latest_score: null }] },
+      { round_id: "public-1", repo_url: "https://github.com/acme/public", target_file: "demo.py", status: "open", timer_minutes: 0, chat_messages_per_student: 5, visibility: "public", participants: [] },
+      { round_id: "unknown-1", repo_url: "https://github.com/acme/unknown", target_file: "demo.py", status: "open", timer_minutes: 0, chat_messages_per_student: 5, participants: [] },
+    ] });
+    mocks.instructorRoundAttempts.mockResolvedValueOnce({ attempts: [{
+      workspace_id: "workspace-private", student_name: "Attempt student", status: "submitted", started_at: "2026-01-01T10:00:00Z", updated_at: "2026-01-01T12:00:00Z", submitted_at: "2026-01-01T11:05:12Z", hints_used: 1,
+      public_test_runs: [{ ran_at: "2026-01-01T10:30:00Z", passed: 1, total: 2 }], public_test_history_complete: true,
+      chat_log: [{ question: "First question?", response: "First answer.", gave_hint: false, hint_summary: "" }, { question: "Second question?", response: "A useful hint.", gave_hint: true, hint_summary: "Check the branch" }],
+      submissions: [{ submitted_at: "2026-01-01T11:05:12Z", total_score: 83, passed_tests: 3, total_tests: 4, public_passed: 2, public_total: 2, secret_passed: 1, secret_total: 2, submission_outcome: "partial_fix", student_diff: "- old\n+ new", self_assessment: { confidence: 4, known_limitations: "Misses empty input" } }],
+    }], has_more: false, next_offset: null });
+    render(<App />);
+    await user.click(await screen.findByRole("button", { name: "Managed rounds" }));
+    expect(await screen.findByText("Summary student")).toBeTruthy();
+    expect(screen.getAllByRole("button", { name: "View attempts" })).toHaveLength(1);
+    expect(mocks.instructorRoundAttempts).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: "View attempts" }));
+    expect(mocks.instructorRoundAttempts).toHaveBeenCalledWith("private-1", 0);
+    await user.click(await screen.findByText("Attempt student"));
+    expect(screen.getByText("Elapsed from start to submission")).toBeTruthy();
+    expect(screen.getByText("1h 5m 12s")).toBeTruthy();
+    expect(screen.getByText("1 run")).toBeTruthy();
+    expect(screen.getByText(/1\/2 passed/)).toBeTruthy();
+    expect(screen.getByText("First question?")).toBeTruthy();
+    expect(screen.getByText("First answer.")).toBeTruthy();
+    expect(screen.getByText("Second question?")).toBeTruthy();
+    expect(screen.getByText("Code partner · Hint")).toBeTruthy();
+    expect(screen.getByText("A useful hint.")).toBeTruthy();
+    expect(screen.getByText("Check the branch")).toBeTruthy();
+    expect(screen.getByText("83/100")).toBeTruthy();
+    expect(screen.getByText("Misses empty input")).toBeTruthy();
+    await user.click(screen.getByText("Student diff (before / after)"));
+    expect(screen.getByText("- old + new")).toBeTruthy();
+    expect(screen.queryByText("workspace-private")).toBeNull();
+  });
+
+  it("lets course admins view another instructor's attempts without management controls", async () => {
+    const user = userEvent.setup();
+    mocks.session.mockResolvedValue({ authenticated: true, identity, role: "instructor", is_course_admin: true, has_model_key: true, workspace_id: null });
+    mocks.instructorDashboard.mockResolvedValue({ rounds: [{ round_id: "other-private", repo_url: null, target_file: null, status: "open", timer_minutes: 0, chat_messages_per_student: 5, visibility: "private", can_manage: false, participants: [] }] });
+    mocks.instructorRoundAttempts.mockResolvedValueOnce({ attempts: [], has_more: false, next_offset: null });
+    render(<App />);
+    await user.click(await screen.findByRole("button", { name: "Managed rounds" }));
+    await user.click(await screen.findByRole("button", { name: "View attempts" }));
+    expect(await screen.findByText("No attempts yet.")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Close round" })).toBeNull();
+    expect(mocks.instructorRoundAttempts).toHaveBeenCalledWith("other-private", 0);
+  });
+
+  it("paginates attempts and labels missing or partial test history and invalid elapsed dates", async () => {
+    const user = userEvent.setup();
+    mocks.session.mockResolvedValue({ authenticated: true, identity, role: "instructor", has_model_key: true, workspace_id: null });
+    mocks.instructorDashboard.mockResolvedValue({ rounds: [{ round_id: "private-2", repo_url: null, target_file: null, status: "open", timer_minutes: 0, chat_messages_per_student: 5, visibility: "private", participants: [] }] });
+    const first = { workspace_id: "one", student_name: "First learner", status: "in_progress", started_at: "invalid", updated_at: "2026-01-01T10:00:00Z", submitted_at: null, hints_used: 0, public_test_runs: null, public_test_history_complete: false, chat_log: null, submissions: [] };
+    const second = { ...first, workspace_id: "two", student_name: "Second learner", started_at: "2026-01-01T09:00:00Z", public_test_runs: [], public_test_history_complete: false };
+    mocks.instructorRoundAttempts.mockResolvedValueOnce({ attempts: [first], has_more: true, next_offset: 7 }).mockResolvedValueOnce({ attempts: [second], has_more: false, next_offset: null });
+    render(<App />);
+    await user.click(await screen.findByRole("button", { name: "Managed rounds" }));
+    await user.click(await screen.findByRole("button", { name: "View attempts" }));
+    await user.click(await screen.findByText("First learner"));
+    expect(screen.getByText("History unavailable")).toBeTruthy();
+    expect(screen.getByText("Chat history unavailable.")).toBeTruthy();
+    expect(screen.getByText("Elapsed from start to last activity")).toBeTruthy();
+    expect(screen.getAllByText("Unavailable").length).toBeGreaterThan(0);
+    expect(screen.getByText("No submissions yet.")).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: "Load more attempts" }));
+    expect(mocks.instructorRoundAttempts).toHaveBeenCalledWith("private-2", 7);
+    await user.click(await screen.findByText("Second learner"));
+    expect(screen.getByText("Partial history: 0 recorded runs")).toBeTruthy();
+    expect(screen.getByText("1h 0m 0s")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Load more attempts" })).toBeNull();
+  });
+
+  it("shows loading, errors, retry, and empty attempts", async () => {
+    const user = userEvent.setup();
+    mocks.session.mockResolvedValue({ authenticated: true, identity, role: "instructor", has_model_key: true, workspace_id: null });
+    mocks.instructorDashboard.mockResolvedValue({ rounds: [{ round_id: "private-3", repo_url: null, target_file: null, status: "open", timer_minutes: 0, chat_messages_per_student: 5, visibility: "private", participants: [] }] });
+    let rejectLoad: (error: Error) => void = () => {};
+    mocks.instructorRoundAttempts.mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectLoad = reject; })).mockResolvedValueOnce({ attempts: [], has_more: false, next_offset: null });
+    render(<App />);
+    await user.click(await screen.findByRole("button", { name: "Managed rounds" }));
+    await user.click(await screen.findByRole("button", { name: "View attempts" }));
+    expect(screen.getByText("Loading attempts...")).toBeTruthy();
+    await act(async () => rejectLoad(new Error("Attempts unavailable")));
+    expect(screen.getByRole("alert").textContent).toContain("Attempts unavailable");
+    await user.click(screen.getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("No attempts yet.")).toBeTruthy();
+    expect(mocks.instructorRoundAttempts).toHaveBeenLastCalledWith("private-3", 0);
+  });
+
+  it("discloses private-round chat access at join and in a private challenge", async () => {
+    const user = userEvent.setup();
+    mocks.session.mockResolvedValue({ authenticated: true, identity, role: "student", has_model_key: true, workspace_id: null });
+    const view = render(<App />);
+    expect(await screen.findByText("For private rounds, the publisher and course admin may view your full chat.")).toBeTruthy();
+    view.unmount();
+    mocks.session.mockResolvedValue({ authenticated: true, identity, role: "student", has_model_key: true, workspace_id: "workspace-1" });
+    mocks.challenge.mockResolvedValue({ ...challenge, published_round: { round_id: "private-1", artifact_hash: "hash", tests_hash: "hash", timer_minutes: 0, chat_messages_per_student: 5, visibility: "private", status: "open" } });
+    render(<App />);
+    await user.click(await screen.findByRole("button", { name: "Open AI chat" }));
+    expect(screen.getByText("For private rounds, the publisher and course admin may view your full chat.")).toBeTruthy();
+  });
+
   it("shows the independent Hugging Face login when OAuth is enabled", async () => {
     mocks.config.mockResolvedValue({ hf_oauth: true, google_oauth: true, dev_login: false, dev_diagnostics: false, model_key_configured: true, course_mode: false });
     mocks.session.mockResolvedValue({ authenticated: false });
