@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import Editor from "@monaco-editor/react";
 import {
   AlertCircle,
+  ArrowLeft,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -18,6 +19,7 @@ import {
   LogOut,
   MessageSquareText,
   LogIn,
+  ListChecks,
   Play,
   RefreshCw,
   RotateCcw,
@@ -96,11 +98,47 @@ function testFraction(passed: number | null, total: number | null): string {
   return passed == null || total == null ? "Unavailable" : `${passed}/${total}`;
 }
 
-function RoundAttempts({ roundId }: { roundId: string }) {
+function RoundAttempts({ roundId, roundName }: { roundId: string; roundName: string }) {
   const [open, setOpen] = useState(false);
   const [page, setPage] = useState<InstructorAttemptsPage | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const backRef = useRef<HTMLButtonElement>(null);
+  const windowRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    backRef.current?.focus();
+    function onKeyDown(event: KeyboardEvent) {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setOpen(false);
+      } else if (event.key === "Tab") {
+        const focusable = Array.from(windowRef.current?.querySelectorAll<HTMLElement>(
+          'button:not([disabled]), summary, [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+        ) ?? []).filter((element) => element.getClientRects().length > 0);
+        if (!focusable.length) return;
+        const first = focusable[0];
+        const last = focusable[focusable.length - 1];
+        if (event.shiftKey && document.activeElement === first) {
+          event.preventDefault();
+          last.focus();
+        } else if (!event.shiftKey && document.activeElement === last) {
+          event.preventDefault();
+          first.focus();
+        }
+      }
+    }
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.body.style.overflow = previousOverflow;
+      document.removeEventListener("keydown", onKeyDown);
+      triggerRef.current?.focus();
+    };
+  }, [open]);
 
   async function load(offset: number) {
     setLoading(true);
@@ -116,10 +154,14 @@ function RoundAttempts({ roundId }: { roundId: string }) {
   }
 
   return <div className="round-attempts">
-    <button type="button" className="button button-secondary" aria-expanded={open} onClick={() => { setOpen(!open); if (!open && !page && !loading) void load(0); }}>
-      <History size={15} />{open ? "Hide attempts" : "View attempts"}
+    <button ref={triggerRef} type="button" className="button button-secondary" onClick={() => { setOpen(true); if (!page && !loading) void load(0); }}>
+      <History size={15} />View attempts
     </button>
-    {open && <div className="attempt-list">
+    {open && <div ref={windowRef} className="attempt-window" role="dialog" aria-modal="true" aria-labelledby="attempt-window-title">
+      <div className="attempt-window-inner">
+      <div className="attempt-window-heading"><button ref={backRef} type="button" className="button button-secondary" onClick={() => setOpen(false)}><ArrowLeft size={15} />Back to rounds</button><div><p className="eyebrow">PRIVATE ROUND</p><h2 id="attempt-window-title">{roundName} · Attempts</h2></div></div>
+      {page && page.attempts.length > 0 && <AttemptCharts attempts={page.attempts} hasMore={page.has_more} />}
+      <div className="attempt-list">
       {page?.attempts.map((attempt) => <details className="attempt-detail" key={attempt.workspace_id}>
         <summary><strong>{attempt.student_name || "Student"}</strong><span>{attempt.status.replaceAll("_", " ")}</span><ChevronDown size={15} /></summary>
         <div className="attempt-content">
@@ -157,8 +199,34 @@ function RoundAttempts({ roundId }: { roundId: string }) {
       {loading && <p role="status">Loading attempts...</p>}
       {error && <div className="attempt-error"><p className="notice notice-error" role="alert">{error}</p><button type="button" className="button button-secondary" onClick={() => void load(page?.next_offset ?? 0)} disabled={loading}><RefreshCw size={15} />Retry</button></div>}
       {!loading && !error && page?.has_more && page.next_offset !== null && <button type="button" className="button button-secondary" onClick={() => void load(page.next_offset!)}>Load more attempts</button>}
+      </div>
+      </div>
     </div>}
   </div>;
+}
+
+function AttemptCharts({ attempts, hasMore }: { attempts: InstructorAttempt[]; hasMore: boolean }) {
+  const scores = attempts.map((attempt) => attempt.submissions[0]?.total_score)
+    .filter((score): score is number => typeof score === "number" && Number.isFinite(score) && score >= 0 && score <= 100);
+  const ranges = [
+    { label: "0–19", minimum: 0, maximum: 20 },
+    { label: "20–39", minimum: 20, maximum: 40 },
+    { label: "40–59", minimum: 40, maximum: 60 },
+    { label: "60–79", minimum: 60, maximum: 80 },
+    { label: "80–100", minimum: 80, maximum: 101 },
+  ].map((range) => ({ ...range, count: scores.filter((score) => score >= range.minimum && score < range.maximum).length }));
+  const maximumCount = Math.max(1, ...ranges.map((range) => range.count));
+  const submitted = attempts.filter((attempt) => attempt.status === "submitted").length;
+  const inProgress = attempts.filter((attempt) => attempt.status === "in_progress").length;
+  const other = attempts.length - submitted - inProgress;
+
+  return <section className="attempt-overview" aria-label="Attempt overview">
+    <div className="attempt-overview-header"><div><p className="eyebrow">ROUND OVERVIEW</p><h3>Activity at a glance</h3></div><span>{attempts.length} loaded {attempts.length === 1 ? "attempt" : "attempts"}{hasMore ? " · Partial results" : ""}</span></div>
+    <div className="attempt-overview-grid">
+      <section className="attempt-chart" aria-label="Attempt status"><h4>Attempt status</h4><div className="attempt-status-bar" aria-hidden="true"><span className="status-submitted" style={{ width: `${submitted / attempts.length * 100}%` }} /><span className="status-progress" style={{ width: `${inProgress / attempts.length * 100}%` }} /><span className="status-other" style={{ width: `${other / attempts.length * 100}%` }} /></div><ul className="attempt-status-legend"><li><span className="status-dot status-submitted" />Submitted <strong>{submitted}</strong></li><li><span className="status-dot status-progress" />In progress <strong>{inProgress}</strong></li>{other > 0 && <li><span className="status-dot status-other" />Other <strong>{other}</strong></li>}</ul></section>
+      <section className="attempt-chart" aria-label="Score distribution"><h4>Score distribution</h4>{scores.length ? <><p className="attempt-chart-caption">Latest score per attempt · {scores.length} scored</p><ul className="score-bars">{ranges.map((range) => <li key={range.label}><span>{range.label}</span><div className="score-bar-track" aria-hidden="true"><span style={{ width: `${range.count / maximumCount * 100}%` }} /></div><strong>{range.count}</strong></li>)}</ul></> : <p className="attempt-chart-caption">No scores available.</p>}</section>
+    </div>
+  </section>;
 }
 
 function App() {
@@ -188,11 +256,10 @@ function App() {
   const [publicChallenges, setPublicChallenges] = useState<PublicChallengeRound[]>([]);
   const [publicChallengesLoading, setPublicChallengesLoading] = useState(false);
   const [historyLoading, setHistoryLoading] = useState(false);
-  const [topbarSurface, setTopbarSurface] = useState<"public" | "history" | "requests" | null>(null);
+  const [topbarSurface, setTopbarSurface] = useState<"public" | "history" | "requests" | "rounds" | null>(null);
   const [instructorDashboard, setInstructorDashboard] = useState<InstructorDashboard | null>(null);
   const [roundSettingsDrafts, setRoundSettingsDrafts] = useState<Record<string, RoundSettingsDraft>>({});
   const [editingRoundId, setEditingRoundId] = useState<string | null>(null);
-  const [managedRoundsOpen, setManagedRoundsOpen] = useState(false);
   const [dashboardLoading, setDashboardLoading] = useState(false);
   const [copiedManagedRoundId, setCopiedManagedRoundId] = useState<string | null>(null);
   const [courseAccess, setCourseAccess] = useState<CourseAccessStatus | null>(null);
@@ -236,6 +303,7 @@ function App() {
   const chatMessageCount = challenge?.chat_messages_used ?? 0;
   const chatMessageLimit = challenge?.chat_messages_per_student ?? 5;
   const chatLimitReached = chatMessageCount >= chatMessageLimit && !challenge?.confirmation_pending;
+  const SetupContainer = page === "setup" ? "main" : "div";
 
   function formatTestActual(actual: unknown): string {
     if (actual === undefined) return "—";
@@ -867,7 +935,7 @@ function App() {
     await loadStudentHistorySummary();
   }
 
-  function toggleTopbarSurface(surface: "public" | "history" | "requests") {
+  function toggleTopbarSurface(surface: "public" | "history" | "requests" | "rounds") {
     setTopbarSurface((current) => current === surface ? null : surface);
   }
 
@@ -1155,7 +1223,7 @@ function App() {
       <header className="topbar">
         <div className="brand-lockup"><span className="brand-mark"><Code2 size={18} /></span><span>FIELDNOTES <i>/ CODE LAB</i></span></div>
         <div className="topbar-context"><span>DEBUGGING WORKSHOP</span>{challenge && <><ChevronRight size={14} /><span className="context-repo">{challenge.repo_url.split("/").slice(-1)[0]}</span></>}</div>
-        <div className="user-menu"><button className="icon-button topbar-badge-button" onClick={() => { toggleTopbarSurface("public"); void handleLoadPublicChallenges(); }} aria-label="Open public challenges" title="Public challenges"><Globe2 size={17} /></button>{session.is_course_admin && <button className="icon-button topbar-badge-button" onClick={() => { toggleTopbarSurface("requests"); void handleLoadCourseAccess(); }} aria-label="Instructor access requests" title="Instructor access requests"><UserPlus size={17} />{courseAccessRequests.length > 0 && <span className="topbar-badge">{courseAccessRequests.length}</span>}</button>}<span className="user-avatar">{(identity.display_name || identity.username).charAt(0).toUpperCase()}</span><span className="user-name">{identity.display_name || identity.username}</span><button className="icon-button" onClick={() => void handleLoadHistory()} aria-label="Challenge history" title="Challenge history"><History size={17} /></button><button className="icon-button" onClick={() => void handleLogout()} aria-label="Sign out" title="Sign out"><LogOut size={17} /></button></div>
+        <div className="user-menu"><button className="icon-button topbar-badge-button" onClick={() => { toggleTopbarSurface("public"); void handleLoadPublicChallenges(); }} aria-label="Open public challenges" title="Public challenges"><Globe2 size={17} /></button>{session.role === "instructor" && <button className="icon-button" onClick={() => { toggleTopbarSurface("rounds"); if (topbarSurface !== "rounds") void handleLoadInstructorDashboard(); }} aria-label="Managed rounds" title="Managed rounds" aria-expanded={topbarSurface === "rounds"}><ListChecks size={17} /></button>}{session.is_course_admin && <button className="icon-button topbar-badge-button" onClick={() => { toggleTopbarSurface("requests"); void handleLoadCourseAccess(); }} aria-label="Instructor access requests" title="Instructor access requests"><UserPlus size={17} />{courseAccessRequests.length > 0 && <span className="topbar-badge">{courseAccessRequests.length}</span>}</button>}<span className="user-avatar">{(identity.display_name || identity.username).charAt(0).toUpperCase()}</span><span className="user-name">{identity.display_name || identity.username}</span><button className="icon-button" onClick={() => void handleLoadHistory()} aria-label="Challenge history" title="Challenge history"><History size={17} /></button><button className="icon-button" onClick={() => void handleLogout()} aria-label="Sign out" title="Sign out"><LogOut size={17} /></button></div>
       </header>
 
       {error && <div className="global-notice notice-error" role="alert"><AlertCircle size={17} />{error}<button className="notice-dismiss" onClick={() => setError("")} aria-label="Dismiss"><XCircle size={16} /></button></div>}
@@ -1175,33 +1243,25 @@ function App() {
       {topbarSurface === "history" && renderHistoryPanel()}
       {topbarSurface === "requests" && session.is_course_admin && renderInstructorRequestsPanel()}
 
-      {page === "setup" && (
-        <main className="setup-layout">
+      {(page === "setup" || (session.role === "instructor" && topbarSurface === "rounds")) && (
+        <SetupContainer className={page === "setup" ? "setup-layout" : "managed-rounds-host"}>
+          {page === "setup" && <>
           <div className="setup-intro"><p className="eyebrow">NEW DEBUGGING SESSION</p><h1>Choose your challenge.</h1><p>Each run starts from a fresh repository copy. Your work and results stay attached to this session.</p></div>
           {(() => { const resumableAttempt = studentHistory?.attempts.find((attempt) => attempt.resumable && attempt.status === "in_progress"); return resumableAttempt ? <section className="continue-challenge-panel" aria-label="Continue started challenge"><div className="continue-challenge-copy"><p className="eyebrow">IN PROGRESS</p><h2>Continue your challenge</h2><p><strong>{resumableAttempt.target_file || "Challenge workspace"}</strong>{resumableAttempt.repo_url ? ` · ${resumableAttempt.repo_url.replace(/^https?:\/\//, "")}` : ""}</p>{resumableAttempt.hints_used > 0 && <small>{resumableAttempt.hints_used} hints used</small>}</div><button className="button button-primary" onClick={() => void handleResumeAttempt(resumableAttempt.workspace_id)} disabled={busy}><History size={16} />Continue challenge</button></section> : historyLoading ? <p className="continue-challenge-loading" role="status">Checking for an unfinished challenge…</p> : null; })()}
           {config.course_mode && session.role === "student" && <section className="instructor-dashboard course-access-panel"><div className="panel-heading"><div><p className="eyebrow">COURSE ACCESS</p><h2>Instructor access</h2></div><button className="button button-secondary" onClick={() => void handleLoadCourseAccess()} disabled={courseAccessLoading}>{courseAccessLoading ? <LoaderCircle className="spin" size={15} /> : <RefreshCw size={15} />}Refresh access</button></div>{courseAccessError && <p className="notice notice-error" role="alert">{courseAccessError}</p>}{courseAccess?.request?.status === "pending" ? <p role="status">Your instructor access request is pending review.</p> : courseAccess?.request?.status === "approved" ? <p role="status">Your request was approved. Refresh access to activate instructor tools.</p> : <><label>Why do you need instructor access?<textarea value={accessRequestReason} onChange={(event) => setAccessRequestReason(event.target.value)} maxLength={1000} rows={2} placeholder="Optional note for the course administrator." /></label><button className="button button-secondary" onClick={() => void handleRequestInstructorAccess()} disabled={courseAccessLoading}><UserPlus size={16} />Request instructor access</button></>}</section>}
-          {session.role === "instructor" && (
-            <section className="instructor-dashboard">
+          </>}
+          {session.role === "instructor" && topbarSurface === "rounds" && (
+            <section className="history-panel instructor-rounds-panel" aria-label="Managed rounds">
               <div className="panel-heading">
                 <div>
                   <p className="eyebrow">COURSE ACTIVITY</p>
-                  <h2 className="managed-round-title">
-                    <button
-                      type="button"
-                      className={`managed-round-toggle ${managedRoundsOpen ? "is-open" : ""}`}
-                      aria-expanded={managedRoundsOpen}
-                      aria-controls="managed-rounds-content"
-                      onClick={() => setManagedRoundsOpen((open) => !open)}
-                    >
-                      Managed rounds<ChevronDown size={15} aria-hidden="true" />
-                    </button>
-                  </h2>
+                  <h2>Managed rounds</h2>
                 </div>
                 <button className="button button-secondary" onClick={() => void handleLoadInstructorDashboard()} disabled={dashboardLoading}>
                   {dashboardLoading ? <LoaderCircle className="spin" size={15} /> : <RefreshCw size={15} />}Refresh
                 </button>
               </div>
-              {managedRoundsOpen && (
+              {(
                 <div id="managed-rounds-content">
                   {dashboardLoading ? <p role="status">Loading course activity…</p> : instructorDashboard?.rounds.length ? (
                     <div className="managed-round-list">
@@ -1251,7 +1311,7 @@ function App() {
                               <strong>{participant.latest_score == null ? "—" : `${participant.latest_score}/100`}</strong>
                             </div>
                           ))}
-                          {round.visibility === "private" && <RoundAttempts roundId={round.round_id} />}
+                          {round.visibility === "private" && <RoundAttempts roundId={round.round_id} roundName={round.repo_url?.split("/").slice(-1)[0] || "Challenge round"} />}
                           <div className="managed-round-actions">
                             {round.can_manage !== false && round.status === "prepared" && <button className="button button-secondary" onClick={() => setEditingRoundId(isEditing ? null : round.round_id)} disabled={busy}>{isEditing ? "Cancel settings" : "Edit settings"}</button>}
                             {round.can_manage !== false && round.status === "prepared" && <button className="button button-secondary" onClick={() => void handleRoundTransition(round.round_id, "open")} disabled={busy}><Play size={15} />Open round</button>}
@@ -1271,7 +1331,7 @@ function App() {
               )}
             </section>
           )}
-          <form className="setup-panel" onSubmit={handleStartChallenge}>
+          {page === "setup" && <form className="setup-panel" onSubmit={handleStartChallenge}>
             <div className="round-join-row"><label>Join a shared class challenge<input value={roundCode} onChange={(event) => setRoundCode(event.target.value)} placeholder="Paste round code" /></label>{joinedRoundIds.has(roundCode.trim()) ? <button type="button" className="button button-secondary" disabled><Check size={16} />Already joined</button> : <button type="button" className="button button-secondary" onClick={() => void handleJoinRound()} disabled={busy || !roundCode.trim()}>{busy ? <LoaderCircle className="spin" size={16} /> : <LogIn size={16} />}Join round</button>}</div>
             <p className="muted-copy">For private rounds, the publisher and course admin may view your full chat.</p>
             {!hasModelAccess && <p className="muted-copy" role="status">Without a model key, you can join existing challenges, run tests, and submit. Challenge creation, AI chat/hints, and AI review are disabled.</p>}
@@ -1287,8 +1347,8 @@ function App() {
             <button className="button button-primary start-button" disabled={busy}>{busy ? <LoaderCircle className="spin" size={17} /> : <Sparkles size={17} />}Start challenge<ChevronRight size={17} /></button>
             {busy && <div className="progress-copy" role="status"><div className="progress-label"><span>{status || "Preparing challenge"}</span><strong>{progress}%</strong></div><div className="progress-track" role="progressbar" aria-label="Challenge setup progress" aria-valuemin={0} aria-valuemax={100} aria-valuenow={progress}><span style={{ width: `${progress}%` }} /></div><small>Progress updates as each generation step starts.</small></div>}
             </>}
-          </form>
-        </main>
+          </form>}
+        </SetupContainer>
       )}
 
       {page === "challenge" && challenge && (

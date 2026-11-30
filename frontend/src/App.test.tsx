@@ -129,6 +129,11 @@ describe("React challenge experience", () => {
     expect(mocks.instructorRoundAttempts).not.toHaveBeenCalled();
     await user.click(screen.getByRole("button", { name: "View attempts" }));
     expect(mocks.instructorRoundAttempts).toHaveBeenCalledWith("private-1", 0);
+    expect(await screen.findByRole("dialog", { name: "private · Attempts" })).toBeTruthy();
+    expect(screen.getByText("1 loaded attempt")).toBeTruthy();
+    expect(screen.getByText("Latest score per attempt · 1 scored")).toBeTruthy();
+    const scoreChart = screen.getByRole("region", { name: "Score distribution" });
+    expect(within(scoreChart).getByText("80–100").closest("li")?.textContent).toBe("80–1001");
     await user.click(await screen.findByText("Attempt student"));
     expect(screen.getByText("Elapsed from start to submission")).toBeTruthy();
     expect(screen.getByText("1h 5m 12s")).toBeTruthy();
@@ -145,6 +150,10 @@ describe("React challenge experience", () => {
     await user.click(screen.getByText("Student diff (before / after)"));
     expect(screen.getByText("- old + new")).toBeTruthy();
     expect(screen.queryByText("workspace-private")).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Back to rounds" }));
+    expect(screen.queryByRole("dialog", { name: "private · Attempts" })).toBeNull();
+    expect(screen.getByText("Summary student")).toBeTruthy();
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "View attempts" }));
   });
 
   it("lets course admins view another instructor's attempts without management controls", async () => {
@@ -160,6 +169,27 @@ describe("React challenge experience", () => {
     expect(mocks.instructorRoundAttempts).toHaveBeenCalledWith("other-private", 0);
   });
 
+  it("returns from attempts to the open rounds panel without losing editor changes", async () => {
+    const user = userEvent.setup();
+    mocks.session.mockResolvedValue({ authenticated: true, identity, role: "instructor", has_model_key: true, workspace_id: "workspace-1" });
+    mocks.instructorDashboard.mockResolvedValue({ rounds: [{ round_id: "private-draft", repo_url: null, target_file: null, status: "open", timer_minutes: 0, chat_messages_per_student: 5, visibility: "private", participants: [] }] });
+    render(<App />);
+
+    const editor = await screen.findByRole("textbox", { name: "Code editor" });
+    await user.clear(editor);
+    await user.type(editor, "unsaved draft");
+    await user.click(screen.getByRole("button", { name: "Managed rounds" }));
+    await user.click(await screen.findByRole("button", { name: "View attempts" }));
+    expect(await screen.findByRole("dialog", { name: "Challenge round · Attempts" })).toBeTruthy();
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.getByRole("button", { name: "Managed rounds" }).getAttribute("aria-expanded")).toBe("true");
+    expect((editor as HTMLTextAreaElement).value).toBe("unsaved draft");
+    await user.click(screen.getByRole("button", { name: "Managed rounds" }));
+    expect(screen.queryByRole("region", { name: "Managed rounds" })).toBeNull();
+    expect((editor as HTMLTextAreaElement).value).toBe("unsaved draft");
+  });
+
   it("paginates attempts and labels missing or partial test history and invalid elapsed dates", async () => {
     const user = userEvent.setup();
     mocks.session.mockResolvedValue({ authenticated: true, identity, role: "instructor", has_model_key: true, workspace_id: null });
@@ -171,6 +201,7 @@ describe("React challenge experience", () => {
     await user.click(await screen.findByRole("button", { name: "Managed rounds" }));
     await user.click(await screen.findByRole("button", { name: "View attempts" }));
     await user.click(await screen.findByText("First learner"));
+    expect(screen.getByText("1 loaded attempt · Partial results")).toBeTruthy();
     expect(screen.getByText("History unavailable")).toBeTruthy();
     expect(screen.getByText("Chat history unavailable.")).toBeTruthy();
     expect(screen.getByText("Elapsed from start to last activity")).toBeTruthy();
