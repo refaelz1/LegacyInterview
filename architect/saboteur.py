@@ -1395,6 +1395,7 @@ def _inject_bug_into_function(
     prompt_revision: int | None = None,
     failure_events: list[dict[str, Any]] | None = None,
     retry_feedback: str = "",
+    minimum_detecting_tests: int | None = None,
 ) -> dict | None:
     """
     Inject ONE simple bug into a function.
@@ -1416,7 +1417,11 @@ def _inject_bug_into_function(
                 success, result = original_results[args]
                 if success:
                     test_info += f"{i}. Input: {args}\n   Current Output (before bug): {result}\n\n"
-        test_info += "\nYour bug must cause AT LEAST HALF of these tests to produce DIFFERENT outputs.\n"
+        detection_target = max((len(test_cases) + 1) // 2, minimum_detecting_tests or 0)
+        test_info += (
+            f"\nYour bug must cause AT LEAST {detection_target} of these {len(test_cases)} tests "
+            "to produce DIFFERENT outputs.\n"
+        )
 
     location_instruction = (
         "\n\nFor this attempt, modify a meaningful statement before the final return. "
@@ -1723,9 +1728,10 @@ def _bug_first_sabotage_one_helper(
         "Inject a deterministic logical defect that changes the outputs for at least 6 of the 10 supplied tests. "
         "The original outputs are provided. Preserve a valid signature and ensure all ten calls still execute."
     )
-    for bug_attempt in range(1, 4):
+    bug_attempt_limit = 5
+    for bug_attempt in range(1, bug_attempt_limit + 1):
         if progress_callback:
-            progress_callback(52 + (bug_attempt - 1) * 2, f"Designing a test-detectable bug (attempt {bug_attempt}/3)")
+            progress_callback(52 + (bug_attempt - 1) * 2, f"Designing a test-detectable bug (attempt {bug_attempt}/{bug_attempt_limit})")
         buggy_func_dict = _inject_bug_into_function(
             func_source=func_source,
             func_name=bug_func_name,
@@ -1739,6 +1745,7 @@ def _bug_first_sabotage_one_helper(
             prompt_revision=bug_revision,
             failure_events=failure_events,
             retry_feedback=retry_feedback,
+            minimum_detecting_tests=6,
         )
         if buggy_func_dict is None:
             _record_generation_failure(failure_events, stage="bug_injection", failure_code="no_valid_bug_output", prompt_key="bug_injection", prompt_revision=bug_revision, attempt_number=bug_attempt)
@@ -1788,9 +1795,25 @@ def _bug_first_sabotage_one_helper(
 
         if len(valid_cases) < 10 or len(detecting_cases) < 6:
             _record_generation_failure(failure_events, stage="bug_validation", failure_code="insufficient_detection", prompt_key="bug_injection", prompt_revision=bug_revision, attempt_number=bug_attempt, valid_test_count=len(detecting_cases), total_test_count=6)
+            unchanged_outputs = []
+            for case in valid_cases:
+                if case["detects_bug"]:
+                    continue
+                args_text = case.get("args", "") or case.get("test_args", "")
+                original = original_results.get(args_text)
+                candidate = buggy_results.get(args_text)
+                if original and candidate and original[0] and candidate[0]:
+                    unchanged_outputs.append(
+                        f"{args_text} -> original {original[1]}, candidate {candidate[1]}"
+                    )
+                if len(unchanged_outputs) == 4:
+                    break
             retry_feedback = (
                 f"The previous bug changed only {len(detecting_cases)} of the 10 supplied test outputs. "
-                "Choose a broader behavioral change that changes at least 6, while keeping all tests executable."
+                "These cases remained unchanged; change shared logic that affects them too:\n- "
+                + "\n- ".join(unchanged_outputs)
+                + "\nChoose a broader deterministic behavioral change that alters at least 6 of 10 outputs; "
+                "all ten calls must still execute."
             )
             continue
 

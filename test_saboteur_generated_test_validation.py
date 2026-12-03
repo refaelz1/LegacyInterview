@@ -579,6 +579,26 @@ def test_injector_retries_return_only_candidate_when_internal_change_is_preferre
     assert "only modified the return value" in retry_messages[1].content
 
 
+def test_bug_first_injector_prompt_uses_six_of_ten_detection_target():
+    function_source = "def target(value):\n    return value\n"
+    tests = [{"args": f"({index},)"} for index in range(10)]
+    original_results = {test["args"]: (True, str(index)) for index, test in enumerate(tests)}
+    llm = Mock()
+    llm.invoke.return_value = SimpleNamespace(content="not json")
+
+    _inject_bug_into_function(
+        func_source=function_source,
+        func_name="target",
+        llm=llm,
+        test_cases=tests,
+        original_results=original_results,
+        minimum_detecting_tests=6,
+    )
+
+    prompt = llm.invoke.call_args.args[0][1].content
+    assert "AT LEAST 6 of these 10 tests" in prompt
+
+
 def test_bug_first_variant_flags_fail_closed_and_validates_contract():
     import os
     from unittest.mock import patch
@@ -653,6 +673,42 @@ def test_bug_first_helper_accepts_six_detecting_tests_and_splits_three_three():
     assert len(inject_bug.call_args.kwargs["test_cases"]) == 10
     assert len(inject_bug.call_args.kwargs["original_results"]) == 10
     assert all(result[0] for result in inject_bug.call_args.kwargs["original_results"].values())
+
+
+def test_bug_first_retry_includes_unchanged_cases_for_next_bug_candidate():
+    from architect.saboteur import _bug_first_sabotage_one_helper
+
+    current = "def target(value):\n    return value\n"
+    buggy_five = "def target(value):\n    return value + 100 if value <= 5 else value\n"
+    buggy_six = "def target(value):\n    return value + 100 if value <= 6 else value\n"
+    tests = [{"args": f"({value},)"} for value in range(1, 11)]
+
+    def execute(source, _name, _data, **_kwargs):
+        altered_through = 6 if "value <= 6" in source else 5 if "value <= 5" in source else 0
+        return {
+            case["args"]: (
+                True,
+                str(value + 100 if value <= altered_through else value),
+            )
+            for value, case in enumerate(tests, start=1)
+        }
+
+    with patch("architect.saboteur._generate_tests_for_function", return_value={"test_cases": tests}), patch(
+        "architect.saboteur._execute_tests_on_source", side_effect=execute
+    ), patch("architect.saboteur._inject_bug_into_function", side_effect=[
+        {"sabotaged_function_code": buggy_five, "bug_description": "Changes five results."},
+        {"sabotaged_function_code": buggy_six, "bug_description": "Changes six results."},
+    ]) as inject_bug:
+        candidate, result = _bug_first_sabotage_one_helper(
+            bug_func_name="target", current_source=current, surface_func_name="target",
+            surface_source="", instructions="", llm=object(), indirect_mode=False,
+        )
+
+    assert candidate is not None
+    assert result is not None
+    assert len(result["detecting_tests"]) == 6
+    feedback = inject_bug.call_args_list[1].kwargs["retry_feedback"]
+    assert "(6,) -> original 6, candidate 6" in feedback
 
 
 def test_test_argument_parser_rejects_executable_expressions():
