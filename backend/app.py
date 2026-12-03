@@ -58,7 +58,7 @@ from supabase_quota import (
 )
 from supabase_history import HistoryStoreError, get_feedback, get_instructor_dashboard, get_instructor_round_attempts, get_round_export, get_student_history, save_feedback
 from supabase_comprehension import ComprehensionStoreError, get_submission_comprehension, save_comprehension_answer, save_comprehension_grade
-from supabase_generation_prompts import record_generation_event, record_generation_run
+from supabase_generation_prompts import record_generation_event, record_generation_failures, record_generation_run
 from supabase_course_access import (
     CourseAccessStoreError,
     get_access_request,
@@ -683,6 +683,20 @@ def _run_challenge_job(
         job.error = llm_quota_error_message(exc) or _challenge_job_error_message(exc)
         job.message = "Challenge setup failed"
         job.status = "failed"
+        failure_code = (
+            "requested_bug_count_not_met"
+            if isinstance(exc, RuntimeError) and str(exc).startswith("Failed to inject ")
+            else "challenge_runtime_error"
+        )
+        try:
+            record_generation_failures(job_id, [{
+                "stage": "challenge_generation",
+                "failure_code": failure_code,
+                "prompt_key": "bug_injection" if failure_code == "requested_bug_count_not_met" else None,
+                "attempt_number": 1,
+            }])
+        except Exception:
+            logger.warning("Challenge failure category could not be persisted")
         record_generation_event(job_id, "challenge_job", "failed", job.progress, job.message, {"error_type": type(exc).__name__})
         record_generation_run(
             job_id,
@@ -703,6 +717,11 @@ def _challenge_job_error_message(exc: Exception) -> str:
         detail = str(exc).strip()
         if detail:
             return f"Challenge generation failed: {detail[:500]}"
+    if isinstance(exc, RuntimeError) and str(exc).startswith("Failed to inject "):
+        return (
+            "Challenge generation could not find a bug with enough valid tests in this repository. "
+            "Try again or choose a repository with simpler, deterministic Python functions."
+        )
     return f"Challenge generation failed ({type(exc).__name__}). Check the server logs and try again."
 
 

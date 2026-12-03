@@ -24,17 +24,25 @@ FAILURE_SUPPLEMENTS = {
     "invalid_json": ("test_generation", "Return only valid JSON matching the exact schema. Do not add markdown or explanatory text."),
     "bug_crashes_tests": ("bug_injection", "Never use unsafe indexing, missing dict keys, zero division, recursion loops, or state that can raise exceptions."),
     "insufficient_detection": ("bug_injection", "Choose a broad behavioral logic defect that changes at least half of the supplied test outputs without crashing."),
+    "requested_bug_count_not_met": ("bug_injection", "If a candidate does not produce a detectable bug, abandon it and try another deterministic public module-level function. Preserve all ten runnable tests per bug, with at least three detections in each five-test public and secret set; never weaken validation thresholds."),
 }
 
 
 def build_failure_derived_supplements(failures: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
-    counts: dict[str, int] = {}
+    generations_by_code: dict[str, set[str]] = {}
+    unscoped_counts: dict[str, int] = {}
     for failure in failures:
         code = str(failure.get("failure_code") or "").strip()
         if code:
-            counts[code] = counts.get(code, 0) + 1
+            generation_id = str(failure.get("generation_id") or "").strip()
+            if generation_id:
+                generations_by_code.setdefault(code, set()).add(generation_id)
+            else:
+                unscoped_counts[code] = unscoped_counts.get(code, 0) + 1
     by_prompt: dict[str, list[str]] = {key: [] for key in PROMPT_KEYS}
-    for code, count in counts.items():
+    failure_codes = set(generations_by_code) | set(unscoped_counts)
+    for code in failure_codes:
+        count = len(generations_by_code.get(code, set())) + unscoped_counts.get(code, 0)
         if count < FAILURE_THRESHOLD:
             continue
         rule = FAILURE_SUPPLEMENTS.get(code)

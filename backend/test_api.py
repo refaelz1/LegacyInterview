@@ -215,6 +215,9 @@ class BackendApiTests(unittest.TestCase):
             api._challenge_job_error_message(ValueError("Generated challenge target file is unavailable")),
             "Challenge generation failed: Generated challenge target file is unavailable",
         )
+        message = api._challenge_job_error_message(RuntimeError("Failed to inject 1 bugs (only got 0) in 4 candidate files"))
+        self.assertIn("enough valid tests", message)
+        self.assertNotIn("RuntimeError", message)
 
     def setUp(self):
         self.progress_upload = self.enterContext(patch.object(api, "upload_challenge_progress_to_supabase", return_value=(True, "")))
@@ -362,6 +365,25 @@ class BackendApiTests(unittest.TestCase):
             response = self.client.post("/api/challenges", json={"github_url": "http://example.com/a/b"})
         self.assertEqual(response.status_code, 422)
         self.assertEqual(api.app.state.jobs, {})
+
+    def test_generation_runtime_error_persists_a_safe_failure_category(self):
+        session = self.add_session()
+        job_id = str(uuid4())
+        job = api.ChallengeJob(job_id=job_id, owner_session_id=session.session_id)
+        api.app.state.jobs[job_id] = job
+        payload = api.ChallengeStartRequest(github_url="https://github.com/acme/demo")
+        with patch.object(api, "create_challenge", side_effect=RuntimeError("Failed to inject 1 bugs (only got 0) in 4 candidate files")), patch.object(
+            api, "record_generation_run"
+        ), patch.object(api, "record_generation_event"), patch.object(api, "record_generation_failures") as record_failures:
+            api._run_challenge_job(job_id, session.session_id, payload, "test-key")
+
+        self.assertEqual(job.status, "failed")
+        record_failures.assert_called_once_with(job_id, [{
+            "stage": "challenge_generation",
+            "failure_code": "requested_bug_count_not_met",
+            "prompt_key": "bug_injection",
+            "attempt_number": 1,
+        }])
 
     def test_github_repository_urls_are_canonicalized_and_spoofing_is_rejected(self):
         self.assertEqual(api._check_github_url("https://github.com/acme/demo.git/"), "https://github.com/acme/demo")

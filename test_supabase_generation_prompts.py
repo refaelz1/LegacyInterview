@@ -120,6 +120,21 @@ class SupabaseGenerationPromptTests(unittest.TestCase):
         self.assertIn("primitive positional", learned["test_generation"]["instructions"])
         self.assertIn("unsafe indexing", learned["bug_injection"]["instructions"].lower())
 
+    def test_failure_threshold_counts_distinct_generation_runs(self):
+        failures = [
+            {"generation_id": "same-run", "failure_code": "requested_bug_count_not_met"}
+            for _ in range(3)
+        ]
+        self.assertEqual(prompts.build_failure_derived_supplements(failures), {})
+
+        failures = [
+            {"generation_id": f"run-{number}", "failure_code": "requested_bug_count_not_met"}
+            for number in range(3)
+        ]
+        learned = prompts.build_failure_derived_supplements(failures)
+        self.assertIn("bug_injection", learned)
+        self.assertIn("ten runnable tests", learned["bug_injection"]["instructions"])
+
     def test_event_telemetry_keeps_numeric_token_usage_and_filters_secrets(self):
         event_payload = {
             "llm_calls": 4,
