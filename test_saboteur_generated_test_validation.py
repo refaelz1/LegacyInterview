@@ -309,6 +309,26 @@ def test_candidate_picker_skips_zero_argument_entry_points():
     assert _pick_simple_functions(source, 1, llm=object()) == []
 
 
+def test_candidate_picker_fills_partial_model_selection_with_ast_candidates():
+    source = "\n\n".join(
+        f"def {name}(value):\n"
+        "    result = value\n"
+        "    if result > 2:\n"
+        "        result = result - 1\n"
+        "    result = result + 3\n"
+        "    return result"
+        for name in ("first", "second", "third")
+    )
+    response = SimpleNamespace(content='{"selected_functions": ["first"]}')
+    llm = Mock(invoke=Mock(return_value=response))
+
+    selected = _pick_simple_functions(source, 3, llm)
+
+    assert len(selected) == 3
+    assert selected[0] == "first"
+    assert set(selected) == {"first", "second", "third"}
+
+
 def test_sabotage_validator_rejects_case_only_ast_changes():
     original = 'def normalize(value):\n    return value == "ready"\n'
     case_only = 'def normalize(Value):\n    return Value == "READY"\n'
@@ -511,7 +531,7 @@ def test_saboteur_does_not_mix_functions_from_different_candidate_files(tmp_path
     state = {
         "candidate_files": paths,
         "target_file": paths[0],
-        "num_bugs": 1,
+        "num_bugs": 2,
         "nesting_level": 1,
         "refactoring_enabled": False,
         "debug_mode": False,
@@ -519,7 +539,13 @@ def test_saboteur_does_not_mix_functions_from_different_candidate_files(tmp_path
     with patch.dict("os.environ", {"CHALLENGE_PIPELINE": "legacy"}), patch("architect.saboteur.get_llm", return_value=object()), patch(
         "architect.saboteur._pick_simple_functions", side_effect=[["first"], ["second", "third"]]
     ), patch("architect.saboteur.random.shuffle"), patch(
-        "architect.saboteur._try_exec", side_effect=lambda code, *_args, **_kwargs: (True, "bug" if ("return value + 1" in str(code) or "return helper(value) + 2" in str(code) or "return helper(value)+2" in str(code)) else "original")
+        "architect.saboteur._try_exec", side_effect=lambda code, func_name, *_args, **_kwargs: (
+            True,
+            "bug" if any(
+                candidate in _extract_function_source(str(code), func_name)[0]
+                for candidate in ("return value + 1", "return helper(value) + 2", "return helper(value)+2")
+            ) else "original",
+        )
     ), patch("architect.saboteur._sabotage_one_helper", side_effect=fake_sabotage
     ):
         result = saboteur_init(state)
@@ -599,7 +625,7 @@ def test_bug_first_helper_accepts_six_detecting_tests_and_splits_three_three():
     with patch(
         "architect.saboteur._inject_bug_into_function",
         return_value={"sabotaged_function_code": buggy, "bug_description": "Returns zero."},
-    ), patch(
+    ) as inject_bug, patch(
         "architect.saboteur._generate_tests_for_function",
         return_value={"test_cases": test_cases},
     ), patch(
@@ -624,6 +650,9 @@ def test_bug_first_helper_accepts_six_detecting_tests_and_splits_three_three():
     assert sum(test["detects_bug"] for test in data["public_tests"]) >= 3
     assert sum(test["detects_bug"] for test in data["secret_tests"]) >= 3
     assert sum(not test["detects_bug"] for test in data["public_tests"] + data["secret_tests"]) == 4
+    assert len(inject_bug.call_args.kwargs["test_cases"]) == 10
+    assert len(inject_bug.call_args.kwargs["original_results"]) == 10
+    assert all(result[0] for result in inject_bug.call_args.kwargs["original_results"].values())
 
 
 def test_test_argument_parser_rejects_executable_expressions():

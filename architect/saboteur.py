@@ -1660,7 +1660,7 @@ def _bug_first_sabotage_one_helper(
     failure_events: list[dict[str, Any]] | None = None,
     progress_callback=None,
 ) -> tuple[str, dict] | tuple[None, None]:
-    """Bug-first variant: propose one bug, then generate 10 cases and require 3/3 public/secret detection."""
+    """Generate ten valid cases first, then inject a bug designed to fail at least six."""
     func_source, start_line, end_line = _extract_function_source(current_source, bug_func_name)
     prompt_supplements = prompt_supplements or {}
     bug_rule = prompt_supplements.get("bug_injection", {})
@@ -1670,28 +1670,75 @@ def _bug_first_sabotage_one_helper(
     test_instructions = str(test_rule.get("instructions") or "") if isinstance(test_rule, dict) else ""
     test_revision = test_rule.get("revision") if isinstance(test_rule, dict) else None
 
+    if progress_callback:
+        progress_callback(32, "Generating ten tests on the original function")
+    test_data = _generate_tests_for_function(
+        func_source=func_source,
+        func_name=bug_func_name,
+        surface_func_name=surface_func_name,
+        surface_source=surface_source,
+        llm=llm,
+        indirect_mode=indirect_mode,
+        debug_mode=debug_mode,
+        prompt_supplement=(test_instructions + "\nPIPELINE OVERRIDE: Generate EXACTLY 10 distinct test cases.").strip(),
+        prompt_revision=test_revision,
+        failure_events=failure_events,
+        target_test_count=10,
+        min_accepted_test_count=10,
+        progress_callback=progress_callback,
+        progress_start=32,
+    )
+    test_cases = test_data.get("test_cases", []) if test_data else []
+    if len(test_cases) < 10:
+        _record_generation_failure(
+            failure_events, stage="test_generation", failure_code="too_few_test_cases",
+            prompt_key="test_generation", prompt_revision=test_revision, attempt_number=1,
+            valid_test_count=len(test_cases), total_test_count=10,
+        )
+        return None, None
+
+    original_results = _execute_tests_on_source(
+        current_source, surface_func_name, test_data, file_path=file_path, debug_mode=debug_mode
+    )
+    runnable_tests = [
+        test for test in test_cases
+        if (test.get("args") or test.get("test_args"))
+        and (original_results.get(test.get("args") or test.get("test_args")) or (False, ""))[0]
+    ]
+    if len(runnable_tests) < 10:
+        _record_generation_failure(
+            failure_events, stage="test_execution", failure_code="too_few_runnable_tests",
+            prompt_key="test_generation", prompt_revision=test_revision, attempt_number=1,
+            valid_test_count=len(runnable_tests), total_test_count=10,
+        )
+        return None, None
+    test_data = {**test_data, "test_cases": runnable_tests}
+    original_results = {
+        test.get("args") or test.get("test_args"): original_results[test.get("args") or test.get("test_args")]
+        for test in runnable_tests
+    }
+
     attempted_bugs: list[str] = []
+    retry_feedback = (
+        "Inject a deterministic logical defect that changes the outputs for at least 6 of the 10 supplied tests. "
+        "The original outputs are provided. Preserve a valid signature and ensure all ten calls still execute."
+    )
     for bug_attempt in range(1, 4):
         if progress_callback:
-            progress_callback(32 + (bug_attempt - 1) * 2, f"Proposing bug candidate (attempt {bug_attempt}/3)")
+            progress_callback(52 + (bug_attempt - 1) * 2, f"Designing a test-detectable bug (attempt {bug_attempt}/3)")
         buggy_func_dict = _inject_bug_into_function(
             func_source=func_source,
             func_name=bug_func_name,
             llm=llm,
             attempted_bugs=attempted_bugs,
-            test_cases=[],
-            original_results={},
+            test_cases=runnable_tests,
+            original_results=original_results,
             debug_mode=debug_mode,
             require_internal_change=bug_attempt <= 2,
             prompt_supplement=bug_instructions,
             prompt_revision=bug_revision,
             failure_events=failure_events,
-            retry_feedback=(
-                "Generate one complete, syntax-valid function with a deterministic logical defect. "
-                "No test cases are supplied yet: the next stage will generate 10 cases, with at least "
-                "6 detecting the defect (at least 3 public and 3 secret) and the remaining cases serving "
-                "as regression guards. No case may crash. Choose a broadly observable change."
-            ),
+            retry_feedback=retry_feedback,
         )
         if buggy_func_dict is None:
             _record_generation_failure(failure_events, stage="bug_injection", failure_code="no_valid_bug_output", prompt_key="bug_injection", prompt_revision=bug_revision, attempt_number=bug_attempt)
@@ -1713,28 +1760,6 @@ def _bug_first_sabotage_one_helper(
             _record_generation_failure(failure_events, stage="bug_validation", failure_code="invalid_module_syntax", prompt_key="bug_injection", prompt_revision=bug_revision, attempt_number=bug_attempt, error_detail=str(exc))
             continue
 
-        test_data = _generate_tests_for_function(
-            func_source=func_source,
-            func_name=bug_func_name,
-            surface_func_name=surface_func_name,
-            surface_source=surface_source,
-            llm=llm,
-            indirect_mode=indirect_mode,
-            debug_mode=debug_mode,
-            prompt_supplement=(test_instructions + "\nPIPELINE OVERRIDE: Generate EXACTLY 10 distinct test cases.").strip(),
-            prompt_revision=test_revision,
-            failure_events=failure_events,
-            target_test_count=10,
-            min_accepted_test_count=10,
-            progress_callback=progress_callback,
-            progress_start=38,
-        )
-        test_cases = test_data.get("test_cases", []) if test_data else []
-        if len(test_cases) < 10:
-            _record_generation_failure(failure_events, stage="test_generation", failure_code="too_few_test_cases", prompt_key="test_generation", prompt_revision=test_revision, attempt_number=bug_attempt, valid_test_count=len(test_cases), total_test_count=10)
-            continue
-
-        original_results = _execute_tests_on_source(current_source, surface_func_name, test_data, file_path=file_path, debug_mode=debug_mode)
         buggy_results = _execute_tests_on_source(candidate_source, surface_func_name, test_data, file_path=file_path, debug_mode=debug_mode)
 
         valid_cases = []
@@ -1763,6 +1788,10 @@ def _bug_first_sabotage_one_helper(
 
         if len(valid_cases) < 10 or len(detecting_cases) < 6:
             _record_generation_failure(failure_events, stage="bug_validation", failure_code="insufficient_detection", prompt_key="bug_injection", prompt_revision=bug_revision, attempt_number=bug_attempt, valid_test_count=len(detecting_cases), total_test_count=6)
+            retry_feedback = (
+                f"The previous bug changed only {len(detecting_cases)} of the 10 supplied test outputs. "
+                "Choose a broader behavioral change that changes at least 6, while keeping all tests executable."
+            )
             continue
 
         public_detecting_count = min(5, max(3, (len(detecting_cases) + 1) // 2))
@@ -2866,6 +2895,39 @@ def _pick_simple_functions(
         return []
 
     requested_funcs = min(n_funcs, len(candidates))
+
+    def ast_ranked_names(functions: list[tuple[str, str]], limit: int) -> list[str]:
+        scored: list[tuple[int, str]] = []
+        for name, code in functions:
+            score = 0
+            try:
+                func_tree = ast.parse(code)
+                for child in ast.walk(func_tree):
+                    if isinstance(child, ast.Constant) and isinstance(child.value, (int, float, str)):
+                        score += 2
+                    if isinstance(child, (ast.For, ast.While)):
+                        score += 3
+                    if isinstance(child, ast.If):
+                        score += 2
+                    if isinstance(child, ast.Return):
+                        score += 2
+                    if isinstance(child, ast.BinOp):
+                        score += 2
+                    if isinstance(child, ast.ListComp):
+                        score += 3
+                    if isinstance(child, ast.Compare):
+                        score += 1
+                    if isinstance(child, ast.Attribute):
+                        score -= 1
+            except (SyntaxError, TypeError):
+                continue
+            if score > 0:
+                scored.append((score, name))
+
+        scored.sort(key=lambda item: item[0], reverse=True)
+        shortlist = scored[:min(max(limit * 3, 8), len(scored))]
+        random.shuffle(shortlist)
+        return [name for _, name in shortlist[:limit]]
     
     # Step 2: Use GPT to select best functions for bug injection
     print(f"[picker] Found {len(candidates)} candidate functions, asking GPT to select best {requested_funcs}...")
@@ -2912,10 +2974,13 @@ Return EXACTLY {requested_funcs} function names if possible. If fewer candidates
             
             # Validate selections
             valid_names = {name for name, _ in candidates}
-            selected = [name for name in selected if name in valid_names]
+            selected = list(dict.fromkeys(name for name in selected if name in valid_names))
             
             if selected:
-                print(f"[picker] GPT selected: {selected[:requested_funcs]}")
+                if len(selected) < requested_funcs:
+                    remaining = [(name, code) for name, code in candidates if name not in selected]
+                    selected.extend(ast_ranked_names(remaining, requested_funcs - len(selected)))
+                print(f"[picker] GPT selected and AST-filled: {selected[:requested_funcs]}")
                 return selected[:requested_funcs]
             else:
                 _record_generation_failure(
@@ -2942,41 +3007,7 @@ Return EXACTLY {requested_funcs} function names if possible. If fewer candidates
     
     # Step 3: Fallback to rule-based scoring if GPT fails
     print("[picker] Using fallback AST-based complexity scoring...")
-    scored: list[tuple[int, str]] = []
-    
-    for name, code in candidates:
-        # Score based on complexity
-        score = 0
-        try:
-            func_tree = ast.parse(code)
-            for child in ast.walk(func_tree):
-                if isinstance(child, ast.Constant) and isinstance(child.value, (int, float, str)):
-                    score += 2
-                if isinstance(child, (ast.For, ast.While)):
-                    score += 3
-                if isinstance(child, ast.If):
-                    score += 2
-                if isinstance(child, ast.Return):
-                    score += 2
-                if isinstance(child, ast.BinOp):
-                    score += 2
-                if isinstance(child, ast.ListComp):
-                    score += 3
-                if isinstance(child, ast.Compare):
-                    score += 1
-                if isinstance(child, ast.Attribute):
-                    score -= 1  # Discourage class methods
-        except:
-            score = 0
-        
-        if score > 0:
-            scored.append((score, name))
-    
-    # Sort by score and take top candidates
-    scored.sort(key=lambda x: x[0], reverse=True)
-    top_candidates = scored[:min(max(requested_funcs * 3, 8), len(scored))]
-    random.shuffle(top_candidates)
-    return [name for _, name in top_candidates[:requested_funcs]]
+    return ast_ranked_names(candidates, requested_funcs)
 
 
 def saboteur_init(state: ArchitectState) -> ArchitectState:
