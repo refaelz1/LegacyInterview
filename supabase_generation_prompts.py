@@ -157,7 +157,6 @@ def record_generation_failures(generation_id: str, failures: list[dict[str, Any]
             "attempt_number": max(1, int(failure.get("attempt_number", 1))),
             "valid_test_count": failure.get("valid_test_count"),
             "total_test_count": failure.get("total_test_count"),
-            "error_detail": str(failure.get("error_detail") or "")[:2000] or None,
         })
     if not rows:
         return

@@ -97,6 +97,7 @@ class SupabaseGenerationPromptTests(unittest.TestCase):
         self.assertEqual(payload[0]["generation_id"], "generation-1")
         self.assertEqual(payload[0]["failure_code"], "insufficient_diversity")
         self.assertNotIn("student_code", payload[0])
+        self.assertNotIn("error_detail", payload[0])
         self.assertIn("challenge_generation_failures", request.full_url)
 
     def test_failure_derived_supplements_activate_only_at_threshold(self):
