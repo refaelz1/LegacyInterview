@@ -7,6 +7,7 @@ import threading
 import unittest
 from pathlib import Path
 import re
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
@@ -203,12 +204,73 @@ class BackendApiTests(unittest.TestCase):
             get_model.assert_not_called()
 
     def test_round_requires_comprehension_authoring_before_publication(self):
-        self.add_session(workspace_path="unused-workspace")
-        with patch.object(api, "_is_course_instructor", return_value=True), patch.object(api, "create_challenge_round") as create:
-            for fields in ({}, {"comprehension_question": "Why?"}, {**COMPREHENSION, "comprehension_model_answer": "   "}):
-                response = self.client.post("/api/challenge-rounds", json=fields)
-                self.assertEqual(response.status_code, 422)
-            create.assert_not_called()
+        session = self.add_session(workspace_path="unused-workspace")
+        manifest = {"round_id": str(uuid4()), "timer_minutes": 0}
+        generated = ("Which input exposes the bug?", "An input containing repeated underscores.")
+        workspace = object()
+        with patch.object(api, "_is_course_instructor", return_value=True), patch.object(
+            api, "_workspace", return_value=workspace
+        ), patch.object(api, "_generate_comprehension_content", return_value=generated) as generate, patch.object(
+            api, "create_challenge_round", return_value=manifest
+        ), patch.object(api, "create_challenge_round_archive", return_value=b"bundle"), patch.object(
+            api, "save_challenge_round"
+        ) as save, patch.object(api, "_persist_challenge_progress"):
+            response = self.client.post("/api/challenge-rounds", json={"hints_per_student": 2})
+
+        self.assertEqual(response.status_code, 200, response.text)
+        generate.assert_called_once_with(session, workspace)
+        save.assert_called_once_with(
+            manifest, b"bundle", "development:test-user", "local",
+            comprehension_question=generated[0], comprehension_model_answer=generated[1],
+        )
+        self.assertNotIn(generated[1], response.text)
+
+        legacy_payload = self.client.post("/api/challenge-rounds", json={
+            "comprehension_question": "client supplied question",
+            "comprehension_model_answer": "client supplied answer",
+        })
+        self.assertEqual(legacy_payload.status_code, 422)
+
+    def test_comprehension_authoring_uses_redacted_bug_context_and_validates_json(self):
+        session = self.add_session(api_key="session-model-key")
+        workspace = SimpleNamespace(
+            target_file="src/names.py",
+            bug_description="The branch accepts a repeated underscore from Test User at private@example.com.",
+            challenge_summary="A normalization bug.",
+            bug_func_names=["normalize"],
+            original_bug_func_sources_list=["def normalize(value):\n    return value.replace('__', '_')\n"],
+            bug_func_sources_list=["def normalize(value):\n    return value.replace('_', '')\n"],
+            original_bug_func_source="",
+            bug_func_source="",
+        )
+        model = MagicMock()
+        model.invoke.return_value.content = json.dumps({
+            "question": "Which input reveals the bug?",
+            "model_answer": "A string containing two underscores in a row.",
+        })
+        from contextlib import nullcontext
+        with patch.object(api, "_require_model_key"), patch.object(
+            api, "get_llm", return_value=model
+        ) as get_model, patch.object(api, "llm_api_key_context", return_value=nullcontext()):
+            question, answer = self.generate_comprehension_content(session, workspace)
+
+        self.assertEqual(question, "Which input reveals the bug?")
+        self.assertEqual(answer, "A string containing two underscores in a row.")
+        get_model.assert_called_once_with(temperature=0, request_timeout=60, max_tokens=500)
+        llm_messages = model.invoke.call_args.args[0]
+        self.assertIn("buggy", llm_messages[1].content)
+        self.assertIn("original", llm_messages[1].content)
+        self.assertNotIn("Test User", llm_messages[1].content)
+        self.assertNotIn("private@example.com", llm_messages[1].content)
+        self.assertIn("[REDACTED EMAIL]", llm_messages[1].content)
+
+        model.invoke.return_value.content = '{"question":"Why?","model_answer":""}'
+        with patch.object(api, "_require_model_key"), patch.object(
+            api, "get_llm", return_value=model
+        ), patch.object(api, "llm_api_key_context", return_value=nullcontext()):
+            with self.assertRaises(api.HTTPException) as error:
+                self.generate_comprehension_content(session, workspace)
+        self.assertEqual(error.exception.status_code, 503)
 
     def test_value_error_job_message_exposes_safe_generation_detail(self):
         self.assertEqual(
@@ -222,6 +284,11 @@ class BackendApiTests(unittest.TestCase):
     def setUp(self):
         self.progress_upload = self.enterContext(patch.object(api, "upload_challenge_progress_to_supabase", return_value=(True, "")))
         self.course_role_lookup = self.enterContext(patch.object(api, "get_course_role", return_value=None))
+        self.generate_comprehension_content = api._generate_comprehension_content
+        self.auto_comprehension = self.enterContext(patch.object(
+            api, "_generate_comprehension_content",
+            return_value=(COMPREHENSION["comprehension_question"], COMPREHENSION["comprehension_model_answer"]),
+        ))
         self.client_context = TestClient(api.app, base_url="https://testserver")
         self.client = self.client_context.__enter__()
 
@@ -1060,7 +1127,7 @@ class BackendApiTests(unittest.TestCase):
                     "status": "prepared",
                 },
             ) as update_settings:
-                published = self.client.post("/api/challenge-rounds", json={**COMPREHENSION, "chat_messages_per_student": 35, "hints_per_student": 2})
+                published = self.client.post("/api/challenge-rounds", json={"chat_messages_per_student": 35, "hints_per_student": 2})
                 repeated = self.client.post("/api/challenge-rounds", json={"chat_messages_per_student": 80, "hints_per_student": 1})
             self.assertEqual(published.status_code, 200)
             self.assertEqual(repeated.status_code, 200)
@@ -1079,7 +1146,8 @@ class BackendApiTests(unittest.TestCase):
 
             save_round.assert_called_once_with(
                 save_round.call_args.args[0], b"zip-bundle", "development:test-user", "local",
-                **COMPREHENSION,
+                comprehension_question=COMPREHENSION["comprehension_question"],
+                comprehension_model_answer=COMPREHENSION["comprehension_model_answer"],
             )
             self.assertNotIn(COMPREHENSION["comprehension_model_answer"], published.text)
             self.assertNotIn("comprehension_model_answer", saved_manifests[0])
@@ -1165,10 +1233,12 @@ class BackendApiTests(unittest.TestCase):
                     manifest = {"round_id": str(uuid4()), "timer_minutes": 0}
                     with patch.object(api, "_course_role", return_value=role), patch.object(
                         api, "create_challenge_round", return_value=manifest
-                    ) as create, patch.object(api, "create_challenge_round_archive", return_value=b"bundle"), patch.object(
+                    ) as create, patch.object(api, "_workspace", return_value=SimpleNamespace()), patch.object(
+                        api, "create_challenge_round_archive", return_value=b"bundle"
+                    ), patch.object(
                         api, "save_challenge_round"
                     ) as save, patch.object(api, "_persist_challenge_progress"):
-                        response = self.client.post("/api/challenge-rounds", json={**COMPREHENSION, "visibility": visibility})
+                        response = self.client.post("/api/challenge-rounds", json={"visibility": visibility})
                     if role is None:
                         self.assertEqual(response.status_code, 403)
                         create.assert_not_called()
@@ -1219,7 +1289,7 @@ class BackendApiTests(unittest.TestCase):
         self.add_session(workspace_path="legacy-personal-workspace")
         with patch.object(api, "_course_role", return_value="instructor"), patch.object(api, "save_challenge_round") as save:
             catalog = self.client.get("/api/challenge-rounds/public")
-            publish = self.client.post("/api/challenge-rounds", json={**COMPREHENSION, "visibility": "public"})
+            publish = self.client.post("/api/challenge-rounds", json={"visibility": "public"})
             settings = self.client.patch(f"/api/challenge-rounds/{uuid4()}/settings", json={
                 "visibility": "public", "time_limit_enabled": False, "timer_minutes": 0,
             })
@@ -1274,7 +1344,7 @@ class BackendApiTests(unittest.TestCase):
             with patch.object(api, "create_challenge_round", return_value=manifest) as create_round, patch.object(
                 api, "create_challenge_round_archive", return_value=b"bundle"
             ), patch.object(api, "save_challenge_round"):
-                response = self.client.post("/api/challenge-rounds", json=COMPREHENSION)
+                response = self.client.post("/api/challenge-rounds", json={})
 
         self.assertEqual(response.status_code, 200)
         create_round.assert_called_once()
@@ -1306,7 +1376,7 @@ class BackendApiTests(unittest.TestCase):
             ) as create_round, patch.object(api, "create_challenge_round_archive", return_value=b"bundle"), patch.object(
                 api, "save_challenge_round"
             ):
-                response = self.client.post("/api/challenge-rounds", json=COMPREHENSION)
+                response = self.client.post("/api/challenge-rounds", json={})
 
         self.assertEqual(response.status_code, 200)
         create_round.assert_called_once()
@@ -1334,7 +1404,7 @@ class BackendApiTests(unittest.TestCase):
             with patch.object(api, "get_challenge_round_publisher", return_value="huggingface:teacher-1"), patch.object(
                 api, "create_challenge_round"
             ) as create_round, patch.object(api, "expected_fixed_code") as fixed_code:
-                publish = self.client.post("/api/challenge-rounds", json=COMPREHENSION)
+                publish = self.client.post("/api/challenge-rounds", json={})
                 diagnosis = self.client.get("/api/challenge/dev-diagnosis")
 
         self.assertEqual(publish.status_code, 403)
@@ -1375,7 +1445,7 @@ class BackendApiTests(unittest.TestCase):
             ) as create_round, patch.object(api, "create_challenge_round_archive", return_value=b"bundle"), patch.object(
                 api, "save_challenge_round"
             ), patch.object(api, "expected_fixed_code", return_value="def result(): return 1\n"):
-                publish = self.client.post("/api/challenge-rounds", json=COMPREHENSION)
+                publish = self.client.post("/api/challenge-rounds", json={})
                 diagnosis = self.client.get("/api/challenge/dev-diagnosis")
 
         self.assertEqual(publish.status_code, 200, publish.text)
@@ -1552,7 +1622,7 @@ class BackendApiTests(unittest.TestCase):
             with patch.object(api, "create_challenge_round", return_value=manifest), patch.object(
                 api, "create_challenge_round_archive", return_value=b"bundle"
             ), patch.object(api, "save_challenge_round"):
-                prepared = self.client.post("/api/challenge-rounds", json=COMPREHENSION)
+                prepared = self.client.post("/api/challenge-rounds", json={})
             self.assertEqual(prepared.status_code, 200)
             self.assertEqual(prepared.json()["status"], "prepared")
 
@@ -1744,7 +1814,7 @@ class BackendApiTests(unittest.TestCase):
                 for teacher_id, (_provider, _user_id) in teacher_specs.items():
                     teacher = next(session for session in api.app.state.sessions.values() if session.identity.get("user_id") == _user_id)
                     self.client.cookies.set(api.SESSION_COOKIE, teacher.session_id)
-                    published = self.client.post("/api/challenge-rounds", json={**COMPREHENSION, "chat_messages_per_student": chat_limit})
+                    published = self.client.post("/api/challenge-rounds", json={"chat_messages_per_student": chat_limit})
                     self.assertEqual(published.status_code, 200, published.text)
                     self.assertEqual(published.json()["round_id"], round_ids[teacher_id])
                     opened = self.client.post(f"/api/challenge-rounds/{round_ids[teacher_id]}/open")
@@ -1850,7 +1920,7 @@ class BackendApiTests(unittest.TestCase):
             with patch.dict(os.environ, {"COURSE_INSTRUCTOR_IDENTITIES": "development:test-user"}), patch.object(
                 api, "create_challenge_round_archive", return_value=b"zip-bundle"
             ), patch.object(api, "save_challenge_round", side_effect=api.ChallengeRoundStoreError("Supabase unavailable")):
-                response = self.client.post("/api/challenge-rounds", json=COMPREHENSION)
+                response = self.client.post("/api/challenge-rounds", json={})
 
             self.assertEqual(response.status_code, 503)
             self.assertFalse(any((Path(root) / ".rounds").glob("*/round.json")))

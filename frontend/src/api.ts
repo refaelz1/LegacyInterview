@@ -345,7 +345,7 @@ export const api = {
   logout: () => request<void>("/api/logout", { method: "POST" }),
   startChallenge: (setup: ChallengeSetup) =>
     request<{ job_id: string; status: string }>("/api/challenges", { method: "POST", body: JSON.stringify(setup) }),
-  publishChallengeRound: (settings: ChallengeRoundSettings & { comprehension_question: string; comprehension_model_answer: string }) =>
+  publishChallengeRound: (settings: ChallengeRoundSettings) =>
     request<{ round_id: string; artifact_hash: string; tests_hash: string; timer_minutes: number; hints_per_student?: number; visibility: "private"; status: "prepared" }>("/api/challenge-rounds", {
       method: "POST",
       body: JSON.stringify(settings),

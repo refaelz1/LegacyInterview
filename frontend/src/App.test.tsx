@@ -1294,9 +1294,9 @@ describe("React challenge experience", () => {
 
     await user.click(await screen.findByRole("button", { name: "Publish challenge" }));
     const dialog = await screen.findByRole("dialog", { name: "Publish challenge" });
-    expect((within(dialog).getByRole("button", { name: "Publish challenge" }) as HTMLButtonElement).disabled).toBe(true);
-    await user.type(within(dialog).getByLabelText("Comprehension question"), "Why did it fail?");
-    await user.type(within(dialog).getByLabelText("Private model answer"), "Wrong return value");
+    expect(within(dialog).getByText(/comprehension question and private reference answer will be generated automatically/i)).toBeTruthy();
+    expect(within(dialog).queryByLabelText("Comprehension question")).toBeNull();
+    expect(within(dialog).queryByLabelText("Private model answer")).toBeNull();
     const hintLimitInput = await within(dialog).findByRole("spinbutton", { name: "Hints per student" }) as HTMLInputElement;
     expect(hintLimitInput.value).toBe("5");
     expect(hintLimitInput.min).toBe("0");
@@ -1322,8 +1322,6 @@ describe("React challenge experience", () => {
       timer_minutes: 45,
       hints_per_student: 3,
       visibility: "private",
-      comprehension_question: "Why did it fail?",
-      comprehension_model_answer: "Wrong return value",
     });
     expect(screen.queryByRole("button", { name: "Open round" })).toBeNull();
     expect(screen.getByRole("button", { name: "Close round" })).toBeTruthy();
@@ -1336,8 +1334,6 @@ describe("React challenge experience", () => {
     render(<App />);
 
     await user.click(await screen.findByRole("button", { name: "Publish challenge" }));
-    await user.type(within(screen.getByRole("dialog", { name: "Publish challenge" })).getByLabelText("Comprehension question"), "Why?");
-    await user.type(within(screen.getByRole("dialog", { name: "Publish challenge" })).getByLabelText("Private model answer"), "Because.");
     await user.click(within(screen.getByRole("dialog", { name: "Publish challenge" })).getByRole("button", { name: "Publish challenge" }));
     expect(await screen.findByText(/server did not confirm the hint allowance/i)).toBeTruthy();
     expect(screen.getByText("legacy-round")).toBeTruthy();
