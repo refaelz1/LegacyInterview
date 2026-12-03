@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import os
+import re
+from datetime import datetime, timezone
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
@@ -55,6 +57,116 @@ def _get_rows(url: str, key: str, table: str, query: dict[str, str]) -> list[dic
     return data
 
 
+def _get_all_rows(url: str, key: str, table: str, query: dict[str, str]) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    page_size = 1000
+    while True:
+        page = _get_rows(url, key, table, {**query, "limit": str(page_size), "offset": str(len(rows))})
+        rows.extend(page)
+        if not page:
+            return rows
+
+
+def _authorized_round(url: str, key: str, identity: dict[str, str], round_id: str, course: str, is_admin: bool) -> bool:
+    if not identity.get("provider") or not identity.get("user_id"):
+        return False
+    rows = _get_rows(url, key, "challenge_rounds", {
+        "select": "round_id,published_by", "course_id": f"eq.{course}",
+        "round_id": f"eq.{round_id}", "limit": "1",
+    })
+    return bool(rows and (is_admin or rows[0].get("published_by") == f"{identity['provider']}:{identity['user_id']}"))
+
+
+def _submission_id(submission_id: str) -> str:
+    if not re.fullmatch(r"\d{8}_\d{6}_\d{6}", submission_id):
+        raise HistoryStoreError("Invalid submission ID")
+    return submission_id
+
+
+def get_feedback(submission_id: str, identity: dict[str, str], course_id: str, *, instructor: bool = False, is_admin: bool = False) -> dict[str, Any] | None:
+    _submission_id(submission_id)
+    configured = _configuration()
+    if configured is None:
+        raise HistoryStoreError("Feedback requires persistent storage")
+    url, key = configured
+    query = {"select": "submission_id,round_id", "submission_id": f"eq.{submission_id}",
+             "course_id": f"eq.{_course_id(course_id)}", "limit": "1"}
+    if not instructor:
+        if not identity.get("provider") or not identity.get("user_id"):
+            return None
+        query.update({"auth_provider": f"eq.{identity['provider']}", "provider_user_id": f"eq.{identity['user_id']}"})
+    submissions = _get_rows(url, key, "submissions", query)
+    if not submissions:
+        return None
+    if instructor:
+        try:
+            round_id = str(UUID(str(submissions[0].get("round_id") or "")))
+        except ValueError:
+            return None
+        if not _authorized_round(url, key, identity, round_id, _course_id(course_id), is_admin):
+            return None
+    rows = _get_rows(url, key, "submission_instructor_feedback", {
+        "select": "feedback,updated_at", "submission_id": f"eq.{submission_id}", "limit": "1",
+    })
+    return rows[0] if rows else {"feedback": None, "updated_at": None}
+
+
+def save_feedback(submission_id: str, identity: dict[str, str], course_id: str, feedback: str, *, is_admin: bool = False) -> dict[str, Any] | None:
+    if get_feedback(submission_id, identity, course_id, instructor=True, is_admin=is_admin) is None:
+        return None
+    configured = _configuration()
+    if configured is None:
+        raise HistoryStoreError("Feedback requires persistent storage")
+    url, key = configured
+    value = {"submission_id": submission_id, "feedback": feedback,
+             "updated_at": datetime.now(timezone.utc).isoformat(),
+             "updated_by": f"{identity['provider']}:{identity['user_id']}"}
+    headers = {**_headers(key), "Content-Type": "application/json", "Prefer": "resolution=merge-duplicates,return=representation"}
+    request = Request(f"{url}/rest/v1/submission_instructor_feedback?on_conflict=submission_id",
+                      data=json.dumps(value).encode("utf-8"), headers=headers, method="POST")
+    try:
+        with urlopen(request, timeout=8) as response:
+            rows = json.loads(response.read().decode("utf-8"))
+    except HTTPError as exc:
+        exc.close()
+        raise HistoryStoreError("Feedback storage unavailable") from None
+    except (TimeoutError, URLError, OSError, ValueError, UnicodeDecodeError) as exc:
+        raise HistoryStoreError("Feedback storage unavailable") from exc
+    if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
+        raise HistoryStoreError("Invalid feedback storage response")
+    return {"feedback": rows[0].get("feedback"), "updated_at": rows[0].get("updated_at")}
+
+
+def get_round_export(identity: dict[str, str], round_id: str, course_id: str, *, is_admin: bool = False) -> dict[str, Any] | None:
+    try:
+        round_id = str(UUID(round_id))
+    except (ValueError, TypeError, AttributeError) as exc:
+        raise HistoryStoreError("Invalid round ID") from exc
+    configured = _configuration()
+    if configured is None:
+        raise HistoryStoreError("Export requires persistent storage")
+    url, key = configured
+    course = _course_id(course_id)
+    if not _authorized_round(url, key, identity, round_id, course, is_admin):
+        return None
+    filters = {"course_id": f"eq.{course}", "round_id": f"eq.{round_id}"}
+    attempts = _get_all_rows(url, key, "challenge_attempts", {
+        **filters, "select": "workspace_id,student_name,auth_provider,provider_user_id,started_at,updated_at,status,hints_used,submission_count,reflection_saved,repo_url,target_file,chat_messages_used:payload->>chat_messages_used,public_test_runs:payload->public_test_runs,public_test_history_complete:payload->public_test_history_complete,attempt_chat_history:payload->chat_log,attempt_hint_history:payload->hint_log,last_public_test_result:payload->last_public_test_result",
+        "order": "workspace_id.asc",
+    })
+    submissions = _get_all_rows(url, key, "submissions", {
+        **filters, "select": "submission_id,workspace_id,student_name,auth_provider,provider_user_id,submitted_at,attempt_number,hints_used,total_score,llm_score,passed_tests,total_tests,submission_outcome,comprehension_answer,comprehension_grade,comprehension_graded_at,deadline:payload->submission->>deadline,is_late:payload->submission->is_late,student_diff:payload->submission->>student_diff,confidence:payload->submission->self_assessment->>confidence,known_limitations:payload->submission->self_assessment->>known_limitations,self_assessment:payload->submission->self_assessment,submission_chat_history:payload->submission->chat_history,submission_hint_history:payload->submission->hint_history,understanding_rating:payload->submission->post_submit_reflection->>understanding_rating,independent_fix_rating:payload->submission->post_submit_reflection->>independent_fix_rating,core_bug_explanation:payload->submission->post_submit_reflection->>core_bug_explanation,reflection_submitted_at:payload->submission->>reflection_submitted_at,test_score:payload->scoring->>test_score,hint_penalty:payload->scoring->>hint_penalty,scope_penalty:payload->scoring->>scope_penalty,public_passed:payload->tests->>public_passed,public_total:payload->tests->>public_total,secret_passed:payload->tests->>secret_passed,secret_total:payload->tests->>secret_total",
+        "order": "submission_id.asc",
+    })
+    feedback = []
+    for start in range(0, len(submissions), 100):
+        ids = [_submission_id(str(row.get("submission_id") or "")) for row in submissions[start:start + 100]]
+        feedback.extend(_get_all_rows(url, key, "submission_instructor_feedback", {
+            "select": "submission_id,feedback,updated_at", "submission_id": f"in.({','.join(ids)})", "order": "submission_id.asc",
+        }))
+    return {"attempts": attempts, "submissions": submissions, "feedback": feedback}
+
+
 def get_student_history(
     identity: dict[str, str], limit: int = 50, course_id: str | None = None
 ) -> dict[str, list[dict[str, Any]]] | None:
@@ -79,7 +191,7 @@ def get_student_history(
     })
     submissions = _get_rows(url, key, "submissions", {
         **owner_filter,
-        "select": "submission_id,submitted_at,workspace_id,repo_url,target_file,attempt_number,total_score,passed_tests,total_tests,submission_outcome",
+        "select": "submission_id,submitted_at,workspace_id,repo_url,target_file,attempt_number,total_score,passed_tests,total_tests,submission_outcome,comprehension_grade,deadline:payload->submission->>deadline,is_late:payload->submission->is_late",
         "order": "submitted_at.desc,submission_id.desc",
     })
     return {"attempts": attempts, "submissions": submissions}
@@ -101,6 +213,7 @@ def get_instructor_dashboard(
         "select": "round_id,repo_url,target_file,status,created_at,opened_at,closed_at,timer_minutes,chat_messages_per_student,visibility,published_by",
         "course_id": f"eq.{_course_id(course_id)}",
         "published_by": f"eq.{provider}:{user_id}",
+        "visibility": "eq.private",
         "order": "created_at.desc,round_id.desc",
         "limit": str(limit),
     })
@@ -128,7 +241,7 @@ def get_instructor_dashboard(
         "limit": str(limit * 100),
     })
     submissions = _get_rows(url, key, "submissions", {
-        "select": "round_id,auth_provider,provider_user_id,submitted_at,total_score,passed_tests,total_tests,submission_outcome",
+        "select": "round_id,auth_provider,provider_user_id,submitted_at,total_score,passed_tests,total_tests,submission_outcome,comprehension_grade,deadline:payload->submission->>deadline,is_late:payload->submission->is_late",
         "course_id": f"eq.{_course_id(course_id)}",
         "round_id": round_filter,
         "order": "submitted_at.desc,submission_id.desc",
@@ -158,9 +271,13 @@ def get_instructor_dashboard(
             "submission_count": int(attempt.get("submission_count", 0)),
             "reflection_saved": bool(attempt.get("reflection_saved", False)),
             "latest_score": latest_submission[0].get("total_score") if latest_submission else None,
+            "comprehension_grade": latest_submission[0].get("comprehension_grade") if latest_submission else None,
             "passed_tests": latest_submission[0].get("passed_tests") if latest_submission else None,
             "total_tests": latest_submission[0].get("total_tests") if latest_submission else None,
             "submission_outcome": latest_submission[0].get("submission_outcome") if latest_submission else None,
+            "submitted_at": latest_submission[0].get("submitted_at") if latest_submission else None,
+            "deadline": latest_submission[0].get("deadline") if latest_submission else None,
+            "is_late": latest_submission[0].get("is_late") if latest_submission else None,
         }
         if summary is None or str(candidate["last_activity"] or "") > str(summary["last_activity"] or ""):
             rows[owner_key] = candidate
@@ -212,7 +329,7 @@ def get_instructor_round_attempts(
         return None
 
     attempts = _get_rows(url, key, "challenge_attempts", {
-        "select": "workspace_id,student_name,status,started_at,updated_at,hints_used,chat_log:payload->chat_log,public_test_runs:payload->public_test_runs,public_test_history_complete:payload->public_test_history_complete",
+        "select": "workspace_id,student_name,status,started_at,updated_at,hints_used,public_test_runs:payload->public_test_runs,public_test_history_complete:payload->public_test_history_complete,chat_log:payload->chat_log",
         "course_id": f"eq.{course}", "round_id": f"eq.{round_id}",
         "order": "started_at.desc,workspace_id.desc", "offset": str(offset), "limit": str(limit + 1),
     })
@@ -226,8 +343,8 @@ def get_instructor_round_attempts(
             raise HistoryStoreError("Invalid stored attempt ID") from exc
     submissions = []
     if workspace_ids:
-        submissions = _get_rows(url, key, "submissions", {
-            "select": "workspace_id,submitted_at,total_score,passed_tests,total_tests,submission_outcome,public_passed:payload->tests->>public_passed,public_total:payload->tests->>public_total,secret_passed:payload->tests->>secret_passed,secret_total:payload->tests->>secret_total,student_diff:payload->submission->>student_diff,self_assessment:payload->submission->self_assessment",
+        submissions = _get_all_rows(url, key, "submissions", {
+            "select": "submission_id,workspace_id,submitted_at,total_score,passed_tests,total_tests,submission_outcome,comprehension_grade,comprehension_answer,deadline:payload->submission->>deadline,is_late:payload->submission->is_late,public_passed:payload->tests->>public_passed,public_total:payload->tests->>public_total,secret_passed:payload->tests->>secret_passed,secret_total:payload->tests->>secret_total,student_diff:payload->submission->>student_diff,self_assessment:payload->submission->self_assessment",
             "course_id": f"eq.{course}", "round_id": f"eq.{round_id}",
             "workspace_id": f"in.({','.join(workspace_ids)})",
             "order": "submitted_at.desc,submission_id.desc",
@@ -237,7 +354,7 @@ def get_instructor_round_attempts(
         assessment = submission.get("self_assessment")
         assessment = assessment if isinstance(assessment, dict) else {}
         summary = {name: submission.get(name) for name in (
-            "submitted_at", "total_score", "passed_tests", "total_tests", "submission_outcome",
+            "submission_id", "submitted_at", "deadline", "is_late", "total_score", "passed_tests", "total_tests", "submission_outcome", "comprehension_grade", "comprehension_answer",
         )}
         for name in ("public_passed", "public_total", "secret_passed", "secret_total"):
             value = submission.get(name)

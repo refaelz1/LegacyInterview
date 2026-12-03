@@ -42,9 +42,33 @@ class SupabaseGenerationPromptTests(unittest.TestCase):
         self.assertEqual(loaded, {
             "test_generation": {"revision": 2, "instructions": "Use varied valid literals."},
         })
-        query = parse_qs(urlsplit(send.call_args.args[0].full_url).query)
+        prompt_request = next(
+            call.args[0]
+            for call in send.call_args_list
+            if "challenge_generation_prompt_rules" in call.args[0].full_url
+        )
+        query = parse_qs(urlsplit(prompt_request.full_url).query)
         self.assertEqual(query["active"], ["eq.true"])
         self.assertIn("instructions", query["select"][0])
+
+    def test_load_merges_thresholded_recent_failures_into_active_rules(self):
+        active_rows = [
+            {"prompt_key": "test_generation", "revision": 2, "instructions": "Use valid literal inputs."},
+        ]
+        recent_failures = [
+            {"failure_code": "unsupported_test_arguments"},
+            {"failure_code": "unsupported_test_arguments"},
+            {"failure_code": "unsupported_test_arguments"},
+        ]
+        responses = [
+            FakeResponse(json.dumps(active_rows).encode()),
+            FakeResponse(json.dumps(recent_failures).encode()),
+        ]
+        with patch.object(prompts, "urlopen", side_effect=responses):
+            loaded = prompts.load_generation_prompt_supplements()
+
+        self.assertEqual(loaded["test_generation"]["revision"], 3)
+        self.assertIn("primitive positional", loaded["test_generation"]["instructions"])
 
     def test_load_falls_back_when_supabase_is_not_configured(self):
         with patch.dict(os.environ, {
@@ -74,6 +98,26 @@ class SupabaseGenerationPromptTests(unittest.TestCase):
         self.assertEqual(payload[0]["failure_code"], "insufficient_diversity")
         self.assertNotIn("student_code", payload[0])
         self.assertIn("challenge_generation_failures", request.full_url)
+
+    def test_failure_derived_supplements_activate_only_at_threshold(self):
+        below = prompts.build_failure_derived_supplements([
+            {"failure_code": "unsupported_test_arguments"},
+            {"failure_code": "unsupported_test_arguments"},
+        ])
+        self.assertEqual(below, {})
+
+        learned = prompts.build_failure_derived_supplements([
+            {"failure_code": "unsupported_test_arguments"},
+            {"failure_code": "unsupported_test_arguments"},
+            {"failure_code": "unsupported_test_arguments"},
+            {"failure_code": "bug_crashes_tests"},
+            {"failure_code": "bug_crashes_tests"},
+            {"failure_code": "bug_crashes_tests"},
+        ])
+        self.assertIn("test_generation", learned)
+        self.assertIn("bug_injection", learned)
+        self.assertIn("primitive positional", learned["test_generation"]["instructions"])
+        self.assertIn("unsafe indexing", learned["bug_injection"]["instructions"].lower())
 
     def test_event_telemetry_keeps_numeric_token_usage_and_filters_secrets(self):
         event_payload = {

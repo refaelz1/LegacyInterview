@@ -10,6 +10,5 @@ if [ ! -d "venv" ]; then
     pip install -r requirements.txt
 fi
 
-# Launch the interface
-echo "🌐 Launching Gradio interface..."
-python main.py
+# Launch the authenticated API and built frontend
+exec uvicorn backend.app:app --host 0.0.0.0 --port "${PORT:-7860}"

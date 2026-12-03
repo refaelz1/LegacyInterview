@@ -21,7 +21,7 @@ import tempfile
 import threading
 from pathlib import Path
 
-from llm_config import get_llm
+from llm_config import get_llm, redact_student_text
 from langchain_core.messages import SystemMessage, HumanMessage
 
 # Cumulative penalty after N hints used (index = number of hints)
@@ -765,7 +765,7 @@ def llm_score_submission(
         per_test_section = "\n\n## Per-Test Breakdown\n```\n" + "\n".join(rows) + "\n```"
 
     patch_section = (
-        "## Complete Student Patch\n```diff\n" + submission_diff[:8000] + "\n```\n\n"
+        "## Complete Student Patch\n```diff\n" + redact_student_text(submission_diff)[:8000] + "\n```\n\n"
         if submission_diff else ""
     )
     scope_section = (
@@ -780,14 +780,14 @@ def llm_score_submission(
         f"- Before student's fix: {test_before_passed}/{test_before_total} tests passed\n"
         f"- After student's fix:  {test_after_passed}/{test_after_total} tests passed"
         f"{per_test_section}\n\n"
-        f"## Test Output (after fix)\n```\n{test_output[:2000]}\n```"
+        f"## Test Output (after fix)\n```\n{redact_student_text(test_output)[:2000]}\n```"
     )
 
     try:
         llm = get_llm(temperature=0, request_timeout=60)
         response = llm.invoke([
             SystemMessage(content=_LLM_SYSTEM_PROMPT),
-            HumanMessage(content=human_text),
+            HumanMessage(content=redact_student_text(human_text)),
         ])
         raw = response.content.strip()
         # Strip markdown code fences if the model wraps the JSON

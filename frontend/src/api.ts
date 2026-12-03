@@ -15,6 +15,7 @@ export type SessionInfo = {
   has_model_key?: boolean;
   workspace_id?: string | null;
   hints_used?: number;
+  hints_per_student?: number;
   chat_messages_used?: number;
   chat_messages_per_student?: number;
   submission_count?: number;
@@ -46,6 +47,7 @@ export type ChallengeData = {
   files: string[];
   challenge_summary: string;
   hints_used?: number;
+  hints_per_student?: number;
   submission_count?: number;
   timer_remaining?: number | null;
   chat_history?: Array<{ role: "user" | "assistant"; content: string; gave_hint?: boolean }>;
@@ -63,8 +65,9 @@ export type ChallengeData = {
     artifact_hash: string;
     tests_hash: string;
     timer_minutes: number;
-    chat_messages_per_student: number;
-    visibility: "private" | "public";
+    hints_per_student?: number;
+    chat_messages_per_student?: number;
+    visibility: "private";
     status: "prepared" | "open" | "closed";
   } | null;
 };
@@ -83,8 +86,9 @@ export type HintResult = {
   response: string;
   gave_hint: boolean;
   hints_used: number;
-  chat_messages_used: number;
-  chat_messages_per_student: number;
+  hints_per_student?: number;
+  chat_messages_used?: number;
+  chat_messages_per_student?: number;
   penalty: number;
   confirmation_pending: boolean;
   storage_warning?: string;
@@ -93,6 +97,9 @@ export type HintResult = {
 
 export type SubmissionResult = {
   submission_id: string;
+  submitted_at?: string | null;
+  deadline?: string | null;
+  is_late?: boolean | null;
   score: number;
   test_score: number;
   llm_score: number | null;
@@ -153,11 +160,14 @@ export type ApiJob<T> = {
 export type HistorySubmission = {
   submission_id: string;
   submitted_at: string;
+  deadline?: string | null;
+  is_late?: boolean | null;
   attempt_number: number;
   total_score: number | null;
   passed_tests: number | null;
   total_tests: number | null;
   submission_outcome: string | null;
+  comprehension_grade?: number | null;
 };
 
 export type HistoryAttempt = {
@@ -189,45 +199,45 @@ export type InstructorRound = {
   opened_at: string | null;
   closed_at: string | null;
   timer_minutes: number;
-  chat_messages_per_student: number;
-  visibility?: "private" | "public";
+  hints_per_student?: number;
+  chat_messages_per_student?: number;
+  visibility?: "private";
   can_manage?: boolean;
   participants: Array<{
     student_name: string | null;
     status: string;
+    submitted_at?: string | null;
+    deadline?: string | null;
+    is_late?: boolean | null;
     last_activity: string | null;
     hints_used: number;
     submission_count: number;
     reflection_saved: boolean;
     latest_score: number | null;
+    comprehension_grade?: number | null;
     passed_tests: number | null;
     total_tests: number | null;
     submission_outcome: string | null;
   }>;
 };
 
-export type PublicChallengeRound = {
-  round_id: string;
-  repo_url: string | null;
-  target_file: string | null;
-  status: "open";
-  opened_at: string | null;
-  timer_minutes: number;
-  chat_messages_per_student: number;
-  published_by: string | null;
-  participant_count: number;
-  submission_count: number;
-  average_score: number | null;
-};
-
 export type ChallengeRoundSettings = {
   time_limit_enabled: boolean;
   timer_minutes: number;
-  chat_messages_per_student: number;
-  visibility: "private" | "public";
+  hints_per_student: number;
+  visibility: "private";
+};
+
+export type ComprehensionResult = {
+  status: "pending" | "completed" | "legacy" | "not_applicable";
+  question?: string;
+  answer?: string | null;
+  grade?: number | null;
 };
 
 export type InstructorDashboard = { rounds: InstructorRound[] };
+
+export type InstructorFeedback = { feedback: string | null; updated_at: string | null };
 
 export type InstructorAttempt = {
   workspace_id: string;
@@ -241,8 +251,13 @@ export type InstructorAttempt = {
   public_test_history_complete: boolean;
   chat_log: Array<{ question: string; response: string; gave_hint: boolean; hint_summary: string }> | null;
   submissions: Array<{
+    submission_id: string;
     submitted_at: string | null;
+    deadline?: string | null;
+    is_late?: boolean | null;
     total_score: number | null;
+    comprehension_grade?: number | null;
+    comprehension_answer?: string | null;
     passed_tests: number | null;
     total_tests: number | null;
     public_passed: number | null;
@@ -330,23 +345,25 @@ export const api = {
   logout: () => request<void>("/api/logout", { method: "POST" }),
   startChallenge: (setup: ChallengeSetup) =>
     request<{ job_id: string; status: string }>("/api/challenges", { method: "POST", body: JSON.stringify(setup) }),
-  publishChallengeRound: (settings: ChallengeRoundSettings) =>
-    request<{ round_id: string; artifact_hash: string; tests_hash: string; timer_minutes: number; chat_messages_per_student: number; visibility: "private" | "public"; status: "prepared" }>("/api/challenge-rounds", {
+  publishChallengeRound: (settings: ChallengeRoundSettings & { comprehension_question: string; comprehension_model_answer: string }) =>
+    request<{ round_id: string; artifact_hash: string; tests_hash: string; timer_minutes: number; hints_per_student?: number; visibility: "private"; status: "prepared" }>("/api/challenge-rounds", {
       method: "POST",
       body: JSON.stringify(settings),
     }),
   updateRoundSettings: (roundId: string, settings: ChallengeRoundSettings) =>
-    request<{ round_id: string; timer_minutes: number; chat_messages_per_student: number; visibility: "private" | "public"; status: "prepared" }>(`/api/challenge-rounds/${encodeURIComponent(roundId)}/settings`, {
+    request<{ round_id: string; timer_minutes: number; hints_per_student?: number; visibility: "private"; status: "prepared" }>(`/api/challenge-rounds/${encodeURIComponent(roundId)}/settings`, {
       method: "PATCH",
       body: JSON.stringify(settings),
     }),
   pollJob: <T>(jobId: string) => request<ApiJob<T>>(`/api/jobs/${encodeURIComponent(jobId)}`),
-  publicChallengeRounds: () => request<{ rounds: PublicChallengeRound[] }>("/api/challenge-rounds/public"),
   challenge: () => request<ChallengeData>("/api/challenge"),
   history: (limit = 50) => request<StudentHistory>(`/api/me/history?limit=${limit}`),
   resume: (workspaceId: string) => request<ChallengeData>(`/api/challenges/${encodeURIComponent(workspaceId)}/resume`, { method: "POST" }),
   instructorDashboard: () => request<InstructorDashboard>("/api/instructor/dashboard"),
   instructorRoundAttempts: (roundId: string, offset = 0) => request<InstructorAttemptsPage>(`/api/instructor/rounds/${encodeURIComponent(roundId)}/attempts?offset=${offset}`),
+  feedback: (submissionId: string) => request<InstructorFeedback>(`/api/submissions/${encodeURIComponent(submissionId)}/feedback`),
+  instructorFeedback: (submissionId: string) => request<InstructorFeedback>(`/api/instructor/submissions/${encodeURIComponent(submissionId)}/feedback`),
+  saveInstructorFeedback: (submissionId: string, feedback: string) => request<InstructorFeedback>(`/api/instructor/submissions/${encodeURIComponent(submissionId)}/feedback`, { method: "PUT", body: JSON.stringify({ feedback }) }),
   courseAccess: () => request<CourseAccessStatus>("/api/course/access"),
   requestInstructorAccess: (reason: string) =>
     request<{ request_id: string; status: string }>("/api/course/access-requests", {
@@ -383,6 +400,10 @@ export const api = {
     request<{ job_id: string; kind: string; status: string }>("/api/challenge/submit", { method: "POST", body: JSON.stringify({ file_path: filePath, code, self_assessment: selfAssessment }) }),
   requestScoreReview: (submissionId: string) =>
     request<ScoreReviewRequest>(`/api/submissions/${encodeURIComponent(submissionId)}/score-review`, { method: "POST" }),
+  comprehension: (submissionId: string) =>
+    request<ComprehensionResult>(`/api/submissions/${encodeURIComponent(submissionId)}/comprehension`),
+  gradeComprehension: (submissionId: string, answer: string) =>
+    request<ComprehensionResult>(`/api/submissions/${encodeURIComponent(submissionId)}/comprehension`, { method: "POST", body: JSON.stringify({ answer }) }),
   saveReflection: (submissionId: string, reflection: ReflectionAnswers) =>
     request<{ status: string }>(`/api/submissions/${encodeURIComponent(submissionId)}/reflection`, { method: "POST", body: JSON.stringify(reflection) }),
 };

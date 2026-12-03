@@ -380,6 +380,12 @@ def create_challenge(
     }
     result = graph.invoke(initial_state)
 
+    try:
+        from supabase_generation_prompts import record_generation_event
+        record_generation_event(generation_id or "", "generation_benchmark", "node_timings", payload=result.get("node_timings") or {})
+    except Exception:
+        pass
+
     workspace_path = result["clone_path"]
     workspace_root = Path(workspace_path).resolve()
     target_file_rel = ""

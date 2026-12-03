@@ -36,6 +36,8 @@ _PROGRESS_STEPS = {
 
 def _tracked_node(node_name: str, node: Callable, progress_callback: Callable | None) -> RunnableLambda:
     def run(state):
+        import time
+        started = time.monotonic()
         start_progress, start_message = _PROGRESS_STEPS[node_name]
         if progress_callback:
             progress_callback(start_progress, start_message)
@@ -57,7 +59,10 @@ def _tracked_node(node_name: str, node: Callable, progress_callback: Callable | 
         heartbeat_thread = Thread(target=heartbeat, name=f"challenge-progress-{node_name}", daemon=True)
         heartbeat_thread.start()
         try:
-            return node(state)
+            result = node(state)
+            timings = result.setdefault("node_timings", {})
+            timings[node_name] = round(time.monotonic() - started, 3)
+            return result
         finally:
             stop_heartbeat.set()
             heartbeat_thread.join(timeout=0.1)

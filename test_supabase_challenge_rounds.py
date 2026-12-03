@@ -43,10 +43,14 @@ class SupabaseChallengeRoundTests(unittest.TestCase):
             "timer_minutes": 30,
             "quota_units_per_student": 35,
             "chat_messages_per_student": 4,
+            "hints_per_student": 0,
             "visibility": "private",
         }
         with patch.object(rounds, "urlopen", side_effect=[FakeResponse(), FakeResponse()]) as open_url:
-            rounds.save_challenge_round(manifest, b"zip-bundle", "huggingface:teacher-1")
+            rounds.save_challenge_round(
+                manifest, b"zip-bundle", "huggingface:teacher-1",
+                comprehension_question="Why?", comprehension_model_answer="Private answer",
+            )
 
         self.assertEqual(open_url.call_count, 2)
         upload_request = open_url.call_args_list[0].args[0]
@@ -63,7 +67,12 @@ class SupabaseChallengeRoundTests(unittest.TestCase):
         self.assertEqual(row["course_id"], "local")
         self.assertEqual(row["quota_units_per_student"], 35)
         self.assertEqual(row["chat_messages_per_student"], 4)
+        self.assertEqual(row["hints_per_student"], 0)
         self.assertEqual(row["visibility"], "private")
+        self.assertEqual(row["comprehension_question"], "Why?")
+        self.assertEqual(row["comprehension_model_answer"], "Private answer")
+        self.assertNotIn("Private answer", json.dumps(manifest))
+        self.assertNotIn(b"Private answer", upload_request.data)
         self.assertNotIn("secret_tests", row)
 
     def test_publish_rejects_invalid_internal_budget_before_network_access(self):
@@ -79,6 +88,15 @@ class SupabaseChallengeRoundTests(unittest.TestCase):
             with self.assertRaises(rounds.ChallengeRoundStoreError):
                 rounds.save_challenge_round(manifest, b"zip-bundle")
         send.assert_not_called()
+
+    def test_legacy_public_round_is_not_loaded_or_downloaded(self):
+        round_id = str(uuid4())
+        with patch.object(rounds, "urlopen", return_value=FakeResponse(json.dumps([
+            {"round_id": round_id, "visibility": "public"},
+        ]).encode())) as send:
+            self.assertIsNone(rounds.load_challenge_round(round_id))
+        self.assertEqual(send.call_count, 1)
+        self.assertEqual(parse_qs(urlsplit(send.call_args.args[0].full_url).query)["visibility"], ["eq.private"])
 
     def test_round_transitions_and_admission_use_server_only_rpcs(self):
         round_id = str(uuid4())
@@ -110,6 +128,7 @@ class SupabaseChallengeRoundTests(unittest.TestCase):
             "round_id": round_id,
             "timer_minutes": 0,
             "chat_messages_per_student": 7,
+            "hints_per_student": 2,
             "status": "prepared",
         }
         with patch.object(rounds, "urlopen", return_value=FakeResponse(json.dumps([row]).encode())) as send:
@@ -120,6 +139,7 @@ class SupabaseChallengeRoundTests(unittest.TestCase):
                 time_limit_enabled=False,
                 timer_minutes=30,
                 chat_messages_per_student=7,
+                hints_per_student=2,
             )
 
         request = send.call_args.args[0]
@@ -130,10 +150,11 @@ class SupabaseChallengeRoundTests(unittest.TestCase):
         self.assertEqual(query["status"], ["eq.prepared"])
         self.assertEqual(payload["timer_minutes"], 0)
         self.assertEqual(payload["quota_units_per_student"], 9)
+        self.assertEqual(payload["hints_per_student"], 2)
         self.assertNotIn("quota_units_per_student", updated)
         self.assertEqual(updated["chat_messages_per_student"], 7)
 
-    def test_public_publish_row_is_saved_open(self):
+    def test_public_publish_is_rejected_before_upload(self):
         round_id = str(uuid4())
         manifest = {
             "round_id": round_id,
@@ -146,49 +167,44 @@ class SupabaseChallengeRoundTests(unittest.TestCase):
             "chat_messages_per_student": 4,
             "visibility": "public",
         }
-        with patch.object(rounds, "urlopen", side_effect=[FakeResponse(), FakeResponse()]) as open_url:
-            rounds.save_challenge_round(manifest, b"zip-bundle", "huggingface:creator")
-        row = json.loads(open_url.call_args_list[1].args[0].data)
-        self.assertEqual(row["visibility"], "public")
-        self.assertEqual(row["status"], "open")
+        with patch.object(rounds, "urlopen") as open_url:
+            with self.assertRaises(rounds.ChallengeRoundStoreError):
+                rounds.save_challenge_round(manifest, b"zip-bundle", "huggingface:creator")
+        open_url.assert_not_called()
 
-    def test_public_catalog_returns_latest_scores_per_participant(self):
+    def test_hint_only_settings_preserve_shared_quota(self):
+        with patch.object(rounds, "urlopen", return_value=FakeResponse(b'[{"hints_per_student":0}]')) as send:
+            rounds.update_challenge_round_settings(
+                str(uuid4()), "local", "google:teacher", time_limit_enabled=False,
+                timer_minutes=0, hints_per_student=0,
+            )
+        payload = json.loads(send.call_args.args[0].data)
+        self.assertEqual(payload["hints_per_student"], 0)
+        self.assertNotIn("quota_units_per_student", payload)
+        self.assertNotIn("chat_messages_per_student", payload)
+
+    def test_invalid_hint_limits_are_rejected_before_network(self):
+        for value in (-1, 6, True, 1.5, "1"):
+            with self.subTest(value=value), patch.object(rounds, "urlopen") as send:
+                with self.assertRaises(rounds.ChallengeRoundStoreError):
+                    rounds.update_challenge_round_settings(
+                        str(uuid4()), "local", "google:teacher", time_limit_enabled=False,
+                        timer_minutes=0, hints_per_student=value,
+                    )
+                send.assert_not_called()
+
+    def test_hint_claim_and_state_are_identity_scoped_rpcs(self):
         round_id = str(uuid4())
-        responses = [
-            FakeResponse(json.dumps([{
-                "round_id": round_id,
-                "repo_url": "https://github.com/acme/demo",
-                "target_file": "src/main.py",
-                "status": "open",
-                "created_at": "2026-11-22T10:00:00Z",
-                "opened_at": "2026-11-22T10:05:00Z",
-                "timer_minutes": 30,
-                "chat_messages_per_student": 5,
-                "published_by": "huggingface:creator",
-            }]).encode()),
-            FakeResponse(json.dumps([
-                {"submission_id": "submission-1", "round_id": round_id, "auth_provider": "huggingface", "provider_user_id": "student-1", "total_score": 80, "submitted_at": "2026-11-22T10:10:00Z"},
-                {"submission_id": "submission-2", "round_id": round_id, "auth_provider": "google", "provider_user_id": "student-2", "total_score": 90, "submitted_at": "2026-11-22T10:11:00Z"},
-            ]).encode()),
-        ]
-        with patch.object(rounds, "urlopen", side_effect=responses):
-            catalog = rounds.get_public_challenge_rounds("local")
-
-        self.assertEqual(catalog[0]["participant_count"], 2)
-        self.assertEqual(catalog[0]["submission_count"], 2)
-        self.assertEqual(catalog[0]["average_score"], 85.0)
-
-    def test_public_submission_claim_rejects_duplicate_in_rpc(self):
-        round_id = str(uuid4())
-        identity = {"provider": "huggingface", "user_id": "student-1"}
-        with patch.object(rounds, "urlopen", return_value=FakeResponse(json.dumps({
-            "claimed": False,
-            "reason": "already_submitted",
-        }).encode())):
-            claim = rounds.claim_public_challenge_submission(round_id, identity, "submission-1")
-
-        self.assertFalse(claim["claimed"])
-        self.assertEqual(claim["reason"], "already_submitted")
+        identity = {"provider": "google", "user_id": "student"}
+        with patch.object(rounds, "urlopen", return_value=FakeResponse(b'{"found":true}')) as send:
+            rounds.get_round_hint_state(round_id, identity)
+            rounds.claim_round_hint(round_id, identity)
+        self.assertIn("/rpc/get_round_hint_state", send.call_args_list[0].args[0].full_url)
+        request = send.call_args_list[1].args[0]
+        self.assertIn("/rpc/claim_round_hint", request.full_url)
+        self.assertEqual(json.loads(request.data), {
+            "p_round_id": round_id, "p_auth_provider": "google", "p_provider_user_id": "student",
+        })
 
     def test_round_transition_preserves_non_publisher_denial(self):
         round_id = str(uuid4())
@@ -222,6 +238,7 @@ class SupabaseChallengeRoundTests(unittest.TestCase):
             "tests_hash": "b" * 64,
             "timer_minutes": 15,
             "chat_messages_per_student": 6,
+            "hints_per_student": 3,
             "storage_path": f"rounds/{round_id}.zip",
         }]
         with patch.object(rounds, "urlopen", side_effect=[
@@ -235,6 +252,7 @@ class SupabaseChallengeRoundTests(unittest.TestCase):
         self.assertEqual(manifest["round_id"], round_id)
         self.assertEqual(manifest["github_url"], row[0]["repo_url"])
         self.assertEqual(manifest["chat_messages_per_student"], 6)
+        self.assertEqual(manifest["hints_per_student"], 3)
         self.assertEqual(open_url.call_count, 2)
 
     def test_missing_database_row_returns_none(self):

@@ -2837,7 +2837,11 @@ def _pick_simple_functions(
             continue
         if node.end_lineno - node.lineno < 5:  # At least 5 lines
             continue
-        if not (node.args.posonlyargs or node.args.args or node.args.vararg or node.args.kwonlyargs or node.args.kwarg):
+        if node.args.vararg or node.args.kwarg:
+            continue
+        if len(node.args.posonlyargs) + len(node.args.args) + len(node.args.kwonlyargs) > 4:
+            continue
+        if not (node.args.posonlyargs or node.args.args or node.args.kwonlyargs):
             continue
         
         # SKIP GENERATOR FUNCTIONS - they can't be tested properly
@@ -2849,6 +2853,10 @@ def _pick_simple_functions(
         if has_yield:
             continue
         
+        if any(isinstance(child, (ast.Call, ast.Lambda)) for child in ast.walk(node)):
+            # Calls and lambdas inside a candidate often require custom objects or I/O.
+            continue
+
         # Extract function code
         source_lines = source.splitlines()
         func_code = "\n".join(source_lines[node.lineno-1:node.end_lineno])
@@ -3163,6 +3171,9 @@ def saboteur_init(state: ArchitectState) -> ArchitectState:
             if bug_first_mode:
                 public_tests = data.get("public_tests") or []
                 secret_tests = data.get("secret_tests") or []
+                if len(public_tests) < 5 or len(secret_tests) < 5:
+                    public_tests = detecting_tests[:5]
+                    secret_tests = detecting_tests[5:10]
                 if len(public_tests) < 5 or len(secret_tests) < 5:
                     if debug_mode:
                         print(f"[saboteur_init] Bug-first split incomplete: public={len(public_tests)}, secret={len(secret_tests)}")

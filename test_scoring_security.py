@@ -22,6 +22,15 @@ from orchestrator.scoring import (
 import llm_config
 
 
+def _deploy_bug_first_fixture(state):
+    for bug in state["all_bug_data"]:
+        tests = state["bug_specific_tests"][bug["function_name"]]
+        bug["public_tests"] = tests[:5]
+        bug["secret_tests"] = tests[5:]
+    with patch.dict(os.environ, {"CHALLENGE_PIPELINE": "bug_first"}):
+        deploy_challenge(state)
+
+
 def test_concurrent_session_llm_contexts_keep_distinct_keys_and_hide_environment():
     def fake_openai_factory(*args, api_key=None, **_kwargs):
         if len(args) >= 5:
@@ -176,6 +185,41 @@ def test_test_runner_timeout_terminates_process_tree():
     assert "timed out" in result["output"]
 
 
+def test_test_runner_real_infinite_loop_times_out_and_exits():
+    with tempfile.TemporaryDirectory() as root:
+        runner = Path(root, "challenge_run.py")
+        started = Path(root, "started.pid")
+        runner.write_text(
+            "import os\nimport time\nfrom pathlib import Path\n"
+            "Path(__file__).with_name('started.pid').write_text(str(os.getpid()), encoding='utf-8')\n"
+            "while True:\n    time.sleep(0.05)\n",
+            encoding="utf-8",
+        )
+        real_popen = subprocess.Popen
+        processes = []
+
+        def capture_process(*args, **kwargs):
+            process = real_popen(*args, **kwargs)
+            processes.append(process)
+            return process
+
+        try:
+            with patch("orchestrator.scoring.subprocess.Popen", side_effect=capture_process):
+                result = _run_test_file(root, runner.name)
+
+            process = processes[0]
+            assert started.read_text(encoding="utf-8") == str(process.pid)
+            assert process.poll() is not None
+            assert result["passed"] == result["total"] == result["score"] == 0
+            assert result["all_passed"] is False
+            assert result["output"] == "Error: Tests timed out (possible infinite loop)."
+        finally:
+            for process in processes:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait(timeout=5)
+
+
 def test_test_runner_output_is_capped():
     output = bytearray()
     truncated = [False]
@@ -194,22 +238,24 @@ def test_generated_runner_ignores_forged_test_output_from_student_module():
             "def add(left, right):\n    return left + right\n",
             encoding="utf-8",
         )
+        correct = target.read_text(encoding="utf-8")
         state = {
             "clone_path": str(workspace),
             "target_file": str(target),
-            "sabotaged_code": target.read_text(encoding="utf-8"),
+            "sabotaged_code": correct.replace("left + right", "left - right"),
             "sabotaged_files": {},
             "all_bug_data": [{"function_name": "add", "bug_description": "Adds values."}],
             "bug_specific_tests": {
                 "add": [
-                    {"args": "(1, 2)", "expected": 3},
-                    {"args": "(4, 5)", "expected": 9},
+                    {"args": f"({index}, {index + 1})", "expected": 2 * index + 1, "detects_bug": True}
+                    for index in range(10)
                 ]
             },
             "detailed_explanation": "",
         }
         try:
-            deploy_challenge(state)
+            _deploy_bug_first_fixture(state)
+            target.write_text(correct, encoding="utf-8")
             result = _run_test_file(
                 str(workspace),
                 str(private_workspace_dir(workspace) / "challenge_run_public.py"),
@@ -224,10 +270,10 @@ def test_generated_runner_ignores_forged_test_output_from_student_module():
                 if path.is_file():
                     path.chmod(stat.S_IRUSR | stat.S_IWUSR | stat.S_IRGRP | stat.S_IROTH)
 
-        assert result["passed"] == 2
-        assert result["total"] == 2
+        assert result["passed"] == 5
+        assert result["total"] == 5
         assert result["all_passed"] is True
-        assert [test["num"] for test in result["per_test"]] == [1, 2]
+        assert [test["num"] for test in result["per_test"]] == [1, 2, 3, 4, 5]
 
 
 def test_generated_public_runner_has_a_baseline_pass_that_a_bad_fix_can_break():
@@ -245,34 +291,36 @@ def test_generated_public_runner_has_a_baseline_pass_that_a_bad_fix_can_break():
             "all_bug_data": [{"function_name": "result", "bug_description": "Positive values are not incremented."}],
             "bug_specific_tests": {
                 "result": [
-                    {"args": "(2,)", "expected": "3", "expected_is_repr": True, "detects_bug": True},
-                    {"args": "(-2,)", "expected": "0", "expected_is_repr": True, "detects_bug": False},
-                    {"args": "(-3,)", "expected": "0", "expected_is_repr": True, "detects_bug": False},
+                    {"args": f"({value},)", "expected": repr(value + 1 if value > 0 else 0),
+                     "expected_is_repr": True, "detects_bug": value > 0}
+                    for value in (1, 2, 3, -2, -3, 4, 5, 6, -4, -5)
                 ],
             },
             "detailed_explanation": "",
         }
-        deploy_challenge(state)
+        _deploy_bug_first_fixture(state)
         runner = str(private_workspace_dir(workspace) / "challenge_run_public.py")
 
         baseline = _run_test_file(str(workspace), runner)
         secret_runner = str(private_workspace_dir(workspace) / "challenge_run_secret.py")
         baseline_secret = _run_test_file(str(workspace), secret_runner)
-        assert baseline["passed"] == 1, baseline
-        assert baseline["total"] == 2
-        assert [test["status"] for test in baseline["per_test"]] == ["FAIL", "PASS"]
-        assert baseline_secret["passed"] == 1, baseline_secret
-        assert baseline_secret["total"] == 1
+        assert baseline["passed"] == 2, baseline
+        assert baseline["total"] == 5
+        assert [test["status"] for test in baseline["per_test"]] == ["FAIL", "FAIL", "FAIL", "PASS", "PASS"]
+        assert baseline_secret["passed"] == 2, baseline_secret
+        assert baseline_secret["total"] == 5
+        assert [test["status"] for test in baseline_secret["per_test"]] == ["FAIL", "FAIL", "FAIL", "PASS", "PASS"]
 
         target.write_text("def result(value):\n    return value + 1\n", encoding="utf-8")
         partial_fix = _run_test_file(str(workspace), runner)
         partial_fix_secret = _run_test_file(str(workspace), secret_runner)
 
-    assert partial_fix["passed"] == 1
-    assert partial_fix["total"] == 2
-    assert [test["status"] for test in partial_fix["per_test"]] == ["PASS", "FAIL"]
-    assert partial_fix_secret["passed"] == 0
-    assert partial_fix_secret["total"] == 1
+    assert partial_fix["passed"] == 3
+    assert partial_fix["total"] == 5
+    assert [test["status"] for test in partial_fix["per_test"]] == ["PASS", "PASS", "PASS", "FAIL", "FAIL"]
+    assert partial_fix_secret["passed"] == 3
+    assert partial_fix_secret["total"] == 5
+    assert [test["status"] for test in partial_fix_secret["per_test"]] == ["PASS", "PASS", "PASS", "FAIL", "FAIL"]
 
 
 def test_runtime_profile_tests_ignore_volatile_values_keep_format_check_and_bound_diffs():
@@ -289,33 +337,34 @@ def test_runtime_profile_tests_ignore_volatile_values_keep_format_check_and_boun
             "python": {"argv": "source-server-command"},
         }
         expected_cases = [
-            (False, json.dumps(profile, sort_keys=True)),
-            (True, json.dumps(profile, sort_keys=True, indent=2)),
+            (indent, index, json.dumps(profile, sort_keys=True, indent=2 if indent else None))
+            for index, indent in enumerate((True, True, True, False, False, True, True, True, False, False))
         ]
         tests = [
-            {"args": repr((indent,)), "expected": repr(expected), "expected_is_repr": True}
-            for indent, expected in expected_cases
+            {"args": repr((indent, index)), "expected": repr(expected), "expected_is_repr": True,
+             "detects_bug": indent}
+            for indent, index, expected in expected_cases
         ]
 
         def execute(indent_expression):
-            target.write_text(
+            correct = (
                 "import json, os, sys, time, uuid\n"
-                "def get_profile_json(indent=False):\n"
+                "def get_profile_json(indent=False, case=None):\n"
                 "    profile = {'_eco_version': '1.1.0', 'cwd': os.getcwd(), "
                 "'guid': uuid.uuid4().hex, 'time_utc': str(time.time()), "
                 "'username': os.getenv('USER', ''), 'python': {'argv': sys.argv[0]}}\n"
-                f"    return json.dumps(profile, sort_keys=True, indent={indent_expression})\n",
-                encoding="utf-8",
+                f"    return json.dumps(profile, sort_keys=True, indent={indent_expression})\n"
             )
-            deploy_challenge({
+            _deploy_bug_first_fixture({
                 "clone_path": str(workspace),
                 "target_file": str(target),
-                "sabotaged_code": target.read_text(encoding="utf-8"),
+                "sabotaged_code": correct.replace(indent_expression, "3 if indent else None"),
                 "sabotaged_files": {},
                 "all_bug_data": [{"function_name": "get_profile_json", "bug_description": "Profile formatting."}],
                 "bug_specific_tests": {"get_profile_json": tests},
                 "detailed_explanation": "",
             })
+            target.write_text(correct, encoding="utf-8")
             return _run_test_file(
                 str(workspace), str(private_workspace_dir(workspace) / "challenge_run_public.py")
             )
@@ -323,15 +372,15 @@ def test_runtime_profile_tests_ignore_volatile_values_keep_format_check_and_boun
         correct = execute("2 if indent else None")
         wrong_indent = execute("3 if indent else None")
 
-    assert correct["passed"] == 2, correct["output"]
+    assert correct["passed"] == 5, correct["output"]
     assert correct["all_passed"] is True
-    assert wrong_indent["passed"] == 1, wrong_indent["output"]
+    assert wrong_indent["passed"] == 2, wrong_indent["output"]
     assert wrong_indent["all_passed"] is False
     detail_lines = [line for line in wrong_indent["output"].splitlines() if "expected =" in line or "got      =" in line]
-    assert len(detail_lines) == 2, wrong_indent["output"]
+    assert len(detail_lines) == 6, wrong_indent["output"]
     assert all(len(line) < 190 for line in detail_lines)
-    assert "JSON profile indent=2; data matches" in detail_lines[0]
-    assert "JSON profile indent=3; data matches" in detail_lines[1]
+    assert all("JSON profile indent=2; data matches" in line for line in detail_lines[::2])
+    assert all("JSON profile indent=3; data matches" in line for line in detail_lines[1::2])
 
 
 def test_legacy_profile_runner_migrates_value_comparison_and_prints_short_diff():
@@ -410,11 +459,12 @@ def test_generated_runners_execute_same_size_same_mtime_edit_not_existing_byteco
             "sabotaged_files": {},
             "all_bug_data": [{"function_name": "answer", "bug_description": "Add one."}],
             "bug_specific_tests": {
-                "answer": [{"args": f"({value},)", "expected": value + 1} for value in range(6)]
+                "answer": [{"args": f"({value},)", "expected": value + 1, "detects_bug": True}
+                           for value in range(10)]
             },
         }
         try:
-            deploy_challenge(state)
+            _deploy_bug_first_fixture(state)
             original_stat = target.stat()
             cache = Path(py_compile.compile(
                 str(target), doraise=True, invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP
@@ -422,7 +472,7 @@ def test_generated_runners_execute_same_size_same_mtime_edit_not_existing_byteco
             assert cache.is_file()
             cached_bytes = cache.read_bytes()
             private = private_workspace_dir(workspace)
-            runners = {"challenge_run_public.py": 5, "challenge_run_secret.py": 1}
+            runners = {"challenge_run_public.py": 5, "challenge_run_secret.py": 5}
             for name, total in runners.items():
                 baseline = _run_test_file(str(workspace), str(private / name))
                 assert baseline["total"] == total, baseline
@@ -453,20 +503,23 @@ def test_generated_runner_compares_runtime_object_reprs_without_addresses():
         workspace = Path(root) / str(__import__("uuid").uuid4())
         workspace.mkdir()
         target = workspace / "sample.py"
-        target.write_text("def marker():\n    return object()\n", encoding="utf-8")
+        correct = "def marker(case=None):\n    return object()\n"
+        target.write_text(correct, encoding="utf-8")
         state = {
             "clone_path": str(workspace),
             "target_file": str(target),
             "original_code": target.read_text(encoding="utf-8"),
-            "sabotaged_code": target.read_text(encoding="utf-8"),
+            "sabotaged_code": "def marker(case=None):\n    return None\n",
             "sabotaged_files": {},
             "all_bug_data": [{"function_name": "marker", "bug_description": "Return a marker."}],
             "bug_specific_tests": {
-                "marker": [{"args": "()", "expected": repr(object()), "expected_is_repr": True}]
+                "marker": [{"args": repr((index,)), "expected": repr(object()),
+                            "expected_is_repr": True, "detects_bug": True} for index in range(10)]
             },
         }
         try:
-            deploy_challenge(state)
+            _deploy_bug_first_fixture(state)
+            target.write_text(correct, encoding="utf-8")
             result = _run_test_file(
                 str(workspace),
                 str(private_workspace_dir(workspace) / "challenge_run_public.py"),
@@ -476,7 +529,7 @@ def test_generated_runner_compares_runtime_object_reprs_without_addresses():
                 if path.is_file():
                     path.chmod(stat.S_IRUSR | stat.S_IWUSR | stat.S_IRGRP | stat.S_IROTH)
 
-        assert result["passed"] == 1, result
+        assert result["passed"] == result["total"] == 5, result
         assert result["all_passed"] is True
 
 
@@ -538,7 +591,7 @@ def test_generated_runner_matches_relative_import_sentinel_repr():
             "    _KWARG_MARK = make_sentinel('_KWARG_MARK')\n"
             "except ImportError:\n"
             "    _KWARG_MARK = object()\n"
-            "def make_key():\n"
+            "def make_key(case=None):\n"
             "    return {'marker': _KWARG_MARK}\n"
         )
         target.write_text(source, encoding="utf-8")
@@ -549,15 +602,17 @@ def test_generated_runner_matches_relative_import_sentinel_repr():
             "clone_path": str(workspace),
             "target_file": str(target),
             "original_code": source,
-            "sabotaged_code": source,
+            "sabotaged_code": source.replace("return {'marker': _KWARG_MARK}", "return None"),
             "sabotaged_files": {},
             "all_bug_data": [{"function_name": "make_key", "bug_description": "Stable sentinel case."}],
             "bug_specific_tests": {
-                "make_key": [{"args": "()", "expected": expected_repr, "expected_is_repr": True}]
+                "make_key": [{"args": repr((index,)), "expected": expected_repr,
+                              "expected_is_repr": True, "detects_bug": True} for index in range(10)]
             },
         }
         try:
-            deploy_challenge(state)
+            _deploy_bug_first_fixture(state)
+            target.write_text(source, encoding="utf-8")
             result = _run_test_file(
                 str(workspace),
                 str(private_workspace_dir(workspace) / "challenge_run_public.py"),
@@ -567,7 +622,7 @@ def test_generated_runner_matches_relative_import_sentinel_repr():
                 if path.is_file():
                     path.chmod(stat.S_IRUSR | stat.S_IWUSR | stat.S_IRGRP | stat.S_IROTH)
 
-        assert result["passed"] == 1
+        assert result["passed"] == result["total"] == 5
         assert result["all_passed"] is True
 
 
@@ -580,22 +635,24 @@ def test_secret_runner_and_cases_live_outside_student_workspace():
             "def add(left, right):\n    return left + right\n",
             encoding="utf-8",
         )
+        correct = target.read_text(encoding="utf-8")
         state = {
             "clone_path": str(workspace),
             "target_file": str(target),
-            "sabotaged_code": target.read_text(encoding="utf-8"),
+            "sabotaged_code": correct.replace("left + right", "left - right"),
             "sabotaged_files": {},
             "all_bug_data": [{"function_name": "add", "bug_description": "Adds values."}],
             "bug_specific_tests": {
                 "add": [
-                    {"args": f"({index}, {index + 1})", "expected": 2 * index + 1}
-                    for index in range(6)
+                    {"args": f"({index}, {index + 1})", "expected": 2 * index + 1, "detects_bug": True}
+                    for index in range(10)
                 ]
             },
             "detailed_explanation": "",
         }
         try:
-            deploy_challenge(state)
+            _deploy_bug_first_fixture(state)
+            target.write_text(correct, encoding="utf-8")
             private_dir = private_workspace_dir(workspace)
             assert not (workspace / "challenge_run_secret.py").exists()
             assert not (workspace / ".metadata" / "challenge_run_secret.py").exists()
@@ -606,8 +663,8 @@ def test_secret_runner_and_cases_live_outside_student_workspace():
             private_result = private_dir / "test_results" / "secret_test_result.json"
             assert private_result.is_file()
             assert not (workspace / "test_results" / "secret_test_result.json").exists()
-            assert result["passed"] == 1
-            assert result["total"] == 1
+            assert result["passed"] == 5
+            assert result["total"] == 5
             assert result["all_passed"] is True
         finally:
             for path in workspace.rglob("*"):

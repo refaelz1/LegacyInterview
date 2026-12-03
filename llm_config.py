@@ -4,6 +4,7 @@ Supports both OpenAI and Groq with easy switching via environment variables
 """
 
 import os
+import re
 from contextlib import contextmanager
 from contextvars import ContextVar
 from threading import RLock
@@ -17,6 +18,65 @@ _API_KEY_LOCK = RLock()
 _LLM_CREDENTIALS: ContextVar[tuple[str, Optional[str]] | None] = ContextVar(
     "llm_credentials", default=None
 )
+
+
+_EMAIL = re.compile(r"(?<![\w.+-])[\w.+-]+@[\w-]+(?:\.[\w-]+)+", re.UNICODE)
+_PHONE = re.compile(
+    r"(?<![\w\d])(?:"
+    r"(?:\+972|00972)[ -]?(?:\(0\)[ -]?)?[1-9](?:[ -]?\d){7,8}"
+    r"|0(?:5[0-9]|[2-4]|[8-9])(?:[ -]?\d){7}"
+    r"|\+1[ -]?(?:\(\d{3}\)|\d{3})[ -]?\d{3}[ -]?\d{4}"
+    r"|\(\d{3}\)[ -]?\d{3}[ -]?\d{4}"
+    r"|\d{3}[- .]\d{3}[- .]\d{4}"
+    r")(?!\d)"
+)
+_ID_LABEL = re.compile(
+    r"(?i:(?:\b(?:israeli\s+)?(?:identity|id)\s*(?:number|no\.?|#)?\b|"
+    r"תעודת\s+זהות|מספר\s+זהות|ת\s*[.\"׳״]?\s*ז\.?))"
+    r"[ \t]*[:=#-]?[ \t]*[\"']?(\d{5,9})(?!\d)"
+)
+_NINE_DIGITS = re.compile(r"(?<![\w\d])\d{9}(?![\w\d])")
+_NAME = re.compile(
+    r"(?i:(?:\b(?:my name is|i am|i'm|student(?:'s)? name|full name|name)\b|"
+    r"שמי[ \t]+(?:הוא|היא)|קוראים[ \t]+לי|שמי|השם שלי|שם התלמיד|שם מלא|אני))"
+    r"[ \t]*[:=]?[ \t]*[\"']?"
+    r"((?:(?:[A-Z][a-z]+(?:[-'][A-Z]?[a-z]+)?)|[א-ת]{2,})"
+    r"(?:[ \t]+(?:(?:[A-Z][a-z]+(?:[-'][A-Z]?[a-z]+)?)|[א-ת]{2,})){0,1})"
+)
+
+
+def _valid_israeli_id(value: str) -> bool:
+    total = 0
+    for index, character in enumerate(value):
+        product = int(character) * (1 if index % 2 == 0 else 2)
+        total += product if product < 10 else product - 9
+    return total % 10 == 0
+
+
+def redact_student_text(text: str) -> str:
+    """Best-effort removal of common personal identifiers from outbound text."""
+    text = _EMAIL.sub("[REDACTED EMAIL]", text)
+    text = _PHONE.sub("[REDACTED PHONE]", text)
+    text = _ID_LABEL.sub(lambda match: match.group(0)[:match.start(1) - match.start()] + "[REDACTED ID]", text)
+    text = _NINE_DIGITS.sub(
+        lambda match: "[REDACTED ID]" if _valid_israeli_id(match.group()) else match.group(), text
+    )
+    return _NAME.sub(
+        lambda match: match.group(0)[:match.start(1) - match.start()] + "[REDACTED NAME]", text
+    )
+
+
+def redact_student_content(content):
+    """Redact strings within structured message content without mutating it."""
+    if isinstance(content, str):
+        return redact_student_text(content)
+    if isinstance(content, list):
+        return [redact_student_content(item) for item in content]
+    if isinstance(content, dict):
+        return {key: redact_student_content(value) for key, value in content.items()}
+    if content is None or isinstance(content, (bool, int, float)):
+        return content
+    raise TypeError("Unsupported message content")
 
 
 class LLMQuotaExceededError(RuntimeError):

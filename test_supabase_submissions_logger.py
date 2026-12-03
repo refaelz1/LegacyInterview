@@ -28,6 +28,9 @@ class SupabaseSubmissionLoggerTests(unittest.TestCase):
             },
             "submission": {
                 "attempt_number": 1,
+                "submitted_at": "2026-11-04T10:00:00+00:00",
+                "deadline": "2026-11-04T09:59:00+00:00",
+                "is_late": True,
                 "hints_used": 2,
                 "student_code": "print(1)",
                 "student_diff": "- return [1]\n+ return [1, 2]",

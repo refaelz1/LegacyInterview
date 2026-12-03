@@ -162,7 +162,7 @@ def test_candidate_with_too_few_runnable_tests_is_skipped_before_injection():
     results = {case["args"]: (True, "3") for case in test_cases[:5]}
     results[test_cases[-1]["args"]] = (False, "ERROR:TypeError: missing argument")
 
-    with patch("architect.saboteur._generate_tests_for_function", return_value={"test_cases": test_cases}), patch(
+    with patch.dict("os.environ", {"CHALLENGE_PIPELINE": "legacy"}, clear=False), patch("architect.saboteur._generate_tests_for_function", return_value={"test_cases": test_cases}), patch(
         "architect.saboteur._execute_tests_on_source", return_value=results
     ), patch("architect.saboteur._inject_bug_into_function") as inject_bug:
         result = _sabotage_one_helper(
@@ -397,7 +397,7 @@ def test_saboteur_selects_two_baseline_passing_guards_without_losing_detection_c
         "_debug_func_source": source,
         "_debug_sabot_func": sabotaged,
     }
-    with patch("architect.saboteur.get_llm", return_value=object()), patch(
+    with patch.dict("os.environ", {"CHALLENGE_PIPELINE": "legacy"}, clear=False), patch("architect.saboteur.get_llm", return_value=object()), patch(
         "architect.saboteur._pick_simple_functions", return_value=["target"]
     ), patch("architect.saboteur._sabotage_one_helper", return_value=(sabotaged, bug_data)), patch(
         "architect.saboteur.random.randint", return_value=2
@@ -500,6 +500,8 @@ def test_saboteur_does_not_mix_functions_from_different_candidate_files(tmp_path
         cases = [{"args": f"({value},)"} for value in (1, 2, 3, 4, 5, 6, -1, -2)]
         return buggy_source, {
             "test_cases": cases,
+            "public_tests": [{**test, "detects_bug": True} for test in cases[:5]],
+            "secret_tests": [{**test, "detects_bug": True} for test in cases[5:]],
             "bug_description": f"Increment {func_name} results.",
             "_debug_func_name": func_name,
             "_debug_func_source": function_source,
@@ -509,15 +511,16 @@ def test_saboteur_does_not_mix_functions_from_different_candidate_files(tmp_path
     state = {
         "candidate_files": paths,
         "target_file": paths[0],
-        "num_bugs": 2,
+        "num_bugs": 1,
         "nesting_level": 1,
         "refactoring_enabled": False,
         "debug_mode": False,
     }
-    with patch("architect.saboteur.get_llm", return_value=object()), patch(
+    with patch.dict("os.environ", {"CHALLENGE_PIPELINE": "legacy"}), patch("architect.saboteur.get_llm", return_value=object()), patch(
         "architect.saboteur._pick_simple_functions", side_effect=[["first"], ["second", "third"]]
     ), patch("architect.saboteur.random.shuffle"), patch(
-        "architect.saboteur._sabotage_one_helper", side_effect=fake_sabotage
+        "architect.saboteur._try_exec", side_effect=lambda code, *_args, **_kwargs: (True, "bug" if ("return value + 1" in str(code) or "return helper(value) + 2" in str(code) or "return helper(value)+2" in str(code)) else "original")
+    ), patch("architect.saboteur._sabotage_one_helper", side_effect=fake_sabotage
     ):
         result = saboteur_init(state)
 
@@ -832,7 +835,7 @@ def test_saboteur_preserves_repr_mode_in_deployed_test_cases(tmp_path):
         "_debug_func_source": original,
     }
 
-    with patch("architect.saboteur.get_llm", return_value=object()), patch(
+    with patch.dict("os.environ", {"CHALLENGE_PIPELINE": "legacy"}, clear=False), patch("architect.saboteur.get_llm", return_value=object()), patch(
         "architect.saboteur._pick_simple_functions", return_value=["target"]
     ), patch("architect.saboteur._sabotage_one_helper", return_value=(sabotaged, injected_data)), patch(
         "architect.saboteur._try_exec",

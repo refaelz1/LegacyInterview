@@ -17,6 +17,38 @@ FAILURES_TABLE = "challenge_generation_failures"
 RUNS_TABLE = "challenge_generation_runs"
 EVENTS_TABLE = "challenge_generation_events"
 PROMPT_KEYS = {"function_selection", "test_generation", "bug_injection"}
+FAILURE_THRESHOLD = 3
+FAILURE_SUPPLEMENTS = {
+    "unsupported_test_arguments": ("test_generation", "Use only primitive positional args: int, float, str, list, dict, bool, and None. Never use lambdas, call expressions, custom objects, or keyword arguments."),
+    "insufficient_diversity": ("test_generation", "Include at least four distinct input-shape families and ensure every argument tuple is unique. Include happy-path, boundary, mixed-length, and unusual-but-valid inputs."),
+    "invalid_json": ("test_generation", "Return only valid JSON matching the exact schema. Do not add markdown or explanatory text."),
+    "bug_crashes_tests": ("bug_injection", "Never use unsafe indexing, missing dict keys, zero division, recursion loops, or state that can raise exceptions."),
+    "insufficient_detection": ("bug_injection", "Choose a broad behavioral logic defect that changes at least half of the supplied test outputs without crashing."),
+}
+
+
+def build_failure_derived_supplements(failures: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    counts: dict[str, int] = {}
+    for failure in failures:
+        code = str(failure.get("failure_code") or "").strip()
+        if code:
+            counts[code] = counts.get(code, 0) + 1
+    by_prompt: dict[str, list[str]] = {key: [] for key in PROMPT_KEYS}
+    for code, count in counts.items():
+        if count < FAILURE_THRESHOLD:
+            continue
+        rule = FAILURE_SUPPLEMENTS.get(code)
+        if rule:
+            prompt_key, instruction = rule
+            by_prompt[prompt_key].append(instruction)
+    supplements: dict[str, dict[str, Any]] = {}
+    for prompt_key, instructions in by_prompt.items():
+        if instructions:
+            supplements[prompt_key] = {
+                "revision": 1,
+                "instructions": "Repeated generation failures learned from history:\n- " + "\n- ".join(dict.fromkeys(instructions))[:6000],
+            }
+    return supplements
 
 
 def _configuration() -> tuple[str, str] | None:
@@ -80,6 +112,25 @@ def load_generation_prompt_supplements() -> dict[str, dict[str, Any]]:
         current = supplements.get(prompt_key)
         if current is None or revision > current["revision"]:
             supplements[prompt_key] = {"revision": revision, "instructions": instructions[:6000]}
+
+    try:
+        failure_query = urlencode({"select": "failure_code", "order": "created_at.desc", "limit": "200"})
+        failure_request = Request(
+            f"{url}/rest/v1/{FAILURES_TABLE}?{failure_query}",
+            headers=_headers(key, prefer="return=representation"),
+            method="GET",
+        )
+        with urlopen(failure_request, timeout=5) as response:
+            recent_failures = json.loads(response.read().decode("utf-8"))
+        if isinstance(recent_failures, list):
+            learned = build_failure_derived_supplements(recent_failures)
+            for prompt_key, supplement in learned.items():
+                active = supplements.get(prompt_key)
+                supplement["revision"] = int(active["revision"] if active else 0) + 1
+                supplements[prompt_key] = supplement
+    except (HTTPError, TimeoutError, URLError, OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+        logger.warning("Failure-derived prompt supplements unavailable: %s", type(exc).__name__)
+
     return supplements
 
 

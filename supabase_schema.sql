@@ -29,6 +29,9 @@ alter table public.submissions
 alter table public.submissions
     add column if not exists workspace_id text;
 alter table public.submissions add column if not exists course_id text not null default 'local';
+alter table public.submissions add column if not exists comprehension_answer text;
+alter table public.submissions add column if not exists comprehension_grade integer check (comprehension_grade between 0 and 2);
+alter table public.submissions add column if not exists comprehension_graded_at timestamptz;
 
 update public.submissions
 set review_report = concat_ws(
@@ -65,6 +68,16 @@ create index if not exists submissions_course_round_idx
 alter table public.submissions enable row level security;
 revoke all on table public.submissions from anon, authenticated;
 grant select, insert, update on table public.submissions to service_role;
+
+create table if not exists public.submission_instructor_feedback (
+    submission_id text primary key references public.submissions(submission_id) on delete cascade,
+    feedback text not null,
+    updated_at timestamptz not null default now(),
+    updated_by text not null
+);
+alter table public.submission_instructor_feedback enable row level security;
+revoke all on table public.submission_instructor_feedback from anon, authenticated;
+grant select, insert, update on table public.submission_instructor_feedback to service_role;
 
 create table if not exists public.challenge_attempts (
     workspace_id text primary key,
@@ -111,7 +124,8 @@ create table if not exists public.challenge_rounds (
     tests_hash text not null,
     timer_minutes integer not null default 0 check (timer_minutes between 0 and 120),
     chat_messages_per_student integer not null default 5 check (chat_messages_per_student between 0 and 100),
-    visibility text not null default 'private' check (visibility in ('private', 'public')),
+    hints_per_student integer not null default 5 check (hints_per_student between 0 and 5),
+    visibility text not null default 'private' check (visibility = 'private'),
     quota_units_per_student integer not null default 7 check (quota_units_per_student between 0 and 102),
     status text not null default 'prepared' check (status in ('prepared', 'open', 'closed')),
     published_by text,
@@ -128,7 +142,9 @@ alter table public.challenge_rounds alter column quota_units_per_student set def
 alter table public.challenge_rounds
     add column if not exists chat_messages_per_student integer not null default 5 check (chat_messages_per_student between 0 and 100);
 alter table public.challenge_rounds
-    add column if not exists visibility text not null default 'private' check (visibility in ('private', 'public'));
+    add column if not exists hints_per_student integer not null default 5 check (hints_per_student between 0 and 5);
+alter table public.challenge_rounds
+    add column if not exists visibility text not null default 'private' check (visibility = 'private');
 alter table public.challenge_rounds drop constraint if exists challenge_rounds_quota_units_per_student_check;
 alter table public.challenge_rounds drop constraint if exists challenge_rounds_quota_units_per_student_cap_check;
 alter table public.challenge_rounds
@@ -142,6 +158,15 @@ alter table public.challenge_rounds add column if not exists closed_by text;
 alter table public.challenge_rounds add column if not exists opened_at timestamptz;
 alter table public.challenge_rounds add column if not exists closed_at timestamptz;
 alter table public.challenge_rounds add column if not exists course_id text not null default 'local';
+alter table public.challenge_rounds add column if not exists comprehension_question text;
+alter table public.challenge_rounds add column if not exists comprehension_model_answer text;
+alter table public.challenge_rounds drop constraint if exists challenge_rounds_visibility_check;
+alter table public.challenge_rounds drop constraint if exists challenge_rounds_shared_only_check;
+update public.challenge_rounds
+set visibility = 'private', status = 'closed', closed_at = coalesce(closed_at, now())
+where visibility = 'public';
+alter table public.challenge_rounds
+    add constraint challenge_rounds_shared_only_check check (visibility = 'private');
 create index if not exists challenge_rounds_course_idx
     on public.challenge_rounds (course_id, created_at desc);
 
@@ -155,12 +180,15 @@ create table if not exists public.round_student_quotas (
     provider_user_id text not null,
     units_limit integer not null check (units_limit between 0 and 102),
     units_used integer not null default 0 check (units_used >= 0),
+    hints_used integer not null default 0 check (hints_used between 0 and 5),
     updated_at timestamptz not null default now(),
     primary key (round_id, auth_provider, provider_user_id),
     check (units_used <= units_limit)
 );
 create index if not exists round_student_quotas_student_idx
     on public.round_student_quotas (auth_provider, provider_user_id, updated_at desc);
+alter table public.round_student_quotas
+    add column if not exists hints_used integer not null default 0 check (hints_used between 0 and 5);
 alter table public.round_student_quotas drop constraint if exists round_student_quotas_units_limit_check;
 alter table public.round_student_quotas drop constraint if exists round_student_quotas_units_limit_cap_check;
 alter table public.round_student_quotas
@@ -177,6 +205,51 @@ where a.round_id is not null
     and nullif(trim(a.auth_provider), '') is not null
     and nullif(trim(a.provider_user_id), '') is not null
 on conflict (round_id, auth_provider, provider_user_id) do nothing;
+
+update public.round_student_quotas q
+set hints_used = greatest(q.hints_used, least(5, coalesce(a.hints_used, 0)))
+from (
+    select round_id, auth_provider, provider_user_id, max(hints_used) as hints_used
+    from public.challenge_attempts
+    where round_id is not null and auth_provider is not null and provider_user_id is not null
+    group by round_id, auth_provider, provider_user_id
+) a
+where q.round_id = a.round_id and q.auth_provider = a.auth_provider and q.provider_user_id = a.provider_user_id;
+
+create or replace function public.get_round_hint_state(p_round_id uuid, p_auth_provider text, p_provider_user_id text)
+returns jsonb language sql security definer set search_path = public, pg_temp as $$
+    select coalesce((
+        select jsonb_build_object('found', true, 'hints_used', q.hints_used, 'hints_per_student', r.hints_per_student)
+        from public.round_student_quotas q join public.challenge_rounds r on r.round_id = q.round_id
+        where q.round_id = p_round_id and q.auth_provider = p_auth_provider and q.provider_user_id = p_provider_user_id
+    ), jsonb_build_object('found', false));
+$$;
+revoke all on function public.get_round_hint_state(uuid, text, text) from public, anon, authenticated;
+grant execute on function public.get_round_hint_state(uuid, text, text) to service_role;
+
+create or replace function public.claim_round_hint(p_round_id uuid, p_auth_provider text, p_provider_user_id text)
+returns jsonb language plpgsql security definer set search_path = public, pg_temp as $$
+declare
+    v_used integer;
+    v_limit integer;
+begin
+    select q.hints_used, r.hints_per_student into v_used, v_limit
+    from public.round_student_quotas q join public.challenge_rounds r on r.round_id = q.round_id
+    where q.round_id = p_round_id and q.auth_provider = p_auth_provider and q.provider_user_id = p_provider_user_id
+    for update of q;
+    if not found then
+        return jsonb_build_object('claimed', false, 'reason', 'not_admitted');
+    end if;
+    if v_used >= v_limit then
+        return jsonb_build_object('claimed', false, 'reason', 'hints_exhausted', 'hints_used', v_used, 'hints_per_student', v_limit);
+    end if;
+    update public.round_student_quotas set hints_used = hints_used + 1, updated_at = now()
+    where round_id = p_round_id and auth_provider = p_auth_provider and provider_user_id = p_provider_user_id;
+    return jsonb_build_object('claimed', true, 'hints_used', v_used + 1, 'hints_per_student', v_limit);
+end;
+$$;
+revoke all on function public.claim_round_hint(uuid, text, text) from public, anon, authenticated;
+grant execute on function public.claim_round_hint(uuid, text, text) to service_role;
 
 create table if not exists public.round_quota_operations (
     operation_id uuid primary key,
@@ -217,59 +290,7 @@ alter table public.submission_score_reviews add column if not exists error_code 
 revoke all on table public.submission_score_reviews from anon, authenticated;
 grant select, insert, update on table public.submission_score_reviews to service_role;
 
-create table if not exists public.public_challenge_submissions (
-    round_id uuid not null references public.challenge_rounds(round_id) on delete cascade,
-    auth_provider text not null,
-    provider_user_id text not null,
-    submission_id text not null,
-    claimed_at timestamptz not null default now(),
-    primary key (round_id, auth_provider, provider_user_id)
-);
-alter table public.public_challenge_submissions enable row level security;
-revoke all on table public.public_challenge_submissions from public, anon, authenticated;
-grant select, insert, update, delete on table public.public_challenge_submissions to service_role;
-
-create or replace function public.claim_public_challenge_submission(
-    p_round_id uuid,
-    p_auth_provider text,
-    p_provider_user_id text,
-    p_submission_id text
-) returns jsonb
-language plpgsql
-security definer
-set search_path = public, pg_temp
-as $$
-declare
-    v_visibility text;
-    v_status text;
-begin
-    select visibility, status into v_visibility, v_status
-    from public.challenge_rounds
-    where round_id = p_round_id;
-    if not found then
-        return jsonb_build_object('claimed', false, 'reason', 'round_unavailable');
-    end if;
-    if v_status <> 'open' then
-        return jsonb_build_object('claimed', false, 'reason', 'round_unavailable');
-    end if;
-    if v_visibility <> 'public' then
-        return jsonb_build_object('claimed', true, 'public_challenge', false);
-    end if;
-    if exists (
-        select 1 from public.public_challenge_submissions
-        where round_id = p_round_id
-          and auth_provider = p_auth_provider
-          and provider_user_id = p_provider_user_id
-    ) then
-        return jsonb_build_object('claimed', false, 'reason', 'already_submitted');
-    end if;
-    insert into public.public_challenge_submissions(round_id, auth_provider, provider_user_id, submission_id)
-    values (p_round_id, p_auth_provider, p_provider_user_id, p_submission_id);
-    return jsonb_build_object('claimed', true, 'public_challenge', true);
-end;
-$$;
-revoke all on function public.claim_public_challenge_submission(uuid, text, text, text) from public, anon, authenticated;
-grant execute on function public.claim_public_challenge_submission(uuid, text, text, text) to service_role;
+drop function if exists public.claim_public_challenge_submission(uuid, text, text, text);
 
 create or replace function public.reserve_round_llm_quota(
     p_operation_id uuid,
@@ -480,7 +501,7 @@ declare
 begin
     select status, published_by into v_status, v_published_by
     from public.challenge_rounds
-    where round_id = p_round_id and course_id = p_course_id
+    where round_id = p_round_id and course_id = p_course_id and visibility = 'private'
     for update;
     if not found then
         return jsonb_build_object('updated', false, 'reason', 'round_not_found');
@@ -527,15 +548,16 @@ as $$
 declare
     v_status text;
     v_units_limit integer;
+    v_hints_limit integer;
     v_inserted integer;
 begin
     if nullif(trim(p_auth_provider), '') is null or nullif(trim(p_provider_user_id), '') is null then
         return jsonb_build_object('admitted', false, 'reason', 'invalid_identity');
     end if;
 
-    select status, quota_units_per_student into v_status, v_units_limit
+    select status, quota_units_per_student, hints_per_student into v_status, v_units_limit, v_hints_limit
     from public.challenge_rounds
-    where round_id = p_round_id and course_id = p_course_id
+    where round_id = p_round_id and course_id = p_course_id and visibility = 'private'
     for update;
     if not found then
         return jsonb_build_object('admitted', false, 'reason', 'round_not_found');
@@ -552,7 +574,7 @@ begin
         return jsonb_build_object('admitted', false, 'reason', 'already_joined');
     end if;
 
-    return jsonb_build_object('admitted', true, 'status', v_status);
+    return jsonb_build_object('admitted', true, 'status', v_status, 'hints_per_student', v_hints_limit);
 end;
 $$;
 revoke all on function public.admit_challenge_round(uuid, text, text, text) from public, anon, authenticated;
@@ -797,7 +819,7 @@ values
      'Return valid JSON only. Use distinct literal tuple arguments and include different input shapes, boundary cases, and cases that execute successfully on the original function.', true),
     ('bug_injection', 1,
      'Preserve the function name and signature. Keep the buggy function executable for every supplied test case, and make the intended logic defect observable without causing exceptions.', true)
-on conflict (prompt_key, revision) do nothing;
+on conflict do nothing;
 
 create table if not exists public.challenge_generation_failures (
     failure_id uuid primary key default gen_random_uuid(),
