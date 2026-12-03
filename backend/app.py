@@ -3142,7 +3142,7 @@ def save_submission_reflection(
 if _FRONTEND_DIST.is_dir():
     @app.get("/", include_in_schema=False)
     def index() -> Response:
-        return FileResponse(_FRONTEND_DIST / "index.html")
+        return FileResponse(_FRONTEND_DIST / "index.html", headers={"Cache-Control": "no-store"})
 
     @app.get("/{path:path}", include_in_schema=False)
     def spa_fallback(path: str) -> Response:
@@ -3154,8 +3154,10 @@ if _FRONTEND_DIST.is_dir():
         except ValueError:
             raise HTTPException(status_code=404, detail="Not found")
         if static_path.is_file():
+            if static_path == (_FRONTEND_DIST / "index.html").resolve():
+                return FileResponse(static_path, headers={"Cache-Control": "no-store"})
             return FileResponse(static_path)
-        return FileResponse(_FRONTEND_DIST / "index.html")
+        return FileResponse(_FRONTEND_DIST / "index.html", headers={"Cache-Control": "no-store"})
 else:
     @app.get("/", include_in_schema=False)
     def index_placeholder() -> dict[str, str]:

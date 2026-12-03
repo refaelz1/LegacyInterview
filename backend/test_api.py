@@ -22,6 +22,19 @@ COMPREHENSION = {"comprehension_question": "Why does it fail?", "comprehension_m
 
 
 class BackendApiTests(unittest.TestCase):
+    def test_frontend_document_is_not_cached(self):
+        if not hasattr(api, "spa_fallback"):
+            self.skipTest("Frontend build is not present")
+        with tempfile.TemporaryDirectory() as root:
+            Path(root, "index.html").write_text("<html>new version</html>", encoding="utf-8")
+            with patch.object(api, "_FRONTEND_DIST", Path(root)):
+                for path in ("/", "/index.html", "/some-page"):
+                    with self.subTest(path=path):
+                        response = self.client.get(path)
+                        self.assertEqual(response.status_code, 200)
+                        self.assertEqual(response.headers["cache-control"], "no-store")
+                        self.assertIn("new version", response.text)
+
     def test_round_export_raw_histories_and_submission_snapshots(self):
         self.add_session()
         round_id = str(uuid4())

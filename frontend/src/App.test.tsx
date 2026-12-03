@@ -28,7 +28,6 @@ const mocks = vi.hoisted(() => ({
   closeRound: vi.fn(),
   updateRoundSettings: vi.fn(),
   publicTests: vi.fn(),
-  publicChallengeRounds: vi.fn(),
   readFile: vi.fn(),
   saveFile: vi.fn(),
   reset: vi.fn(),
@@ -104,7 +103,6 @@ beforeEach(() => {
   mocks.closeRound.mockResolvedValue({ round_id: "round-open", status: "closed" });
   mocks.updateRoundSettings.mockResolvedValue({ round_id: "round-prepared", timer_minutes: 0, hints_per_student: 0, visibility: "private", status: "prepared" });
   mocks.publicTests.mockResolvedValue({ file_path: "src/demo.py", functions: ["normalize"], total: 1, source: "# Test 1: normalize(*('value',))\n# Expected: 'value'" });
-  mocks.publicChallengeRounds.mockResolvedValue({ rounds: [] });
   mocks.runTests.mockResolvedValue({ passed: 1, total: 2, score: 40, output: "Test 1: PASS", all_passed: false, per_test: [{ num: 1, status: "PASS", actual_raw: "1st", actual: "str len=3 diff@0: '1st'" }, { num: 2, status: "FAIL", actual_raw: "2nd", actual: "str len=3 diff@0: '2nd'" }] });
   mocks.diff.mockResolvedValue({ diff: "-value = 0\n+value = 2", has_changes: true });
   mocks.hint.mockResolvedValue({ response: "Check the return branch.", gave_hint: true, hints_used: 1, penalty: 2, chat_history: [] });
@@ -175,7 +173,6 @@ describe("React challenge experience", () => {
     mocks.session.mockResolvedValue({ authenticated: true, identity, role: "instructor", has_model_key: true, workspace_id: null });
     mocks.instructorDashboard.mockResolvedValue({ rounds: [
       { round_id: "private-1", repo_url: "https://github.com/acme/private", target_file: "demo.py", status: "open", timer_minutes: 0, chat_messages_per_student: 5, visibility: "private", participants: [{ student_name: "Summary student", status: "in_progress", submission_count: 0, latest_score: null, comprehension_grade: 0 }] },
-      { round_id: "public-1", repo_url: "https://github.com/acme/public", target_file: "demo.py", status: "open", timer_minutes: 0, chat_messages_per_student: 5, visibility: "public", participants: [] },
       { round_id: "unknown-1", repo_url: "https://github.com/acme/unknown", target_file: "demo.py", status: "open", timer_minutes: 0, chat_messages_per_student: 5, participants: [] },
     ] });
     mocks.instructorRoundAttempts.mockResolvedValueOnce({ attempts: [{
@@ -637,7 +634,6 @@ describe("React challenge experience", () => {
       workspace_id: null,
     });
     mocks.history.mockResolvedValue({ attempts: [], limit: 50 });
-    mocks.publicChallengeRounds.mockResolvedValue({ rounds: [] });
     mocks.instructorDashboard.mockResolvedValue({ rounds: [] });
     mocks.courseAccess.mockResolvedValue({ role: "instructor", is_course_admin: true, request: null });
     mocks.courseAccessRequests.mockResolvedValue({ requests: [] });
@@ -645,7 +641,6 @@ describe("React challenge experience", () => {
 
     await waitFor(() => {
       expect(mocks.history).toHaveBeenCalledTimes(1);
-      expect(mocks.publicChallengeRounds).not.toHaveBeenCalled();
       expect(mocks.instructorDashboard).toHaveBeenCalledTimes(1);
       expect(mocks.courseAccess).toHaveBeenCalledTimes(1);
       expect(mocks.courseAccessRequests).toHaveBeenCalledTimes(1);
@@ -666,7 +661,6 @@ describe("React challenge experience", () => {
     expect(screen.getByRole("button", { name: "Refresh instructor requests" }).parentElement).toBe(screen.getByRole("button", { name: "Close instructor requests" }).parentElement);
 
     expect(mocks.history).toHaveBeenCalledTimes(1);
-    expect(mocks.publicChallengeRounds).not.toHaveBeenCalled();
     expect(mocks.instructorDashboard).toHaveBeenCalledTimes(1);
     expect(mocks.courseAccess).toHaveBeenCalledTimes(1);
     expect(mocks.courseAccessRequests).toHaveBeenCalledTimes(1);
@@ -1269,7 +1263,6 @@ describe("React challenge experience", () => {
 
     expect(await screen.findByLabelText(/join a shared class challenge/i)).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Open public challenges" })).toBeNull();
-    expect(mocks.publicChallengeRounds).not.toHaveBeenCalled();
     expect(screen.queryByRole("button", { name: "Publish challenge" })).toBeNull();
   });
 
@@ -1339,7 +1332,7 @@ describe("React challenge experience", () => {
   it("warns when publishing to a server that does not confirm the hint allowance", async () => {
     const user = userEvent.setup();
     mocks.session.mockResolvedValue({ authenticated: true, identity, role: "instructor", has_model_key: true, workspace_id: "workspace-1" });
-    mocks.publishChallengeRound.mockResolvedValue({ round_id: "legacy-round", artifact_hash: "artifact", tests_hash: "tests", timer_minutes: 0, chat_messages_per_student: 5, visibility: "public", status: "prepared" });
+    mocks.publishChallengeRound.mockResolvedValue({ round_id: "legacy-round", artifact_hash: "artifact", tests_hash: "tests", timer_minutes: 0, chat_messages_per_student: 5, visibility: "private", status: "prepared" });
     render(<App />);
 
     await user.click(await screen.findByRole("button", { name: "Publish challenge" }));
